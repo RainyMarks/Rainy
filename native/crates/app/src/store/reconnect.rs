@@ -60,7 +60,7 @@ impl Store {
         self.rpc = Some(connected.rpc);
         self.pending_reconnected = true;
         if !connected.same_target {
-            self.summaries.clear();
+            self.summaries = Default::default();
             self.chats.clear();
             self.chat_used.clear();
             self.reading.clear();

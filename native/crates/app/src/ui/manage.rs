@@ -3,6 +3,7 @@
 //! choose, pin, archive the chats of or remove many projects).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,12 +19,22 @@ use serde_json::json;
 use crate::store::ide::Ide;
 use crate::store::{Store, StoreEvent};
 use crate::ui::actions::run;
-use crate::ui::history::{ago_from, confirm_delete, folder_name, found, newest_first, now_millis, title_of};
+use crate::ui::history::{ago_from, confirm_delete, folder_name, found, now_millis, title_of};
 use crate::ui::prompt::prompt_text;
 use crate::ui::{tr, trf};
 
 /// Most chats one `sessions.bulk` request carries; a larger choice goes in several.
 const BULK_CHUNK: usize = 500;
+
+/// The height of a line in the manager windows' lists, and the tallest those lists grow before they scroll. Every
+/// line has that height, so a list draws only the lines in view, however many chats or projects there are.
+const MANAGE_ROW: f32 = 50.;
+const MANAGE_LIST: f32 = 400.;
+
+/// The height of a manager window's list of this many lines.
+fn list_height(lines: usize) -> Pixels {
+    px((lines as f32 * MANAGE_ROW).min(MANAGE_LIST))
+}
 
 /// Pin, unpin, archive, restore or delete many chats through the Host (`action` is `pin`, `unpin`, `archive`,
 /// `unarchive` or `delete`), then say in one notification how many it did and, when some could not be done, why the
@@ -161,6 +172,7 @@ struct ArchivedList {
     store: Entity<Store>,
     search: Entity<InputState>,
     chosen: HashSet<String>,
+    scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -179,31 +191,77 @@ impl ArchivedList {
                 }
             }),
         ];
-        Self { store, search, chosen: HashSet::new(), _subscriptions: subscriptions }
+        Self { store, search, chosen: HashSet::new(), scroll: UniformListScrollHandle::new(), _subscriptions: subscriptions }
+    }
+
+    /// An archived chat's line: its box, its title over its project and age (`about`), and the buttons that open,
+    /// restore or delete it.
+    fn render_row(&self, summary: &SessionSummary, about: String, cx: &mut Context<Self>) -> AnyElement {
+        let (border, muted_foreground) = {
+            let theme = cx.theme();
+            (theme.border, theme.muted_foreground)
+        };
+        let title = title_of(summary, cx);
+        let (toggle, open, restore, delete) = (summary.id.clone(), summary.id.clone(), summary.id.clone(), (summary.id.clone(), title.clone()));
+        let store = self.store.clone();
+        h_flex()
+            .w_full()
+            .h(px(MANAGE_ROW))
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(Checkbox::new(ElementId::Name(format!("archived-check-{}", summary.id).into())).checked(self.chosen.contains(&summary.id)).on_click(cx.listener(
+                move |this, checked: &bool, _, cx| {
+                    if *checked {
+                        this.chosen.insert(toggle.clone());
+                    } else {
+                        this.chosen.remove(&toggle);
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
+                    .child(div().text_xs().text_color(muted_foreground).overflow_hidden().text_ellipsis().whitespace_nowrap().child(about)),
+            )
+            .child(Button::new(ElementId::Name(format!("archived-open-{open}").into())).ghost().xsmall().label(tr(cx, "agent.open")).on_click(move |_, window, cx| {
+                store.update(cx, |store, cx| store.select(Some(open.clone()), cx));
+                window.close_dialog(cx);
+            }))
+            .child(Button::new(ElementId::Name(format!("archived-restore-{restore}").into())).outline().xsmall().label(tr(cx, "chat.unarchive")).on_click(move |_, window, cx| {
+                run("sessions.archive", json!({ "sessionId": restore, "archived": false }), window.window_handle(), cx);
+            }))
+            .child(Button::new(ElementId::Name(format!("archived-delete-{}", delete.0).into())).ghost().xsmall().label(tr(cx, "chat.delete")).on_click(move |_, window, cx| {
+                confirm_delete(delete.0.clone(), delete.1.clone(), window, cx);
+            }))
+            .into_any_element()
     }
 }
 
 impl Render for ArchivedList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, muted_foreground) = {
-            let theme = cx.theme();
-            (theme.border, theme.muted_foreground)
-        };
-        let zh = crate::ui::locale(cx) == crate::i18n::Locale::Zh;
-        let now_ms = now_millis();
-        let workspaces = Ide::global(cx).read(cx).workspaces.clone();
-        let titles: HashMap<&str, &str> = workspaces.iter().map(|workspace| (workspace.workspace_id.as_str(), workspace.title.as_str())).collect();
+        let muted_foreground = cx.theme().muted_foreground;
         let summaries = self.store.read(cx).summaries.clone();
         let words = words_of(&self.search, cx);
         let untitled = tr(cx, "chat.newChat");
-        let shown = newest_first(summaries.iter().filter(|summary| summary.archived && found(summary, &untitled, &words)));
+        // The archived chats the search finds, newest first, as their places among the store's chats.
+        let mut shown: Vec<usize> = (0..summaries.len()).filter(|&index| summaries[index].archived && found(&summaries[index], &untitled, &words)).collect();
+        shown.sort_by(|&a, &b| summaries[b].updated_at.total_cmp(&summaries[a].updated_at));
+        let shown = Rc::new(shown);
         // Only what the list shows stays chosen, so an action never reaches a chat the user cannot see.
-        let shown_ids: HashSet<&str> = shown.iter().map(|summary| summary.id.as_str()).collect();
-        self.chosen.retain(|id| shown_ids.contains(id.as_str()));
-        let chosen: Vec<&SessionSummary> = shown.iter().copied().filter(|summary| self.chosen.contains(&summary.id)).collect();
+        let mut chosen: Vec<&SessionSummary> = Vec::new();
+        if !self.chosen.is_empty() {
+            let listed: HashSet<&str> = shown.iter().map(|&index| summaries[index].id.as_str()).collect();
+            self.chosen.retain(|id| listed.contains(id.as_str()));
+            chosen = shown.iter().map(|&index| &summaries[index]).filter(|summary| self.chosen.contains(&summary.id)).collect();
+        }
         let ids: Vec<String> = chosen.iter().map(|summary| summary.id.clone()).collect();
         let chosen_titles: Vec<SharedString> = chosen.iter().map(|summary| title_of(summary, cx)).collect();
-        let every: Vec<String> = shown.iter().map(|summary| summary.id.clone()).collect();
+        let every = (summaries.clone(), shown.clone());
         let all_chosen = !shown.is_empty() && chosen.len() == shown.len();
         let none = ids.is_empty();
         let restore_ids = ids.clone();
@@ -219,7 +277,8 @@ impl Render for ArchivedList {
                     .disabled(shown.is_empty())
                     .label(tr(cx, "agent.selectAll"))
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.chosen = if *checked { every.iter().cloned().collect() } else { HashSet::new() };
+                        let (summaries, shown) = &every;
+                        this.chosen = if *checked { shown.iter().map(|&index| summaries[index].id.clone()).collect() } else { HashSet::new() };
                         cx.notify();
                     })),
             )
@@ -260,66 +319,31 @@ impl Render for ArchivedList {
                         );
                     }),
             );
-        let rows: Vec<AnyElement> = shown
-            .iter()
-            .map(|summary| {
-                let title = title_of(summary, cx);
-                let (toggle, open, restore, delete) = (summary.id.clone(), summary.id.clone(), summary.id.clone(), (summary.id.clone(), title.clone()));
-                let store = self.store.clone();
-                h_flex()
-                    .w_full()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(Checkbox::new(ElementId::Name(format!("archived-check-{}", summary.id).into())).checked(self.chosen.contains(&summary.id)).on_click(cx.listener(
-                        move |this, checked: &bool, _, cx| {
-                            if *checked {
-                                this.chosen.insert(toggle.clone());
-                            } else {
-                                this.chosen.remove(&toggle);
-                            }
-                            cx.notify();
-                        },
-                    )))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
-                            .child(div().text_xs().text_color(muted_foreground).child(format!("{} · {}", folder_name(summary, &titles), ago_from(now_ms, summary.updated_at, zh)))),
-                    )
-                    .child(Button::new(ElementId::Name(format!("archived-open-{open}").into())).ghost().xsmall().label(tr(cx, "agent.open")).on_click(move |_, window, cx| {
-                        store.update(cx, |store, cx| store.select(Some(open.clone()), cx));
-                        window.close_dialog(cx);
-                    }))
-                    .child(Button::new(ElementId::Name(format!("archived-restore-{restore}").into())).outline().xsmall().label(tr(cx, "chat.unarchive")).on_click(move |_, window, cx| {
-                        run("sessions.archive", json!({ "sessionId": restore, "archived": false }), window.window_handle(), cx);
-                    }))
-                    .child(Button::new(ElementId::Name(format!("archived-delete-{}", delete.0).into())).ghost().xsmall().label(tr(cx, "chat.delete")).on_click(move |_, window, cx| {
-                        confirm_delete(delete.0.clone(), delete.1.clone(), window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        let empty = rows.is_empty();
+        let count = shown.len();
         let any_archived = summaries.iter().any(|summary| summary.archived);
+        let draw = cx.processor({
+            let summaries = summaries.clone();
+            move |this: &mut Self, range: Range<usize>, _: &mut Window, cx| {
+                let zh = crate::ui::locale(cx) == crate::i18n::Locale::Zh;
+                let now_ms = now_millis();
+                let workspaces = Ide::global(cx).read(cx).workspaces.clone();
+                let titles: HashMap<&str, &str> = workspaces.iter().map(|workspace| (workspace.workspace_id.as_str(), workspace.title.as_str())).collect();
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(range.len());
+                for summary in shown.get(range).unwrap_or(&[]).iter().filter_map(|&index| summaries.get(index)) {
+                    let about = format!("{} · {}", folder_name(summary, &titles), ago_from(now_ms, summary.updated_at, zh));
+                    rows.push(this.render_row(summary, about, cx));
+                }
+                rows
+            }
+        });
         v_flex()
             .w_full()
             .gap_2()
             .when(any_archived, |this| this.child(search_field(&self.search, cx)).child(bar))
-            .child(
-                v_flex()
-                    .id("archived-list")
-                    .w_full()
-                    .max_h(px(400.))
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(empty, |this| {
-                        this.child(div().py_4().text_sm().text_color(muted_foreground).child(tr(cx, if any_archived { "chat.noResults" } else { "agent.noArchived" })))
-                    }),
-            )
+            .when(count > 0, |this| this.child(uniform_list("archived-list", count, draw).track_scroll(&self.scroll).w_full().h(list_height(count))))
+            .when(count == 0, |this| {
+                this.child(div().py_4().text_sm().text_color(muted_foreground).child(tr(cx, if any_archived { "chat.noResults" } else { "agent.noArchived" })))
+            })
     }
 }
 
@@ -333,7 +357,17 @@ pub fn open_projects(window: &mut Window, cx: &mut App) {
 struct ProjectManager {
     search: Entity<InputState>,
     chosen: HashSet<String>,
+    scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A project's line in the manager: the project, how many of its chats are in the list and how many are archived,
+/// and whether it is the project in use.
+struct ProjectLine {
+    workspace: IdeWorkspace,
+    live: usize,
+    archived: usize,
+    current: bool,
 }
 
 impl ProjectManager {
@@ -353,7 +387,93 @@ impl ProjectManager {
                 }
             }),
         ];
-        Self { search, chosen: HashSet::new(), _subscriptions: subscriptions }
+        Self { search, chosen: HashSet::new(), scroll: UniformListScrollHandle::new(), _subscriptions: subscriptions }
+    }
+
+    /// A project's line: its box, its name over its folder, its chats, and the buttons that pin, rename or remove it.
+    fn render_row(&self, line: &ProjectLine, cx: &mut Context<Self>) -> AnyElement {
+        let (border, muted_foreground) = {
+            let theme = cx.theme();
+            (theme.border, theme.muted_foreground)
+        };
+        let ProjectLine { workspace, live, archived, current } = line;
+        let id = workspace.workspace_id.clone();
+        let chats = if *archived > 0 {
+            trf(cx, "agent.projectChatsArchived", &[("count", live), ("archived", archived)])
+        } else {
+            trf(cx, "agent.projectChats", &[("count", live)])
+        };
+        let (toggle, pin, rename, remove) = (id.clone(), workspace.clone(), workspace.clone(), workspace.clone());
+        h_flex()
+            .w_full()
+            .h(px(MANAGE_ROW))
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(Checkbox::new(ElementId::Name(format!("project-check-{id}").into())).checked(self.chosen.contains(&id)).on_click(cx.listener(
+                move |this, checked: &bool, _, cx| {
+                    if *checked {
+                        this.chosen.insert(toggle.clone());
+                    } else {
+                        this.chosen.remove(&toggle);
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(Icon::new(IconName::Folder).small().flex_shrink_0().text_color(muted_foreground))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(*current, |title| title.font_weight(FontWeight::MEDIUM)).child(workspace.title.clone()))
+                            .when(workspace.pinned, |this| this.child(Icon::new(gpui_kit::assets::IconName::Pin).xsmall().flex_shrink_0().text_color(muted_foreground))),
+                    )
+                    .child(div().text_xs().text_color(muted_foreground).overflow_hidden().text_ellipsis().whitespace_nowrap().child(workspace.path.clone())),
+            )
+            .child(div().flex_shrink_0().text_xs().text_color(muted_foreground).child(chats))
+            .child(
+                Button::new(ElementId::Name(format!("project-pin-{id}").into()))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if workspace.pinned { gpui_kit::assets::IconName::PinOff } else { gpui_kit::assets::IconName::Pin }))
+                    .tooltip(tr(cx, if workspace.pinned { "agent.unpinProject" } else { "agent.pinProject" }))
+                    .on_click(move |_, window, cx| pin_projects(std::slice::from_ref(&pin), !pin.pinned, window, cx)),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("project-rename-{id}").into()))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(gpui_kit::assets::IconName::FilePen))
+                    .tooltip(tr(cx, "agent.renameProject"))
+                    .on_click(move |_, window, cx| {
+                        let id = rename.workspace_id.clone();
+                        prompt_text(
+                            tr(cx, "agent.renameProject"),
+                            rename.title.clone(),
+                            tr(cx, "chat.save"),
+                            move |title, window, cx| {
+                                let request = json!({ "op": "workspaces.rename", "workspaceId": id, "title": title });
+                                Ide::global(cx).update(cx, |ide, cx| ide.change_workspace(request, window, cx));
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("project-remove-{id}").into()))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Close))
+                    .tooltip(tr(cx, "agent.removeProject"))
+                    .on_click(move |_, window, cx| crate::ui::agent::confirm_remove(Ide::global(cx), remove.workspace_id.clone(), remove.title.clone(), window, cx)),
+            )
+            .into_any_element()
     }
 }
 
@@ -398,10 +518,7 @@ fn confirm_remove_projects(workspaces: Vec<IdeWorkspace>, after: impl Fn(&mut Ap
 
 impl Render for ProjectManager {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, muted_foreground) = {
-            let theme = cx.theme();
-            (theme.border, theme.muted_foreground)
-        };
+        let muted_foreground = cx.theme().muted_foreground;
         let (workspaces, current) = {
             let ide = Ide::global(cx).read(cx);
             (ide.workspaces.clone(), ide.workspace.as_ref().map(|workspace| workspace.workspace_id.clone()))
@@ -410,7 +527,7 @@ impl Render for ProjectManager {
         // Chats still in the list and archived ones, and the latest activity, per project.
         let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
         let mut latest: HashMap<&str, f64> = HashMap::new();
-        for summary in &summaries {
+        for summary in summaries.iter() {
             let Some(id) = summary.workspace_id.as_deref() else { continue };
             let count = counts.entry(id).or_default();
             if summary.archived {
@@ -513,105 +630,30 @@ impl Render for ProjectManager {
                         );
                     }),
             );
-        let rows: Vec<AnyElement> = shown
-            .iter()
-            .map(|workspace| {
-                let id = workspace.workspace_id.clone();
-                let (live, archived) = counts.get(id.as_str()).copied().unwrap_or_default();
-                let chats = if archived > 0 {
-                    trf(cx, "agent.projectChatsArchived", &[("count", &live), ("archived", &archived)])
-                } else {
-                    trf(cx, "agent.projectChats", &[("count", &live)])
-                };
-                let is_current = current.as_deref() == Some(id.as_str());
-                let (toggle, pin, rename, remove) = (id.clone(), (*workspace).clone(), (*workspace).clone(), (*workspace).clone());
-                h_flex()
-                    .w_full()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(Checkbox::new(ElementId::Name(format!("project-check-{id}").into())).checked(self.chosen.contains(&id)).on_click(cx.listener(
-                        move |this, checked: &bool, _, cx| {
-                            if *checked {
-                                this.chosen.insert(toggle.clone());
-                            } else {
-                                this.chosen.remove(&toggle);
-                            }
-                            cx.notify();
-                        },
-                    )))
-                    .child(Icon::new(IconName::Folder).small().flex_shrink_0().text_color(muted_foreground))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(div().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(is_current, |title| title.font_weight(FontWeight::MEDIUM)).child(workspace.title.clone()))
-                                    .when(workspace.pinned, |this| this.child(Icon::new(gpui_kit::assets::IconName::Pin).xsmall().flex_shrink_0().text_color(muted_foreground))),
-                            )
-                            .child(div().text_xs().text_color(muted_foreground).overflow_hidden().text_ellipsis().whitespace_nowrap().child(workspace.path.clone())),
-                    )
-                    .child(div().flex_shrink_0().text_xs().text_color(muted_foreground).child(chats))
-                    .child(
-                        Button::new(ElementId::Name(format!("project-pin-{id}").into()))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(if workspace.pinned { gpui_kit::assets::IconName::PinOff } else { gpui_kit::assets::IconName::Pin }))
-                            .tooltip(tr(cx, if workspace.pinned { "agent.unpinProject" } else { "agent.pinProject" }))
-                            .on_click(move |_, window, cx| pin_projects(std::slice::from_ref(&pin), !pin.pinned, window, cx)),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("project-rename-{id}").into()))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(gpui_kit::assets::IconName::FilePen))
-                            .tooltip(tr(cx, "agent.renameProject"))
-                            .on_click(move |_, window, cx| {
-                                let id = rename.workspace_id.clone();
-                                prompt_text(
-                                    tr(cx, "agent.renameProject"),
-                                    rename.title.clone(),
-                                    tr(cx, "chat.save"),
-                                    move |title, window, cx| {
-                                        let request = json!({ "op": "workspaces.rename", "workspaceId": id, "title": title });
-                                        Ide::global(cx).update(cx, |ide, cx| ide.change_workspace(request, window, cx));
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("project-remove-{id}").into()))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Close))
-                            .tooltip(tr(cx, "agent.removeProject"))
-                            .on_click(move |_, window, cx| crate::ui::agent::confirm_remove(Ide::global(cx), remove.workspace_id.clone(), remove.title.clone(), window, cx)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        let empty = rows.is_empty();
+        let lines: Rc<Vec<ProjectLine>> = Rc::new(
+            shown
+                .iter()
+                .map(|workspace| {
+                    let (live, archived) = counts.get(workspace.workspace_id.as_str()).copied().unwrap_or_default();
+                    ProjectLine { workspace: (*workspace).clone(), live, archived, current: current.as_deref() == Some(workspace.workspace_id.as_str()) }
+                })
+                .collect(),
+        );
+        let count = lines.len();
         let any = !workspaces.is_empty();
+        let draw = cx.processor(move |this: &mut Self, range: Range<usize>, _: &mut Window, cx| {
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(range.len());
+            for line in lines.get(range).unwrap_or(&[]) {
+                rows.push(this.render_row(line, cx));
+            }
+            rows
+        });
         v_flex()
             .w_full()
             .gap_2()
             .when(any, |this| this.child(search_field(&self.search, cx)).child(bar))
-            .child(
-                v_flex()
-                    .id("project-list")
-                    .w_full()
-                    .max_h(px(400.))
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(empty, |this| this.child(div().py_4().text_sm().text_color(muted_foreground).child(tr(cx, if any { "chat.noResults" } else { "agent.noProjects" })))),
-            )
+            .when(count > 0, |this| this.child(uniform_list("project-list", count, draw).track_scroll(&self.scroll).w_full().h(list_height(count))))
+            .when(count == 0, |this| this.child(div().py_4().text_sm().text_color(muted_foreground).child(tr(cx, if any { "chat.noResults" } else { "agent.noProjects" }))))
     }
 }
 

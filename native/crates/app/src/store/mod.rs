@@ -16,6 +16,7 @@ mod sessions;
 mod teams;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -238,7 +239,9 @@ pub struct Store {
     pub(super) team_inflight: HashMap<String, Option<u64>>,
     pub(super) team_used: HashMap<String, u64>,
     pub(super) team_tick: u64,
-    pub summaries: Vec<SessionSummary>,
+    /// Every chat, most recently updated first. Shared, so a view takes the list for a frame without copying it;
+    /// a change copies it only while a view still holds the old one.
+    pub summaries: Rc<Vec<SessionSummary>>,
     pub chats: HashMap<String, Entity<ChatModel>>,
     /// Monotonic access counter per cached chat for bounded LRU eviction.
     pub(super) chat_used: HashMap<String, u64>,
@@ -381,7 +384,7 @@ impl Store {
                 team_inflight: HashMap::new(),
                 team_used: HashMap::new(),
                 team_tick: 0,
-                summaries: Vec::new(),
+                summaries: Rc::default(),
                 chats: HashMap::new(),
                 chat_used: HashMap::new(),
                 chat_tick: 0,

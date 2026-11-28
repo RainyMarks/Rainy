@@ -1,5 +1,7 @@
 //! Chat list management, bounded LRU chat cache, in-place summary updates, and lossless live event buffering during load.
 
+use std::rc::Rc;
+
 use gpui_kit::*;
 use rainy_protocol::{
     RpcError, SessionEntryEvent, SessionSnapshot, SessionStateEvent, SessionSummary, SessionToolEvent, StreamUpdate,
@@ -113,19 +115,19 @@ fn upsert_summary_in_place(summaries: &mut Vec<SessionSummary>, summary: Session
 impl Store {
     pub(super) fn set_summaries(&mut self, mut summaries: Vec<SessionSummary>, cx: &mut Context<Self>) {
         summaries.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
-        self.summaries = summaries;
+        self.summaries = Rc::new(summaries);
         cx.emit(StoreEvent::SummariesChanged);
         self.mark_read(cx);
     }
 
     pub(super) fn upsert_summary(&mut self, summary: SessionSummary, cx: &mut Context<Self>) {
-        upsert_summary_in_place(&mut self.summaries, summary);
+        upsert_summary_in_place(Rc::make_mut(&mut self.summaries), summary);
         cx.emit(StoreEvent::SummariesChanged);
         self.mark_read(cx);
     }
 
     pub(super) fn remove_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.summaries.retain(|s| s.id != id);
+        Rc::make_mut(&mut self.summaries).retain(|s| s.id != id);
         self.chats.remove(id);
         self.chat_used.remove(id);
         self.reading.remove(id);

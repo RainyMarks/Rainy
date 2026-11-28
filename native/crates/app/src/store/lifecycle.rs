@@ -451,7 +451,7 @@ impl Store {
                     let status = event.status.clone();
                     let awaiting = !event.approvals.is_empty();
                     self.deliver_chat_event(&id, PendingChatEvent::State(event), cx);
-                    if let Some(summary) = self.summaries.iter_mut().find(|s| s.id == id) {
+                    if let Some(summary) = std::rc::Rc::make_mut(&mut self.summaries).iter_mut().find(|s| s.id == id) {
                         summary.status = status;
                         summary.awaiting_approval = awaiting.then_some(true);
                         cx.emit(StoreEvent::SummariesChanged);

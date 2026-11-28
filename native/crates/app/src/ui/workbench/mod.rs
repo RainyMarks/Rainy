@@ -267,7 +267,7 @@ impl Workbench {
                     }
                     if !crate::ui::notify::in_front() && store_ref.prefs.notify {
                         let zh = crate::ui::locale(cx) == Locale::Zh;
-                        for summary in &store_ref.summaries {
+                        for summary in store_ref.summaries.iter() {
                             let was_running = this.running.contains(&summary.id);
                             let newly_waiting = awaiting.contains(&summary.id) && !this.awaiting.contains(&summary.id);
                             if let Some((title, text)) = crate::ui::notify::note_for(

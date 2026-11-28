@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -35,8 +36,36 @@ use crate::ui::manage::{bulk, check_box, confirm_bulk_delete};
 use crate::ui::prompt::prompt_text;
 use crate::ui::{tr, trf};
 
-/// Chats a sidebar group shows until it is asked for all of them.
+/// Chats a sidebar group shows until it is asked for more, and how many more each time it is asked: the sidebar draws
+/// every row it shows, so a project of thousands of chats opens in steps.
 const GROUP_LIMIT: usize = 8;
+const GROUP_STEP: usize = 200;
+
+/// Chats a search lists by their title in the sidebar, and by their messages; past these it asks for a narrower search.
+const SEARCH_LIMIT: usize = 200;
+
+/// The height of a line of the IDE tab's list: a chat's row and the pixel between two rows. Every line has it, so the
+/// list draws only the lines in view.
+const SIDE_ROW: f32 = 31.;
+
+/// A line of the IDE tab's list: a group's heading (its message key), or the chat at this place among the store's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SideRow {
+    Label(&'static str),
+    Chat(usize),
+}
+
+/// The IDE tab's lines and what they were made from. They are made again only when one of those changes, so a redraw
+/// (the pointer moving over the list) costs the rows in view and nothing per chat. Holding the chats they index keeps
+/// the two in step: the store copies its list before changing it while this one is held.
+#[derive(Default)]
+struct SideList {
+    summaries: Rc<Vec<SessionSummary>>,
+    query: String,
+    workspace: Option<String>,
+    untitled: SharedString,
+    rows: Rc<Vec<SideRow>>,
+}
 
 /// Synced subtle pulse (24 fps) for chats awaiting user approval.
 fn waiting_dot(id: impl Into<ElementId>, color: Hsla, reduced: bool) -> AnyElement {
@@ -94,9 +123,9 @@ pub struct HistoryPanel {
     sidebar: bool,
     /// The sidebar shows its search field in place of the search entry: it was asked for, or it holds a query.
     searching: bool,
-    /// Sidebar groups the user folded, and those showing all their chats, by group key.
+    /// Sidebar groups the user folded, and how many chats past [`GROUP_LIMIT`] a group shows, by group key.
     folded: HashSet<String>,
-    unlimited: HashSet<String>,
+    extra: HashMap<String, usize>,
     /// The sidebar row under the pointer and the one whose menu is open; both show their menu button.
     hovered: Option<String>,
     menu_open: Option<String>,
@@ -109,8 +138,11 @@ pub struct HistoryPanel {
     /// Chats chosen for a bulk action, and where a Shift-click range starts (the chat last clicked to choose).
     chosen: HashSet<String>,
     anchor: Option<String>,
-    /// The chats in the order the list last drew them, for Shift-click ranges.
+    /// The chats in the order the list last drew them (the IDE tab: lists them, drawn or not), for Shift-click ranges.
     row_order: RefCell<Vec<String>>,
+    /// The IDE tab's lines and where that list is scrolled.
+    side: SideList,
+    side_scroll: UniformListScrollHandle,
     /// Takes the keys (Esc, Delete, Ctrl+A) while chats are chosen.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -174,7 +206,7 @@ impl HistoryPanel {
             sidebar: false,
             searching: false,
             folded: HashSet::new(),
-            unlimited: HashSet::new(),
+            extra: HashMap::new(),
             hovered: None,
             menu_open: None,
             workspace_sig: initial_sig,
@@ -184,6 +216,8 @@ impl HistoryPanel {
             chosen: HashSet::new(),
             anchor: None,
             row_order: RefCell::new(Vec::new()),
+            side: SideList::default(),
+            side_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -418,7 +452,6 @@ impl HistoryPanel {
             let theme = cx.theme();
             (theme.radius, theme.list_active, theme.list_hover, theme.muted_foreground, theme.warning, theme.primary)
         };
-        self.row_order.borrow_mut().push(summary.id.clone());
         let id = summary.id.clone();
         let active = self.store.read(cx).selected.as_deref() == Some(summary.id.as_str());
         let (choosing, chosen) = (self.choosing(), self.chosen.contains(&summary.id));
@@ -850,19 +883,26 @@ impl HistoryPanel {
         if !words.is_empty() {
             let mut shown: HashSet<&str> = HashSet::new();
             let by_id: HashMap<&str, &SessionSummary> = summaries.iter().map(|summary| (summary.id.as_str(), summary)).collect();
-            for summary in sorted(summaries.iter().filter(|summary| found(summary, &untitled, words))) {
+            let matches = sorted(summaries.iter().filter(|summary| found(summary, &untitled, words)));
+            for summary in &matches {
                 shown.insert(summary.id.as_str());
+            }
+            for summary in matches.iter().take(SEARCH_LIMIT) {
                 rows.push(self.render_sidebar_row(
                     summary,
                     SidebarRowSpec { folder: Some(folder_name(summary, &titles)), snippet: None, depth: 0, workers_progress: None, now_ms },
                     cx,
                 ));
             }
+            if matches.len() > SEARCH_LIMIT {
+                rows.push(self.render_label(trf(cx, "agent.moreResults", &[("count", &(matches.len() - SEARCH_LIMIT))]), cx));
+            }
             let hits: Vec<(&SessionSummary, &str)> = self
                 .content_hits
                 .iter()
                 .filter(|(id, _)| !shown.contains(id.as_str()))
                 .filter_map(|(id, snippet)| by_id.get(id.as_str()).map(|summary| (*summary, snippet.as_str())))
+                .take(SEARCH_LIMIT)
                 .collect();
             if !hits.is_empty() {
                 rows.push(self.render_label(tr(cx, "agent.foundInMessages"), cx));
@@ -929,15 +969,16 @@ impl HistoryPanel {
         div().w_full().flex_shrink_0().px_2().pt_3().pb_1().text_xs().text_color(cx.theme().muted_foreground).child(text).into_any_element()
     }
 
-    /// A group's chats up to [`GROUP_LIMIT`], each swarm coordinator with its workers under it (they do not count
-    /// towards the limit), then the entry that shows all of them or fewer again.
+    /// A group's chats up to [`GROUP_LIMIT`] and what it was asked to show past it, each swarm coordinator with its
+    /// workers under it (they do not count towards the limit), then the entries that show more of them
+    /// ([`GROUP_STEP`] at a time) or the few again.
     fn render_limited(&self, key: &str, chats: &[&SessionSummary], nested: bool, now_ms: f64, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let total = chats.len();
         let entries = nest_workers(chats);
         let chats = &entries;
         let depth = usize::from(nested);
-        let all = self.unlimited.contains(key);
-        let shown = if all { chats.len() } else { chats.len().min(GROUP_LIMIT) };
+        let extra = self.extra.get(key).copied().unwrap_or(0);
+        let shown = chats.len().min(GROUP_LIMIT + extra);
         let mut rows: Vec<AnyElement> = Vec::new();
         for (summary, workers) in &chats[..shown] {
             if workers.is_empty() {
@@ -963,30 +1004,44 @@ impl HistoryPanel {
             }
         }
         if chats.len() > GROUP_LIMIT {
-            let key = key.to_owned();
-            let label = if all { tr(cx, "agent.showFewer") } else { trf(cx, "agent.showAll", &[("count", &total)]) };
+            let rest = chats.len() - shown;
             let (muted_foreground, foreground) = {
                 let theme = cx.theme();
                 (theme.muted_foreground, theme.foreground)
             };
+            let entry = move |id: String, label: SharedString| {
+                div().id(ElementId::Name(id.into())).flex_shrink_0().cursor_pointer().hover(move |style| style.text_color(foreground)).child(label)
+            };
+            let more = (rest > 0).then(|| {
+                let key = key.to_owned();
+                let label = if rest <= GROUP_STEP {
+                    trf(cx, "agent.showAll", &[("count", &total)])
+                } else {
+                    trf(cx, "agent.showMore", &[("count", &GROUP_STEP), ("total", &total)])
+                };
+                entry(format!("group-more-{key}"), label).on_click(cx.listener(move |this, _, _, cx| {
+                    *this.extra.entry(key.clone()).or_default() += GROUP_STEP;
+                    cx.notify();
+                }))
+            });
+            let fewer = (extra > 0).then(|| {
+                let key = key.to_owned();
+                entry(format!("group-fewer-{key}"), tr(cx, "agent.showFewer")).on_click(cx.listener(move |this, _, _, cx| {
+                    this.extra.remove(&key);
+                    cx.notify();
+                }))
+            });
             rows.push(
-                div()
-                    .id(ElementId::Name(format!("group-more-{key}").into()))
+                h_flex()
                     .w_full()
                     .when(nested, |this| this.pl(px(30.)))
                     .when(!nested, |this| this.pl(px(16.)))
                     .py_1()
+                    .gap_3()
                     .text_xs()
                     .text_color(muted_foreground)
-                    .cursor_pointer()
-                    .hover(move |style| style.text_color(foreground))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.unlimited.remove(&key) {
-                            this.unlimited.insert(key.clone());
-                        }
-                        cx.notify();
-                    }))
+                    .children(more)
+                    .children(fewer)
                     .into_any_element(),
             );
         }
@@ -1050,14 +1105,15 @@ fn new_chat_in(workspace: IdeWorkspace, window: &mut Window, cx: &mut App) {
 
 /// A project's menu: a new chat, rename, pin, add a folder, choose or archive its chats, remove it from the list. A
 /// project that is no longer in the list only offers to choose or archive its chats. `panel` is the sidebar and the
-/// project's key there (choosing its chats unfolds it and shows all of them).
+/// project's key there (choosing its chats unfolds it and shows a step more of them).
 fn project_menu(menu: PopupMenu, workspace: Option<IdeWorkspace>, chats: Vec<String>, panel: (WeakEntity<HistoryPanel>, String), cx: &App) -> PopupMenu {
     let chosen = chats.clone();
     let select = PopupMenuItem::new(tr(cx, "agent.selectProjectChats")).disabled(chats.is_empty()).on_click(move |_, window, cx| {
         let (key, ids) = (panel.1.clone(), chosen.clone());
         let _ = panel.0.update(cx, |this, cx| {
             this.folded.remove(&key);
-            this.unlimited.insert(key);
+            let extra = this.extra.entry(key).or_default();
+            *extra = (*extra).max(GROUP_STEP);
             this.choose(ids, window, cx);
         });
     });
@@ -1350,6 +1406,9 @@ fn folder_of(chat: &SessionSummary, workspace_id: Option<&str>) -> Option<Shared
 
 /// Whether a search finds a chat: every word of the query in its title or its folder, ignoring case.
 pub(crate) fn found(chat: &SessionSummary, untitled: &str, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
     let title = if chat.title.is_empty() { untitled.to_lowercase() } else { chat.title.to_lowercase() };
     let folder = chat.cwd.to_lowercase();
     words.iter().all(|word| title.contains(word.as_str()) || folder.contains(word.as_str()))
@@ -1373,14 +1432,17 @@ impl Render for HistoryPanel {
                 self.anchor = None;
             }
         }
-        self.row_order.borrow_mut().clear();
         let now_ms = now_millis();
-        let rows = if self.sidebar {
-            self.render_sidebar_list(&summaries, &words, now_ms, window, cx)
+        let (rows, empty) = if self.sidebar {
+            self.row_order.borrow_mut().clear();
+            let rows = self.render_sidebar_list(&summaries, &words, now_ms, window, cx);
+            let empty = rows.is_empty();
+            (rows, empty)
         } else {
-            self.render_side_list(&summaries, &words, cx)
+            self.update_side_list(&summaries, query, &words, cx);
+            let empty = self.side.rows.is_empty();
+            (if empty { Vec::new() } else { vec![self.render_side_list(searching, cx)] }, empty)
         };
-        let empty = rows.is_empty();
         let footer = (!searching && archived_count > 0).then(|| {
             Button::new("history-archived")
                 .ghost()
@@ -1415,9 +1477,8 @@ impl Render for HistoryPanel {
                     .flex_1()
                     .min_h_0()
                     .p_1()
-                    .when(self.sidebar, |this| this.px_2())
-                    .gap_px()
-                    .overflow_y_scroll()
+                    // The sidebar scrolls its rows; the IDE tab's list scrolls itself and draws the rows in view.
+                    .when(self.sidebar, |this| this.px_2().gap_px().overflow_y_scroll())
                     .children(rows)
                     .when(empty, |this| {
                         this.child(div().p_3().text_sm().text_color(muted_foreground).child(tr(cx, if searching { "chat.noResults" } else { "chat.noChats" })))
@@ -1459,32 +1520,73 @@ impl HistoryPanel {
             )
     }
 
-    /// The IDE tab's list: search results, or the chats grouped as pinned, this project, other projects and none.
-    fn render_side_list(&self, summaries: &[SessionSummary], words: &[String], cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let workspace_id = Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
-        let workspace_id = workspace_id.as_deref();
+    /// Make the IDE tab's lines again when the chats, the search, the project or the language changed.
+    fn update_side_list(&mut self, summaries: &Rc<Vec<SessionSummary>>, query: String, words: &[String], cx: &mut Context<Self>) {
+        let workspace = Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
         let untitled = tr(cx, "chat.newChat");
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if !words.is_empty() {
-            for summary in sorted(summaries.iter().filter(|summary| found(summary, &untitled, words))) {
-                rows.push(self.render_row(summary, folder_of(summary, workspace_id), true, cx));
-            }
-            return rows;
+        let side = &self.side;
+        if Rc::ptr_eq(&side.summaries, summaries) && side.query == query && side.workspace == workspace && side.untitled == untitled {
+            return;
         }
-        let visible = sorted(summaries.iter().filter(|summary| !summary.archived));
-        for (group, title) in GROUPS {
-            let chats: Vec<&SessionSummary> = visible.iter().copied().filter(|summary| group_of(summary, workspace_id) == group).collect();
-            if chats.is_empty() {
-                continue;
-            }
-            let theme = cx.theme();
-            rows.push(div().px_2().pt_2().pb_0p5().text_xs().text_color(theme.muted_foreground).child(tr(cx, title)).into_any_element());
-            for summary in chats {
-                rows.push(self.render_row(summary, folder_of(summary, workspace_id), false, cx));
-            }
+        let rows = side_rows(summaries, words, workspace.as_deref(), &untitled);
+        *self.row_order.borrow_mut() = rows
+            .iter()
+            .filter_map(|row| match row {
+                SideRow::Chat(index) => Some(summaries[*index].id.clone()),
+                SideRow::Label(_) => None,
+            })
+            .collect();
+        // Another search starts at its first result.
+        if side.query != query {
+            self.side_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        rows
+        self.side = SideList { summaries: summaries.clone(), query, workspace, untitled, rows: Rc::new(rows) };
     }
+
+    /// The IDE tab's list: search results, or the chats grouped as pinned, this project, other projects and none. Only
+    /// the lines in view become elements, so the list costs the same with thirty chats as with thousands.
+    fn render_side_list(&self, searching: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (rows, summaries, workspace) = (self.side.rows.clone(), self.side.summaries.clone(), self.side.workspace.clone());
+        let muted_foreground = cx.theme().muted_foreground;
+        let draw = cx.processor(move |this: &mut Self, range: Range<usize>, _: &mut Window, cx| {
+            let mut lines: Vec<AnyElement> = Vec::with_capacity(range.len());
+            for row in rows.get(range).unwrap_or(&[]) {
+                let line = div().w_full().h(px(SIDE_ROW));
+                lines.push(match *row {
+                    SideRow::Label(title) => line.flex().items_end().px_2().pb_1().text_xs().text_color(muted_foreground).child(tr(cx, title)).into_any_element(),
+                    SideRow::Chat(index) => match summaries.get(index) {
+                        Some(summary) => line.child(this.render_row(summary, folder_of(summary, workspace.as_deref()), searching, cx)).into_any_element(),
+                        None => line.into_any_element(),
+                    },
+                });
+            }
+            lines
+        });
+        uniform_list("history-side-rows", self.side.rows.len(), draw).track_scroll(&self.side_scroll).w_full().flex_1().into_any_element()
+    }
+}
+
+/// The IDE tab's lines: the chats a search found, or every chat not archived under the heading of its group (pinned,
+/// this project, other projects, no project); newest first, and among those a search found the pinned ones first.
+fn side_rows(summaries: &[SessionSummary], words: &[String], workspace_id: Option<&str>, untitled: &str) -> Vec<SideRow> {
+    let searching = !words.is_empty();
+    let mut listed: Vec<usize> = (0..summaries.len())
+        .filter(|&index| if searching { found(&summaries[index], untitled, words) } else { !summaries[index].archived })
+        .collect();
+    listed.sort_by(|&a, &b| summaries[b].updated_at.total_cmp(&summaries[a].updated_at));
+    if searching {
+        listed.sort_by_key(|&index| std::cmp::Reverse(summaries[index].pinned));
+        return listed.into_iter().map(SideRow::Chat).collect();
+    }
+    let mut rows = Vec::with_capacity(listed.len() + GROUPS.len());
+    for (group, title) in GROUPS {
+        let mut chats = listed.iter().copied().filter(|&index| group_of(&summaries[index], workspace_id) == group).peekable();
+        if chats.peek().is_some() {
+            rows.push(SideRow::Label(title));
+            rows.extend(chats.map(SideRow::Chat));
+        }
+    }
+    rows
 }
 
 /// Ask for a branch name and turn the chat's worktree into that branch.
@@ -1568,6 +1670,29 @@ mod tests {
 
     fn project(id: &str, pinned: bool) -> IdeWorkspace {
         IdeWorkspace { workspace_id: id.into(), path: format!("C:\\p\\{id}"), title: id.to_uppercase(), roots: None, pinned }
+    }
+
+    #[test]
+    fn the_ide_list_has_a_heading_over_each_group_and_a_search_has_none() {
+        use SideRow::{Chat, Label};
+        let mut list = vec![
+            chat("a", Some("w1"), "C:/p/one", 9., false),
+            chat("b", Some("w2"), "/home/me/two", 8., false),
+            chat("c", None, "C:/home", 7., false),
+            chat("d", Some("w2"), "/home/me/two", 6., true),
+            chat("e", Some("w1"), "C:/p/one", 5., false),
+        ];
+        list[4].archived = true;
+        assert_eq!(
+            side_rows(&list, &[], Some("w1"), "New chat"),
+            [Label("chat.pinned"), Chat(3), Label("chat.currentProject"), Chat(0), Label("chat.otherProjects"), Chat(1), Label("chat.noProject"), Chat(2)]
+        );
+        // With no project open, every project's chat is another project's.
+        assert_eq!(side_rows(&list, &[], None, "New chat")[2..], [Label("chat.otherProjects"), Chat(0), Chat(1), Label("chat.noProject"), Chat(2)]);
+        // A search lists what it found, archived chats too, the pinned ones first, under no heading.
+        assert_eq!(side_rows(&list, &["p/one".to_owned()], Some("w1"), "New chat"), [Chat(0), Chat(4)]);
+        assert_eq!(side_rows(&list, &["two".to_owned()], Some("w1"), "New chat"), [Chat(3), Chat(1)]);
+        assert!(side_rows(&list, &["nothing".to_owned()], None, "New chat").is_empty());
     }
 
     #[test]
