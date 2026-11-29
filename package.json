@@ -19,7 +19,7 @@
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1"
   },
   "devDependencies": {
-    "@milkdown/crepe": "7.22.3",
+    "@milkdown/crepe": "7.23.0",
     "@milkdown/kit": "7.22.3",
     "@types/node": "22.20.5",
     "@types/react": "18.3.31",
