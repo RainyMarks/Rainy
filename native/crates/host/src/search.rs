@@ -134,7 +134,8 @@ fn replacement(options: &Value, text: &str) -> String {
 }
 
 /// Replace every match line by line, as the search finds them; the new text and the count (single pass per line).
-pub fn replace_in_text(text: &str, regex: &Regex, replacement: &str) -> (String, usize) {
+/// A pattern that runs past fancy-regex's backtracking limit on any line is an error: `replace_all` would panic there.
+pub fn replace_in_text(text: &str, regex: &Regex, replacement: &str) -> Result<(String, usize), fancy_regex::Error> {
     let mut count = 0;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -143,18 +144,18 @@ pub fn replace_in_text(text: &str, regex: &Regex, replacement: &str) -> (String,
         let separator = if rest[end..].starts_with("\r\n") { 2 } else { usize::from(end < rest.len()) };
         let line = &rest[..end];
         let mut line_matches = 0usize;
-        let replaced = regex.replace_all(line, |caps: &fancy_regex::Captures<'_, str>| {
+        let replaced = regex.try_replacen(line, 0, |caps: &fancy_regex::Captures<'_, str>| {
             line_matches += 1;
             let mut expanded = String::new();
             caps.expand(replacement, &mut expanded);
             expanded
-        });
+        })?;
         count += line_matches;
         out.push_str(&replaced);
         out.push_str(&rest[end..end + separator]);
         rest = &rest[end + separator..];
     }
-    (out, count)
+    Ok((out, count))
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -330,7 +331,8 @@ fn replace_file(root: &Root, path: &str, regex: &Regex, replacement: &str) -> Re
     let bytes = std::fs::read(&absolute).map_err(|error| error.to_string())?;
     let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
     let text = std::str::from_utf8(if bom { &bytes[3..] } else { &bytes }).map_err(|_| l("不是 UTF-8 文本，没有替换。", "Not UTF-8 text, so nothing was replaced."))?;
-    let (next, count) = replace_in_text(text, regex, replacement);
+    let (next, count) = replace_in_text(text, regex, replacement)
+        .map_err(|_| l("正则表达式在这个文件里回溯次数超过上限，没有替换。可以把表达式写得更具体一些。", "The regular expression hit its backtracking limit in this file, so nothing was replaced. A more specific expression may work."))?;
     if count > 0 {
         let mut out = if bom { vec![0xef, 0xbb, 0xbf] } else { Vec::new() };
         out.extend_from_slice(next.as_bytes());
@@ -425,10 +427,10 @@ mod tests {
     fn replaces_line_by_line_like_3x() {
         let options = json!({ "pattern": "(\\w+)@", "regex": true, "caseSensitive": true });
         let regex = expression(&options).unwrap();
-        let (text, count) = replace_in_text("a@ b@\r\nc@\n", &regex, &replacement(&options, "<$1>\\n$&"));
+        let (text, count) = replace_in_text("a@ b@\r\nc@\n", &regex, &replacement(&options, "<$1>\\n$&")).unwrap();
         assert_eq!((text.as_str(), count), ("<a>\na@ <b>\nb@\r\n<c>\nc@\n", 3));
         let literal = json!({ "pattern": "a.b", "regex": false });
-        let (text, count) = replace_in_text("a.b axb", &expression(&literal).unwrap(), &replacement(&literal, "$1"));
+        let (text, count) = replace_in_text("a.b axb", &expression(&literal).unwrap(), &replacement(&literal, "$1")).unwrap();
         assert_eq!((text.as_str(), count), ("$1 axb", 1));
         assert!(expression(&json!({ "pattern": "(?<=x)y", "regex": true })).is_ok());
     }
@@ -447,7 +449,7 @@ mod tests {
         // fancy-regex before 0.17 refused a lookbehind without a fixed length ("Look-behind assertion without constant size").
         let options = json!({ "pattern": r"(?<=price:\s*)\d+", "regex": true, "caseSensitive": true });
         assert_eq!(found(&options, "price:   42, cost: 7"), [(9, 11)]);
-        let (text, count) = replace_in_text("price: 42\nprice:3", &expression(&options).unwrap(), &replacement(&options, "<$&>"));
+        let (text, count) = replace_in_text("price: 42\nprice:3", &expression(&options).unwrap(), &replacement(&options, "<$&>")).unwrap();
         assert_eq!((text.as_str(), count), ("price: <42>\nprice:<3>", 2));
     }
 
@@ -457,8 +459,21 @@ mod tests {
         // `(?i)` leak past the group's end, so the replace also changed "aBC" and "abC", which the search did not show.
         let options = json!({ "pattern": "(a(?i)b)c", "regex": true, "caseSensitive": true });
         assert_eq!(found(&options, "aBC abC aBc"), [(8, 11)]);
-        let (text, count) = replace_in_text("aBC abC aBc", &expression(&options).unwrap(), &replacement(&options, "_"));
+        let (text, count) = replace_in_text("aBC abC aBc", &expression(&options).unwrap(), &replacement(&options, "_")).unwrap();
         assert_eq!((text.as_str(), count), ("aBC abC _", 1));
+    }
+
+    #[test]
+    fn a_replace_past_the_backtracking_limit_reports_the_file_and_leaves_it_alone() {
+        // fancy-regex's replace_all unwraps this error, and the Host is built with panic = abort: it used to exit.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("words.txt");
+        std::fs::write(&target, "Straße STRASSE strasse straße\nok\n").unwrap();
+        let root = Root { root_id: "primary".into(), path: dir.path().display().to_string(), title: "t".into(), primary: true };
+        let options = json!({ "pattern": r"(\w+\s?)*\1$", "regex": true, "caseSensitive": true });
+        let error = replace_file(&root, "words.txt", &expression(&options).unwrap(), &replacement(&options, "x")).unwrap_err();
+        assert!(error.contains("回溯") || error.contains("backtracking"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "Straße STRASSE strasse straße\nok\n");
     }
 
     #[test]
