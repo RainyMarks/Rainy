@@ -39,6 +39,9 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_Ke
 
 [dev-dependencies]
 tempfile = "3"
+# GPUI's test platform (TestApp: views drawn with no window or GPU), for the layout tests in src/ui/layout_tests.rs.
+# Never named in the code; it only turns the feature on for test builds.
+gpui-test = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

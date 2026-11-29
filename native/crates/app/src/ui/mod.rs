@@ -8,6 +8,8 @@ pub mod composer;
 pub mod copy;
 pub mod chat;
 pub mod history;
+#[cfg(test)]
+mod layout_tests;
 pub mod manage;
 pub mod markdown;
 pub mod metrics;
