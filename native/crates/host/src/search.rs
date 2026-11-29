@@ -143,7 +143,7 @@ pub fn replace_in_text(text: &str, regex: &Regex, replacement: &str) -> (String,
         let separator = if rest[end..].starts_with("\r\n") { 2 } else { usize::from(end < rest.len()) };
         let line = &rest[..end];
         let mut line_matches = 0usize;
-        let replaced = regex.replace_all(line, |caps: &fancy_regex::Captures<'_>| {
+        let replaced = regex.replace_all(line, |caps: &fancy_regex::Captures<'_, str>| {
             line_matches += 1;
             let mut expanded = String::new();
             caps.expand(replacement, &mut expanded);
@@ -431,6 +431,34 @@ mod tests {
         let (text, count) = replace_in_text("a.b axb", &expression(&literal).unwrap(), &replacement(&literal, "$1"));
         assert_eq!((text.as_str(), count), ("$1 axb", 1));
         assert!(expression(&json!({ "pattern": "(?<=x)y", "regex": true })).is_ok());
+    }
+
+    fn found(options: &Value, line: &str) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        Matcher::compile(options).unwrap().for_each_match(line, |start, end| {
+            found.push((start, end));
+            true
+        });
+        found
+    }
+
+    #[test]
+    fn lookbehinds_of_any_length_work_as_in_javascript() {
+        // fancy-regex before 0.17 refused a lookbehind without a fixed length ("Look-behind assertion without constant size").
+        let options = json!({ "pattern": r"(?<=price:\s*)\d+", "regex": true, "caseSensitive": true });
+        assert_eq!(found(&options, "price:   42, cost: 7"), [(9, 11)]);
+        let (text, count) = replace_in_text("price: 42\nprice:3", &expression(&options).unwrap(), &replacement(&options, "<$&>"));
+        assert_eq!((text.as_str(), count), ("price: <42>\nprice:<3>", 2));
+    }
+
+    #[test]
+    fn search_and_replace_agree_on_a_flag_set_inside_a_group() {
+        // The search runs this pattern on the regex crate and the replace on fancy-regex; before 0.20.1 fancy-regex let
+        // `(?i)` leak past the group's end, so the replace also changed "aBC" and "abC", which the search did not show.
+        let options = json!({ "pattern": "(a(?i)b)c", "regex": true, "caseSensitive": true });
+        assert_eq!(found(&options, "aBC abC aBc"), [(8, 11)]);
+        let (text, count) = replace_in_text("aBC abC aBc", &expression(&options).unwrap(), &replacement(&options, "_"));
+        assert_eq!((text.as_str(), count), ("aBC abC _", 1));
     }
 
     #[test]
