@@ -202,7 +202,9 @@ pub struct UsageSummary {
     pub cost: Option<f64>,
 }
 
-/// A transcript entry as persisted and as shown.
+/// A transcript entry as persisted and as shown. The variants differ a lot in size (an assistant's message is the
+/// largest); they stay inline because entries live in vectors that are read far more often than they are moved.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TranscriptEntry {

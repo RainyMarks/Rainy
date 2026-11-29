@@ -623,10 +623,8 @@ impl Runtime {
         if components.iter().any(|(id, _)| id == "windows-cpp") {
             environment.insert("CMAKE_GENERATOR".into(), "Ninja".into());
         }
-        if let (Some(php), true) = (executables.get("php"), cfg!(windows)) {
-            if let Some(folder) = Path::new(php).parent() {
-                environment.insert("RAINY_PHP_EXTENSION_DIR".into(), folder.join("ext").display().to_string());
-            }
+        if let (Some(php), true) = (executables.get("php"), cfg!(windows)) && let Some(folder) = Path::new(php).parent() {
+            environment.insert("RAINY_PHP_EXTENSION_DIR".into(), folder.join("ext").display().to_string());
         }
         drop(state);
         Ok(Resolved { environment, executables, powershell: self.component_powershell() })

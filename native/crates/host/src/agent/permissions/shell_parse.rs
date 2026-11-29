@@ -43,7 +43,7 @@ fn read_ansi_c_quote(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Op
             out.push(ch);
             continue;
         }
-        let Some(esc) = chars.next() else { return None };
+        let esc = chars.next()?;
         match esc {
             'a' => out.push('\x07'),
             'b' => out.push('\x08'),
@@ -254,7 +254,7 @@ fn decode_ps_encoded_command(raw: &str) -> Option<String> {
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
         .ok()?;
     if bytes.len() >= 2 && bytes.len() % 2 == 0 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
         if let Ok(text) = String::from_utf16(&units)
             && !text.trim().is_empty()
         {
@@ -341,12 +341,8 @@ fn read_balanced_delim(
                 }
             }
             None => {
-                if windows && ch == '`' {
-                    inner.push(ch);
-                    if let Some(next) = chars.next() {
-                        inner.push(next);
-                    }
-                } else if ch == '\\' && !windows {
+                // The escape character (a backtick in PowerShell, a backslash elsewhere) keeps what follows it.
+                if (windows && ch == '`') || (!windows && ch == '\\') {
                     inner.push(ch);
                     if let Some(next) = chars.next() {
                         inner.push(next);

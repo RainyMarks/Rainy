@@ -167,7 +167,7 @@ impl Network {
         }
         // Without an answer the environment decides, which on Windows usually means direct.
         // Do not cache transient IPC failures/timeouts for 30s so recovery happens on the next request.
-        let proxy = match system(format!("{origin}/")).await {
+        match system(format!("{origin}/")).await {
             Ok(answer) => {
                 let resolved = proxy_url(answer.as_deref());
                 let mut answers = self.answers.lock().unwrap();
@@ -179,8 +179,7 @@ impl Network {
                 resolved
             }
             Err(_) => environment_proxy(url),
-        };
-        proxy
+        }
     }
 
     /// The proxy a request to `url` goes through under `settings`; `None` for direct.

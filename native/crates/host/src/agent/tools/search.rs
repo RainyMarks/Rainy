@@ -465,7 +465,7 @@ impl Glob {
         let files = walk(&root, Some(&params.pattern), &self.context, cancelled, Instant::now() + SEARCH_TIMEOUT)?;
         let mut timed: Vec<(PathBuf, std::time::SystemTime)> =
             files.iter().take(GLOB_SORT_LIMIT).map(|file| (file.clone(), std::fs::metadata(file).and_then(|info| info.modified()).unwrap_or(std::time::UNIX_EPOCH))).collect();
-        timed.sort_by(|left, right| right.1.cmp(&left.1));
+        timed.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         let ordered: Vec<&PathBuf> = timed.iter().map(|(file, _)| file).chain(files.iter().skip(GLOB_SORT_LIMIT)).collect();
         let shown: Vec<String> = ordered.iter().take(limit).map(|file| self.context.display(file)).collect();
         let truncated = ordered.len() > limit;

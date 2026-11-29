@@ -315,7 +315,7 @@ pub fn detect_stack(files: &[MapFile], packages: &[MapPackage], declared: &[Stri
         }
         code_lines += file.lines;
     }
-    language_lines.sort_by(|left, right| right.1.cmp(&left.1));
+    language_lines.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let languages: Vec<StackItem> = language_lines
         .iter()
         .enumerate()
@@ -352,7 +352,7 @@ pub fn detect_stack(files: &[MapFile], packages: &[MapPackage], declared: &[Stri
     // Without any known library, the most imported external packages say the most.
     if !rest.iter().any(|item| item.kind == "library" || item.kind == "framework") {
         let mut popular: Vec<&MapPackage> = packages.iter().filter(|item| item.files.len() >= 2).collect();
-        popular.sort_by(|left, right| right.files.len().cmp(&left.files.len()));
+        popular.sort_by_key(|package| std::cmp::Reverse(package.files.len()));
         let popular = popular.into_iter().take(4).map(|item| StackItem { name: item.name.clone(), kind: "library".into() });
         rest.splice(0..0, popular);
     }

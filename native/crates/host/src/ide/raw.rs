@@ -196,13 +196,11 @@ impl TempCleanup {
 
 impl Drop for TempCleanup {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            if std::fs::remove_file(&path).is_err() && cfg!(windows) {
-                for _ in 0..4 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    if std::fs::remove_file(&path).is_ok() {
-                        break;
-                    }
+        if let Some(path) = self.path.take() && std::fs::remove_file(&path).is_err() && cfg!(windows) {
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if std::fs::remove_file(&path).is_ok() {
+                    break;
                 }
             }
         }
@@ -264,14 +262,12 @@ async fn respond_upload(files: Arc<Files>, server: Arc<HostServer>, activity: Ar
     if activity.assert_can_start().is_err() {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }
-    if let Some(len) = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) {
-        if len > MAX_UPLOAD_BYTES {
-            return upload_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too-large",
-                &crate::locale::l("上传文件超过了 512 MiB 大小上限。", "Uploaded file exceeds the 512 MiB size limit."),
-            );
-        }
+    if let Some(len) = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()) && len > MAX_UPLOAD_BYTES {
+        return upload_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too-large",
+            &crate::locale::l("上传文件超过了 512 MiB 大小上限。", "Uploaded file exceeds the 512 MiB size limit."),
+        );
     }
 
     let (ws_owned, root_owned, path_owned) = (workspace.clone(), query.get("r").cloned(), path.clone());

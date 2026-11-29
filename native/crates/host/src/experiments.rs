@@ -295,7 +295,7 @@ impl Experiments {
             let _ = self.save_locked(&records);
         }
         let mut out = records.clone();
-        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out.sort_by_key(|record| std::cmp::Reverse(record.started_at));
         Ok(ExperimentListResponse { experiments: out })
     }
 

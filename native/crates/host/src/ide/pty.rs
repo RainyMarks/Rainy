@@ -194,10 +194,8 @@ impl Pty {
         drop(pair.slave);
         let pid = child.process_id().unwrap_or(0);
         let job = crate::process::ProcessJob::new();
-        if pid != 0 {
-            if !job.as_ref().is_some_and(|job| job.assign_pid(pid)) {
-                crate::process::contain_pid(pid);
-            }
+        if pid != 0 && !job.as_ref().is_some_and(|job| job.assign_pid(pid)) {
+            crate::process::contain_pid(pid);
         }
         let mut reader = match pair.master.try_clone_reader() {
             Ok(reader) => reader,

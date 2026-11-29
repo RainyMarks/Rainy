@@ -26,7 +26,7 @@ pub struct Budget {
 
 /// Split a window; an explicit output limit is never lowered silently.
 pub fn resolve_budget(context_window: u64, max_output: Option<u64>) -> HostResult<Budget> {
-    if context_window < 4096 || context_window > (1 << 53) {
+    if !(4096..=(1 << 53)).contains(&context_window) {
         return Err(HostError::invalid(l("上下文长度必须是至少 4096 的整数。", "The context length must be a whole number of at least 4096.")));
     }
     let output_tokens = max_output.unwrap_or_else(|| 16_000.min(context_window * 16 / 100));
@@ -375,10 +375,8 @@ impl Calibration {
     pub fn observe_for(&mut self, model_key: &str, estimated: u64, reported: u64) {
         if estimated > 0 && reported > 0 {
             let ratio = (reported as f64 / estimated as f64).min(MAX_CALIBRATION_RATIO);
-            if !self.by_model.contains_key(model_key) && self.by_model.len() >= MAX_CALIBRATION_MODELS {
-                if let Some(evict) = self.by_model.keys().next().cloned() {
-                    self.by_model.remove(&evict);
-                }
+            if !self.by_model.contains_key(model_key) && self.by_model.len() >= MAX_CALIBRATION_MODELS && let Some(evict) = self.by_model.keys().next().cloned() {
+                self.by_model.remove(&evict);
             }
             let ratios = self.by_model.entry(model_key.to_owned()).or_default();
             ratios.push(ratio);

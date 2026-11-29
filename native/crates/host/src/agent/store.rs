@@ -907,10 +907,11 @@ mod tests {
         .unwrap();
         store.append(&chat.id, &[later]).await.unwrap();
         assert_eq!(store.search(&words("暗色"), 10)[0].0, chat.id);
-        let searched = store.searched.lock().unwrap();
-        assert!(searched[&chat.id].read > read);
-        assert_eq!(searched[&chat.id].texts.len(), 3);
-        drop(searched);
+        {
+            let searched = store.searched.lock().unwrap();
+            assert!(searched[&chat.id].read > read);
+            assert_eq!(searched[&chat.id].texts.len(), 3);
+        }
         // A file written anew is read again from its start.
         let path = store.path(&chat.id);
         let original = std::fs::read_to_string(&path).unwrap();

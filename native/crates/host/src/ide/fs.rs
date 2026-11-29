@@ -282,12 +282,12 @@ pub fn rename_no_replace(source: &Path, destination: &Path, kind: Kind) -> HostR
                 }
                 return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(rename_exists(&destination)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(rename_exists(destination)),
             Err(_) => {}
         }
     }
     if fs::symlink_metadata(destination).is_ok() {
-        return Err(rename_exists(&destination));
+        return Err(rename_exists(destination));
     }
     fs::rename(source, destination)?;
     Ok(())

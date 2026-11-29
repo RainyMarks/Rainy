@@ -303,16 +303,12 @@ fn resolve_python(context: &ImportContext, from: &str, import: &ImportSpec) -> I
         for name in &import.names {
             let mut with_name = parts.clone();
             with_name.push(name);
-            if let Some(found) = python_module(context, &roots, &with_name) {
-                if !found.ends_with(&format!("{joined}.py")) && !found.ends_with(&format!("{joined}/__init__.py")) && !files.contains(&found) {
-                    files.push(found);
-                }
+            if let Some(found) = python_module(context, &roots, &with_name) && !found.ends_with(&format!("{joined}.py")) && !found.ends_with(&format!("{joined}/__init__.py")) && !files.contains(&found) {
+                files.push(found);
             }
         }
-        if let Some(module) = python_module(context, &roots, &parts) {
-            if !files.contains(&module) {
-                files.push(module);
-            }
+        if let Some(module) = python_module(context, &roots, &parts) && !files.contains(&module) {
+            files.push(module);
         }
         if !files.is_empty() {
             return ImportTarget::files(files);
@@ -442,12 +438,10 @@ pub fn resolve_import(context: &ImportContext, language: &str, from: &str, impor
             ImportTarget::files(if matches.len() == 1 { matches } else { Vec::new() })
         }
         "go" => {
-            if let Some(module) = context.go_module.as_deref() {
-                if spec == module || spec.starts_with(&format!("{module}/")) {
-                    let directory = if spec == module { "" } else { &spec[module.len() + 1..] };
-                    let found = context.directory(directory).and_then(|members| members.iter().find(|path| path.ends_with(".go") && !path.ends_with("_test.go")).cloned());
-                    return ImportTarget::one(found);
-                }
+            if let Some(module) = context.go_module.as_deref() && (spec == module || spec.starts_with(&format!("{module}/"))) {
+                let directory = if spec == module { "" } else { &spec[module.len() + 1..] };
+                let found = context.directory(directory).and_then(|members| members.iter().find(|path| path.ends_with(".go") && !path.ends_with("_test.go")).cloned());
+                return ImportTarget::one(found);
             }
             let parts: Vec<&str> = spec.split('/').collect();
             if !parts[0].contains('.') {

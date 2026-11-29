@@ -9,6 +9,9 @@ license.workspace = true
 name = "Rainy"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 rainy-protocol.workspace = true
 rainy-carrier.workspace = true

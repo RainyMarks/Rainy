@@ -315,10 +315,8 @@ async fn mock_llm_rpc_streaming_patch_read_before_write_approval_and_compaction_
                     assert!(apply_stream_patch(copy, &patch), "StreamPatch must apply cleanly");
                     saw_patch = true;
                 }
-            } else if let Some(msg_val) = data.get("message") {
-                if !msg_val.is_null() {
-                    streamed = Some(serde_json::from_value(msg_val.clone()).expect("valid AssistantMessage"));
-                }
+            } else if let Some(msg_val) = data.get("message") && !msg_val.is_null() {
+                streamed = Some(serde_json::from_value(msg_val.clone()).expect("valid AssistantMessage"));
             }
         }
         if event == "session.entry" && data["sessionId"] == session_id && data["entry"]["kind"] == "assistant" {
@@ -375,18 +373,16 @@ async fn mock_llm_rpc_streaming_patch_read_before_write_approval_and_compaction_
     loop {
         let (event, data) = rpc.next_event(Duration::from_secs(15)).await;
         if event == "session.state" && data["sessionId"] == session_id {
-            if !approved {
-                if let Some(approvals) = data["approvals"].as_array().filter(|a| !a.is_empty()) {
-                    assert_eq!(approvals[0]["toolCallId"], "call_shell_ask");
-                    assert_eq!(approvals[0]["reason"], "command");
-                    rpc.call(
-                        "chat.approve",
-                        json!({ "sessionId": session_id, "toolCallId": "call_shell_ask", "decision": "allow" }),
-                    )
-                    .await
-                    .expect("approve shell");
-                    approved = true;
-                }
+            if !approved && let Some(approvals) = data["approvals"].as_array().filter(|a| !a.is_empty()) {
+                assert_eq!(approvals[0]["toolCallId"], "call_shell_ask");
+                assert_eq!(approvals[0]["reason"], "command");
+                rpc.call(
+                    "chat.approve",
+                    json!({ "sessionId": session_id, "toolCallId": "call_shell_ask", "decision": "allow" }),
+                )
+                .await
+                .expect("approve shell");
+                approved = true;
             }
             if approved && data["status"] == "idle" {
                 break;

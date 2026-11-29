@@ -659,24 +659,22 @@ async fn collect_gpus(include_processes: bool) -> Vec<GpuInfo> {
     let mut entries = parse_nvidia_smi_gpus(&String::from_utf8_lossy(&output.stdout));
     if include_processes && !entries.is_empty() {
         let app_args = ["--query-compute-apps=gpu_uuid,pid,used_memory,process_name", "--format=csv,noheader,nounits"];
-        if let Ok(app_out) = crate::process::run(smi, &app_args, &cwd, &env, 256 * 1024, Some(NVIDIA_SMI_TIMEOUT)).await {
-            if app_out.success {
-                #[cfg_attr(not(unix), allow(unused_mut))]
-                let mut apps = parse_nvidia_smi_apps(&String::from_utf8_lossy(&app_out.stdout));
-                #[cfg(unix)]
-                {
-                    let passwd = load_etc_passwd();
-                    for (_, proc_info) in &mut apps {
-                        if let Some(uid) = read_proc_uid(proc_info.pid) {
-                            proc_info.uid = Some(uid);
-                            proc_info.user = passwd.get(&uid).cloned();
-                        }
+        if let Ok(app_out) = crate::process::run(smi, &app_args, &cwd, &env, 256 * 1024, Some(NVIDIA_SMI_TIMEOUT)).await && app_out.success {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut apps = parse_nvidia_smi_apps(&String::from_utf8_lossy(&app_out.stdout));
+            #[cfg(unix)]
+            {
+                let passwd = load_etc_passwd();
+                for (_, proc_info) in &mut apps {
+                    if let Some(uid) = read_proc_uid(proc_info.pid) {
+                        proc_info.uid = Some(uid);
+                        proc_info.user = passwd.get(&uid).cloned();
                     }
                 }
-                for (uuid, proc_info) in apps {
-                    if let Some((_, gpu)) = entries.iter_mut().find(|(u, _)| *u == uuid) {
-                        gpu.processes.push(proc_info);
-                    }
+            }
+            for (uuid, proc_info) in apps {
+                if let Some((_, gpu)) = entries.iter_mut().find(|(u, _)| *u == uuid) {
+                    gpu.processes.push(proc_info);
                 }
             }
         }

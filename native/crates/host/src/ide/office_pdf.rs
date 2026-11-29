@@ -112,10 +112,8 @@ impl OfficePdfStore {
         let now = Instant::now();
         let expired: Vec<String> = entries.iter().filter(|(_, e)| now >= e.expires_at).map(|(k, _)| k.clone()).collect();
         for key in expired {
-            if let Some(entry) = entries.remove(&key) {
-                if entry.delete_after_read {
-                    remove_temp_pdf(&entry.path);
-                }
+            if let Some(entry) = entries.remove(&key) && entry.delete_after_read {
+                remove_temp_pdf(&entry.path);
             }
         }
     }
@@ -162,10 +160,8 @@ impl OfficePdfStore {
             let Some(oldest) = entries.iter().min_by_key(|(_, e)| e.created_at).map(|(k, _)| k.clone()) else {
                 break;
             };
-            if let Some(evicted) = entries.remove(&oldest) {
-                if evicted.delete_after_read {
-                    remove_temp_pdf(&evicted.path);
-                }
+            if let Some(evicted) = entries.remove(&oldest) && evicted.delete_after_read {
+                remove_temp_pdf(&evicted.path);
             }
         }
         entries.insert(token.clone(), Entry { path, delete_after_read, created_at: now, expires_at: now + TOKEN_TTL });

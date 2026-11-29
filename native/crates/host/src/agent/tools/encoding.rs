@@ -40,7 +40,7 @@ const SNIFF_BYTES: usize = 8192;
 /// A file's text; nothing for binary content and bytes that are neither UTF-8, UTF-16 with a mark nor GB18030.
 pub fn decode(bytes: &[u8]) -> Option<Decoded> {
     let utf16 = |body: &[u8], little: bool| -> String {
-        let units: Vec<u16> = body.chunks_exact(2).map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) }).collect();
+        let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) }).collect();
         let mut text = String::from_utf16_lossy(&units);
         if body.len() % 2 == 1 {
             text.push('\u{fffd}');

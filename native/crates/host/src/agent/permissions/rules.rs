@@ -137,7 +137,7 @@ fn extract_subcommand<'a>(program: &str, words: &'a [String], reject_dangerous: 
 /// Extract Python `-m <module>` / `--module <module>` / bundled `-um <module>` when present.
 /// Skips Python options that take a separate value (`-X`, `-W`, `--check-hash-based-pycs`) so their value is not
 /// mistaken for a script path. Returns `Ok(Some(module))`, `Ok(None)`, or `Err(())` for malformed `-m`.
-fn python_module<'a>(words: &'a [String]) -> Result<Option<&'a str>, ()> {
+fn python_module(words: &[String]) -> Result<Option<&str>, ()> {
     let mut index = 1;
     while index < words.len() {
         let arg = words[index].as_str();

@@ -44,13 +44,13 @@ impl Collector {
     fn push(&mut self, chunk: &[u8]) {
         let before = self.total;
         self.total += chunk.len();
-        if self.file.is_none() && self.total > TAIL_BYTES {
-            if let Some(path) = (self.spill)()
-                && let Ok(mut file) = std::fs::File::create(&path)
-            {
-                let _ = file.write_all(&self.tail);
-                self.file = Some((path, file));
-            }
+        if self.file.is_none()
+            && self.total > TAIL_BYTES
+            && let Some(path) = (self.spill)()
+            && let Ok(mut file) = std::fs::File::create(&path)
+        {
+            let _ = file.write_all(&self.tail);
+            self.file = Some((path, file));
         }
         if let Some((_, file)) = &mut self.file
             && before < SPILL_BYTES

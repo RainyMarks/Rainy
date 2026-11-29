@@ -80,8 +80,7 @@ fn one_line(text: &str, chars: usize) -> String {
 /// The names a post mentions (`@parser`, `@all`), in order, without repeats.
 pub fn mentions(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
+    for (index, ch) in text.char_indices() {
         if ch != '@' {
             continue;
         }

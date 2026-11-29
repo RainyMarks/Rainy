@@ -294,12 +294,12 @@ impl Session {
                             }
                             ExternalEvent::ModelsListed(models) => {
                                 if self.services.external.remember_models(&backend.kind, models) {
-                                    self.services.rpc.emit("external.changed", &self.services.external.status());
+                                    self.services.rpc.emit("external.changed", self.services.external.status());
                                 }
                             }
                             ExternalEvent::QuotaUpdated(quota) => {
                                 if self.services.external.note_quota(&backend.kind, quota) {
-                                    self.services.rpc.emit("external.changed", &self.services.external.status());
+                                    self.services.rpc.emit("external.changed", self.services.external.status());
                                 }
                             }
                             ExternalEvent::CommandsUpdated(commands) => {
@@ -482,10 +482,8 @@ impl Session {
                                         self.inner.lock().unwrap().error = Some(err);
                                     }
                                     self.on_reply(&reply).await;
-                                } else if stop_reason == "aborted" {
-                                    if let Some(run) = &mut self.inner.lock().unwrap().run {
-                                        run.aborted = true;
-                                    }
+                                } else if stop_reason == "aborted" && let Some(run) = &mut self.inner.lock().unwrap().run {
+                                    run.aborted = true;
                                 }
                                 break;
                             }
@@ -528,7 +526,7 @@ impl Session {
                         let (external, rpc, kind, cwd) = (self.services.external.clone(), self.services.rpc.clone(), backend.kind.clone(), PathBuf::from(&self.chat().cwd));
                         tokio::spawn(async move {
                             if external.refresh_quota(&kind, false, &cwd).await {
-                                rpc.emit("external.changed", &external.status());
+                                rpc.emit("external.changed", external.status());
                             }
                         });
                     }

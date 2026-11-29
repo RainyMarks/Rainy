@@ -27,7 +27,7 @@ impl Agent {
                 let (external, home) = (&background.services.external, &background.services.env.home);
                 let (codex, agy) = tokio::join!(external.list_models_if_unknown("codex", home), external.list_models_if_unknown("antigravity", home));
                 if codex || agy {
-                    background.services.rpc.emit("external.changed", &external.status());
+                    background.services.rpc.emit("external.changed", external.status());
                 }
             });
             Ok(agent.services.external.status())
@@ -41,7 +41,7 @@ impl Agent {
             let external = &agent.services.external;
             let (quota, models) = tokio::join!(external.refresh_quota(&kind, force, &cwd), external.list_models_if_unknown(&kind, &cwd));
             if quota || models {
-                agent.services.rpc.emit("external.changed", &external.status());
+                agent.services.rpc.emit("external.changed", external.status());
             }
             Ok(external.status())
         });

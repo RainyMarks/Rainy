@@ -151,7 +151,7 @@ fn describe(map: &ProjectMap, group: Group, outside: bool) -> MapNode {
         }
     }
     let name = &group.id[group.id.rfind('/').map_or(0, |slash| slash + 1)..];
-    kinds.sort_by(|left, right| right.1.cmp(&left.1));
+    kinds.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let mut kind = kinds.first().map_or("other", |entry| entry.0).to_owned();
     if group.node_type == NodeType::Directory && TEST_DIRECTORY.is_match(name) {
         kind = "test".into();
@@ -159,7 +159,7 @@ fn describe(map: &ProjectMap, group: Group, outside: bool) -> MapNode {
         kind = "doc".into();
     }
     languages.retain(|entry| entry.1 > 0);
-    languages.sort_by(|left, right| right.1.cmp(&left.1));
+    languages.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let openable = group.node_type == NodeType::Directory && group.files.len() > 1;
     MapNode { id: group.id, node_type: group.node_type, outside, kind, files: group.files, lines, languages, openable }
 }
@@ -221,7 +221,7 @@ pub fn map_view(map: &ProjectMap, scope: &str) -> MapView {
             }
         }
     };
-    for pair in map.imports.chunks_exact(2) {
+    for pair in map.imports.as_chunks::<2>().0 {
         let (from, to) = (pair[0], pair[1]);
         match (node_of.get(&from), node_of.get(&to)) {
             (Some(source), Some(target)) => {

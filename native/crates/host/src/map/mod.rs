@@ -121,10 +121,8 @@ const EXPLAIN_MAX_TOKENS: u64 = 6000;
 
 fn insert_cached_map(cache: &Mutex<HashMap<String, (Arc<ProjectMap>, Instant)>>, key: String, map: Arc<ProjectMap>) {
     let mut guard = cache.lock().unwrap();
-    if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_MAPS {
-        if let Some(oldest) = guard.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
-            guard.remove(&oldest);
-        }
+    if !guard.contains_key(&key) && guard.len() >= MAX_CACHED_MAPS && let Some(oldest) = guard.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+        guard.remove(&oldest);
     }
     guard.insert(key, (map, Instant::now()));
 }
@@ -169,7 +167,7 @@ pub fn explain_outline(map: &ProjectMap) -> (Vec<String>, Vec<String>) {
         lines.push(describe_node(map, &top, node));
     }
     let mut inner: Vec<&graph::MapNode> = top.nodes.iter().filter(|node| !node.outside && node.openable && (node.kind == "code" || node.kind == "test")).collect();
-    inner.sort_by(|left, right| right.lines.cmp(&left.lines));
+    inner.sort_by_key(|node| std::cmp::Reverse(node.lines));
     for parent in inner {
         if ids.len() >= EXPLAIN_MAX_NODES {
             break;
@@ -243,8 +241,8 @@ impl ProjectMaps {
             return Ok(json!({ "path": path, "known": false }));
         };
         let file = |index: usize| json!({ "path": map.files[index].path, "lines": map.files[index].lines, "kind": map.files[index].kind });
-        let mut imports: Vec<usize> = map.imports.chunks_exact(2).filter(|pair| pair[0] == index).map(|pair| pair[1]).collect();
-        let mut imported_by: Vec<usize> = map.imports.chunks_exact(2).filter(|pair| pair[1] == index).map(|pair| pair[0]).collect();
+        let mut imports: Vec<usize> = map.imports.as_chunks::<2>().0.iter().filter(|pair| pair[0] == index).map(|pair| pair[1]).collect();
+        let mut imported_by: Vec<usize> = map.imports.as_chunks::<2>().0.iter().filter(|pair| pair[1] == index).map(|pair| pair[0]).collect();
         for list in [&mut imports, &mut imported_by] {
             list.sort_by(|left, right| map.files[*left].path.cmp(&map.files[*right].path));
             list.dedup();
@@ -490,8 +488,8 @@ fn extract_module_deps(map: &ProjectMap, raw_path: &str) -> ModuleDeps {
         }
     });
     if let Some(index) = exact {
-        let mut imports: Vec<String> = map.imports.chunks_exact(2).filter(|pair| pair[0] == index).map(|pair| map.files[pair[1]].path.clone()).collect();
-        let mut imported_by: Vec<String> = map.imports.chunks_exact(2).filter(|pair| pair[1] == index).map(|pair| map.files[pair[0]].path.clone()).collect();
+        let mut imports: Vec<String> = map.imports.as_chunks::<2>().0.iter().filter(|pair| pair[0] == index).map(|pair| map.files[pair[1]].path.clone()).collect();
+        let mut imported_by: Vec<String> = map.imports.as_chunks::<2>().0.iter().filter(|pair| pair[1] == index).map(|pair| map.files[pair[0]].path.clone()).collect();
         let mut external_packages: Vec<String> = map.packages.iter().filter(|pkg| pkg.files.contains(&index)).map(|pkg| pkg.name.clone()).collect();
         for list in [&mut imports, &mut imported_by, &mut external_packages] {
             list.sort();
@@ -516,7 +514,7 @@ fn extract_module_deps(map: &ProjectMap, raw_path: &str) -> ModuleDeps {
     let lines: u64 = members.iter().map(|&idx| map.files[idx].lines).sum();
     let mut imports = Vec::new();
     let mut imported_by = Vec::new();
-    for pair in map.imports.chunks_exact(2) {
+    for pair in map.imports.as_chunks::<2>().0 {
         let from_in = members.contains(&pair[0]);
         let to_in = members.contains(&pair[1]);
         if from_in && !to_in {

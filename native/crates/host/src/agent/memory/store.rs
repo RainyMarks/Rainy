@@ -106,7 +106,7 @@ impl Document {
 
 /// The hash a deleted note is remembered by, so it is not generated again.
 pub fn digest(text: &str) -> String {
-    crate::text::sha256_hex(text.trim().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+    crate::text::sha256_hex(text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
 }
 
 /// Leave out common credential material before model input or note storage.

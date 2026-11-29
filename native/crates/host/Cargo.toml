@@ -10,6 +10,9 @@ description = "The Rainy Host: agent, editor services and files for one executio
 name = "rainy-host"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

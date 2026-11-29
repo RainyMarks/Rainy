@@ -66,23 +66,17 @@ fn valid_dimension(value: &Value) -> bool {
 fn check_layout(layout: &Value) -> HostResult<()> {
     let object = layout.as_object().ok_or_else(invalid)?;
     for key in ["sidebarWidth", "agentWidth", "bottomHeight"] {
-        if let Some(value) = object.get(key) {
-            if !valid_dimension(value) {
-                return Err(invalid());
-            }
+        if let Some(value) = object.get(key) && !valid_dimension(value) {
+            return Err(invalid());
         }
     }
     for key in ["sidebarVisible", "agentVisible", "bottomVisible"] {
-        if let Some(value) = object.get(key) {
-            if !value.is_null() && !value.is_boolean() {
-                return Err(invalid());
-            }
-        }
-    }
-    if let Some(value) = object.get("bottomTab") {
-        if !value.is_null() && !value.as_str().is_some_and(|tab| (1..=64).contains(&tab.len())) {
+        if let Some(value) = object.get(key) && !value.is_null() && !value.is_boolean() {
             return Err(invalid());
         }
+    }
+    if let Some(value) = object.get("bottomTab") && !value.is_null() && !value.as_str().is_some_and(|tab| (1..=64).contains(&tab.len())) {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -99,15 +93,11 @@ fn check_tab(tab: &Value) -> HostResult<(String, String)> {
     if !(tab["view"].is_null() || tab["view"].as_str().is_some_and(|view| (1..=64).contains(&view.len()))) {
         return Err(invalid());
     }
-    if let Some(cursor) = tab.get("cursor").filter(|v| !v.is_null()) {
-        if !cursor.is_object() && !cursor.is_number() {
-            return Err(invalid());
-        }
+    if let Some(cursor) = tab.get("cursor").filter(|v| !v.is_null()) && !cursor.is_object() && !cursor.is_number() {
+        return Err(invalid());
     }
-    if let Some(scroll) = tab.get("scroll").filter(|v| !v.is_null()) {
-        if !scroll.is_object() && !scroll.is_number() {
-            return Err(invalid());
-        }
+    if let Some(scroll) = tab.get("scroll").filter(|v| !v.is_null()) && !scroll.is_object() && !scroll.is_number() {
+        return Err(invalid());
     }
     Ok((kind.to_owned(), entry_identity(tab)?))
 }
@@ -197,11 +187,9 @@ fn salvage_state(raw: Option<Value>) -> Value {
     let mut tab_ids = HashSet::new();
     if let Some(items) = src.get("tabs").and_then(Value::as_array) {
         for tab in items.iter().take(MAX_TABS) {
-            if let Ok((kind, id)) = check_tab(tab) {
-                if seen_tabs.insert(format!("{kind}:{id}")) {
-                    tab_ids.insert(id);
-                    valid_tabs.push(tab.clone());
-                }
+            if let Ok((kind, id)) = check_tab(tab) && seen_tabs.insert(format!("{kind}:{id}")) {
+                tab_ids.insert(id);
+                valid_tabs.push(tab.clone());
             }
         }
     }
@@ -245,10 +233,8 @@ fn salvage_state(raw: Option<Value>) -> Value {
     let mut valid_buffers = Vec::new();
     if let Some(items) = src.get("buffers").and_then(Value::as_array) {
         for buf in items.iter().take(MAX_BUFFERS) {
-            if let Ok(id) = check_buffer(buf) {
-                if buf["content"].as_str().map_or(0, str::len) <= MAX_BUFFER_BYTES && seen_buffers.insert(id) {
-                    valid_buffers.push(buf.clone());
-                }
+            if let Ok(id) = check_buffer(buf) && buf["content"].as_str().map_or(0, str::len) <= MAX_BUFFER_BYTES && seen_buffers.insert(id) {
+                valid_buffers.push(buf.clone());
             }
         }
     }
@@ -270,10 +256,8 @@ fn salvage_state(raw: Option<Value>) -> Value {
     }
     out.insert("layout".into(), Value::Object(layout));
 
-    if let Some(execution) = src.get("execution").filter(|e| !e.is_null()) {
-        if super::execution::check_configuration(execution).is_ok() {
-            out.insert("execution".into(), execution.clone());
-        }
+    if let Some(execution) = src.get("execution").filter(|e| !e.is_null()) && super::execution::check_configuration(execution).is_ok() {
+        out.insert("execution".into(), execution.clone());
     }
 
     let data = Value::Object(out);

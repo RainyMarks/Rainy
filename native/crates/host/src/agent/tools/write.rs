@@ -216,7 +216,7 @@ impl Edit {
             context.observations.record(&absolute, Some(written));
         }
         context.touched(&absolute);
-        let before = (bytes.len() as u64 <= MAX_SNAPSHOT_BYTES).then(|| Some(bytes));
+        let before = (bytes.len() as u64 <= MAX_SNAPSHOT_BYTES).then_some(Some(bytes));
         let undoable = keep_for_undo(context, &call_id, &absolute, before, output).await;
         let message = if params.replace_all {
             format!("The file {display} has been updated. All occurrences were successfully replaced.")

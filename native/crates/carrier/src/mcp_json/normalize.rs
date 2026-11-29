@@ -789,10 +789,10 @@ pub fn import_key(entry: &ImportedServer) -> String {
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
-    let mut chunks = bytes.chunks_exact(2);
-    let units = (&mut chunks).map(|pair| if big_endian { u16::from_be_bytes([pair[0], pair[1]]) } else { u16::from_le_bytes([pair[0], pair[1]]) });
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(|pair| if big_endian { u16::from_be_bytes(*pair) } else { u16::from_le_bytes(*pair) });
     let mut out: String = char::decode_utf16(units).map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
-    if !chunks.remainder().is_empty() {
+    if !rest.is_empty() {
         out.push(char::REPLACEMENT_CHARACTER);
     }
     out

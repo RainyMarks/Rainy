@@ -83,10 +83,8 @@ impl Owner {
             if let Some(job) = &self.job {
                 job.terminate();
             }
-            if let Some(pid) = child.id() {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(kill_pid_tree(pid));
-                }
+            if let Some(pid) = child.id() && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(kill_pid_tree(pid));
             }
             let _ = child.start_kill();
             return Err(stopped_error());

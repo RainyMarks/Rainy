@@ -529,31 +529,20 @@ impl Languages {
     /// The build folder of the project's active CMake run profile, or an auto-detected `compile_commands.json`
     /// directory (`root` or `root/build`) for non-CMake C/C++ projects.
     fn compile_commands(&self, workspace_id: Option<&str>, root: &Path) -> Option<PathBuf> {
-        if let Some(workspace_id) = workspace_id {
-            if let Ok(state) = self.state.get(workspace_id) {
-                let configuration = &state["data"]["execution"];
-                if let Some(profiles) = configuration["profiles"].as_array() {
-                    let native = |profile: &&Value| profile["language"] == "c" || profile["language"] == "cpp";
-                    let active = profiles.iter().find(|profile| profile["name"] == configuration["activeProfile"]).filter(native);
-                    if let Some(profile) = active.or_else(|| profiles.iter().find(native)) {
-                        if profile["build"]["kind"] == "cmake" {
-                            if let Some(dir) = profile["build"]["buildDirectory"]
-                                .as_str()
-                                .and_then(|dir| super::resolve::workspace_path(root, dir, None).ok())
-                            {
-                                return Some(dir);
-                            }
-                        }
-                    }
+        if let Some(workspace_id) = workspace_id && let Ok(state) = self.state.get(workspace_id) {
+            let configuration = &state["data"]["execution"];
+            if let Some(profiles) = configuration["profiles"].as_array() {
+                let native = |profile: &&Value| profile["language"] == "c" || profile["language"] == "cpp";
+                let active = profiles.iter().find(|profile| profile["name"] == configuration["activeProfile"]).filter(native);
+                if let Some(profile) = active.or_else(|| profiles.iter().find(native))
+                    && profile["build"]["kind"] == "cmake"
+                    && let Some(dir) = profile["build"]["buildDirectory"].as_str().and_then(|dir| super::resolve::workspace_path(root, dir, None).ok())
+                {
+                    return Some(dir);
                 }
             }
         }
-        for candidate in [root.to_path_buf(), root.join("build")] {
-            if candidate.join("compile_commands.json").is_file() {
-                return Some(candidate);
-            }
-        }
-        None
+        [root.to_path_buf(), root.join("build")].into_iter().find(|candidate| candidate.join("compile_commands.json").is_file())
     }
 
     fn insert_published_cache(&self, key: String, file_version: String, diagnostics: Vec<DiagnosticItem>) {
@@ -647,15 +636,13 @@ impl Languages {
         // Fast path: reuse up-to-date diagnostics published by an active editor LSP connection.
         {
             let cache = self.published_cache.lock().unwrap();
-            if let Some(hit) = cache.get(&path_cache_key(&canonical_file)) {
-                if hit.file_version == info.version && hit.updated_at.elapsed() <= DIAG_CACHE_TTL {
-                    return Ok(DiagnosticsReport {
-                        language: Some(language.to_owned()),
-                        available: true,
-                        unavailable_reason: None,
-                        diagnostics: hit.diagnostics.clone(),
-                    });
-                }
+            if let Some(hit) = cache.get(&path_cache_key(&canonical_file)) && hit.file_version == info.version && hit.updated_at.elapsed() <= DIAG_CACHE_TTL {
+                return Ok(DiagnosticsReport {
+                    language: Some(language.to_owned()),
+                    available: true,
+                    unavailable_reason: None,
+                    diagnostics: hit.diagnostics.clone(),
+                });
             }
         }
 

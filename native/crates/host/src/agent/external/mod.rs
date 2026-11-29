@@ -851,7 +851,7 @@ async fn list_agy_models(binary: &Path, cwd: &Path, env: &std::collections::BTre
     }
     // The progress line comes first on stderr, an error after it.
     let errors = crate::process::console_text(&output.stderr);
-    let said: String = text.lines().map(str::trim).find(|line| !line.is_empty()).or_else(|| errors.lines().map(str::trim).filter(|line| !line.is_empty()).last()).unwrap_or_default().chars().take(160).collect();
+    let said: String = text.lines().map(str::trim).find(|line| !line.is_empty()).or_else(|| errors.lines().map(str::trim).rfind(|line| !line.is_empty())).unwrap_or_default().chars().take(160).collect();
     Err(l(&format!("agy 没有列出模型：{said}"), &format!("agy listed no models: {said}")))
 }
 

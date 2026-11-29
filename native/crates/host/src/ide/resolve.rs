@@ -100,10 +100,8 @@ pub fn check_run_configuration(value: &Value) -> HostResult<()> {
             return invalid("Use a dotted Python module name.");
         }
     }
-    if let Some(arguments) = object.get("arguments").filter(|value| !value.is_null()) {
-        if !arguments.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|text| !text.contains('\0')))) {
-            return invalid("Arguments must be text.");
-        }
+    if let Some(arguments) = object.get("arguments").filter(|value| !value.is_null()) && !arguments.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|text| !text.contains('\0')))) {
+        return invalid("Arguments must be text.");
     }
     if let Some(environment) = object.get("environment").filter(|value| !value.is_null()) {
         let Some(map) = environment.as_object() else { return invalid("The environment must be an object.") };

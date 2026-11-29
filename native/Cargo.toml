@@ -9,6 +9,14 @@ edition = "2024"
 publish = false
 license = "GPL-3.0-only"
 
+# What clippy lets pass in every crate (each has `[lints] workspace = true`); everything else it warns about fails CI,
+# which runs it with `-D warnings`.
+[workspace.lints.clippy]
+# Callback, channel and handler types are spelled where they are used; an alias for each would only hide them.
+type_complexity = "allow"
+# A few helpers take one argument per field of the request they pass on.
+too_many_arguments = "allow"
+
 [workspace.dependencies]
 rainy-protocol = { path = "crates/protocol" }
 rainy-carrier = { path = "crates/carrier" }

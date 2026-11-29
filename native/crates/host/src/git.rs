@@ -139,10 +139,8 @@ pub fn parse_status(output: &str, prefix: &str) -> Value {
             if let Some(path) = local(&field.split(' ').skip(10).collect::<Vec<_>>().join(" ")) {
                 add(json!({ "path": path, "unstaged": "conflicted" }), &mut files);
             }
-        } else if let Some(path) = field.strip_prefix("? ") {
-            if let Some(path) = local(path) {
-                add(json!({ "path": path, "unstaged": "untracked" }), &mut files);
-            }
+        } else if let Some(path) = field.strip_prefix("? ") && let Some(path) = local(path) {
+            add(json!({ "path": path, "unstaged": "untracked" }), &mut files);
         }
         index += 1;
     }

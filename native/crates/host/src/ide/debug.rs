@@ -179,10 +179,8 @@ impl DebugSession {
         }
         let total = value["namedVariables"].as_i64().unwrap_or(0) + value["indexedVariables"].as_i64().unwrap_or(0);
         let mut inner = self.inner.lock().unwrap();
-        if inner.variable_counts.len() > MAX_VARIABLES * MAX_STACK_FRAMES {
-            if let Some(first) = inner.variable_counts.keys().next().copied() {
-                inner.variable_counts.remove(&first);
-            }
+        if inner.variable_counts.len() > MAX_VARIABLES * MAX_STACK_FRAMES && let Some(first) = inner.variable_counts.keys().next().copied() {
+            inner.variable_counts.remove(&first);
         }
         inner.variable_counts.insert(reference, total);
     }
@@ -747,10 +745,8 @@ impl DebugSession {
                     session.inner.lock().unwrap().active = Some(peer.clone());
                 }
                 let result = session.initialize(&peer, &request, arguments).await;
-                if let Err(failure) = &result {
-                    if !session.closing() {
-                        session.fail(&failure.message);
-                    }
+                if let Err(failure) = &result && !session.closing() {
+                    session.fail(&failure.message);
                 }
                 result
             });

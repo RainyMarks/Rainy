@@ -248,25 +248,23 @@ async fn route(server: &Arc<HostServer>, request: Request) -> Response {
         return status(StatusCode::BAD_REQUEST);
     };
     let headers = request.headers();
-    if url.path() == "/" && server.authority_ok(headers) {
-        if let Some(token) = url.query_pairs().find(|(name, _)| name == "token").map(|(_, value)| value.into_owned()) {
-            if !constant_time_eq(token.as_bytes(), server.launch_token.as_bytes()) {
-                return status(StatusCode::FORBIDDEN);
-            }
-            // `next` lets a pane land on its own page; only paths on this origin are followed.
-            let next = url.query_pairs().find(|(name, _)| name == "next").map(|(_, value)| value.into_owned()).unwrap_or_else(|| "/".to_owned());
-            let next = if local_path(&next) { next } else { "/".to_owned() };
-            let mut response = status(StatusCode::FOUND);
-            let headers = response.headers_mut();
-            if let Ok(cookie) = HeaderValue::from_str(&format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", server.secret)) {
-                headers.insert(header::SET_COOKIE, cookie);
-            }
-            if let Ok(location) = HeaderValue::from_str(&next) {
-                headers.insert(header::LOCATION, location);
-            }
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return response;
+    if url.path() == "/" && server.authority_ok(headers) && let Some(token) = url.query_pairs().find(|(name, _)| name == "token").map(|(_, value)| value.into_owned()) {
+        if !constant_time_eq(token.as_bytes(), server.launch_token.as_bytes()) {
+            return status(StatusCode::FORBIDDEN);
         }
+        // `next` lets a pane land on its own page; only paths on this origin are followed.
+        let next = url.query_pairs().find(|(name, _)| name == "next").map(|(_, value)| value.into_owned()).unwrap_or_else(|| "/".to_owned());
+        let next = if local_path(&next) { next } else { "/".to_owned() };
+        let mut response = status(StatusCode::FOUND);
+        let headers = response.headers_mut();
+        if let Ok(cookie) = HeaderValue::from_str(&format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Strict", server.secret)) {
+            headers.insert(header::SET_COOKIE, cookie);
+        }
+        if let Ok(location) = HeaderValue::from_str(&next) {
+            headers.insert(header::LOCATION, location);
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
     }
     if !server.authenticated(headers) {
         return status(StatusCode::FORBIDDEN);

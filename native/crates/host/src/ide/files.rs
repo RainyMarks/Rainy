@@ -667,10 +667,8 @@ impl Files {
                     let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
                     if parent.is_empty() {
                         directories.push(workspace.root.clone());
-                    } else if let Ok(folder) = self.observe(workspace, parent, true, true) {
-                        if folder.info.kind == Kind::Directory {
-                            directories.push(folder.target);
-                        }
+                    } else if let Ok(folder) = self.observe(workspace, parent, true, true) && folder.info.kind == Kind::Directory {
+                        directories.push(folder.target);
                     }
                 }
                 Err(error) => return Err(error),

@@ -267,7 +267,7 @@ fn outline_of(root: &Path, file: &MapFile) -> Option<String> {
 fn central_files(map: &ProjectMap) -> Vec<usize> {
     let mut used_by = vec![0usize; map.files.len()];
     let mut uses = vec![0usize; map.files.len()];
-    for pair in map.imports.chunks_exact(2) {
+    for pair in map.imports.as_chunks::<2>().0 {
         uses[pair[0]] += 1;
         used_by[pair[1]] += 1;
     }
@@ -335,7 +335,7 @@ pub fn material(map: &ProjectMap, root: &Path, locale: &str) -> String {
     }
     let mut used_by: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut uses: HashMap<usize, Vec<usize>> = HashMap::new();
-    for pair in map.imports.chunks_exact(2) {
+    for pair in map.imports.as_chunks::<2>().0 {
         uses.entry(pair[0]).or_default().push(pair[1]);
         used_by.entry(pair[1]).or_default().push(pair[0]);
     }

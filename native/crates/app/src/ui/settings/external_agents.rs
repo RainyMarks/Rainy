@@ -586,20 +586,18 @@ impl ExternalAgentsCard {
             );
         }
 
-        if !agent.installed || expanded {
-            if install_hint.is_some() || login_hint.is_some() {
-                let mut guide = v_flex()
-                    .gap_1p5()
-                    .pt_1()
-                    .child(div().text_xs().font_medium().text_color(theme.muted_foreground).child(trf(cx, "external.installGuide", &[("os", &os_label)])));
-                if let Some(cmd) = install_hint {
-                    guide = guide.child(self.render_copy_row(format!("ext-copy-install-{index}"), tr(cx, "external.installCmd"), cmd, cx));
-                }
-                if let Some(cmd) = login_hint {
-                    guide = guide.child(self.render_copy_row(format!("ext-copy-login-{index}"), tr(cx, "external.loginCmd"), cmd, cx));
-                }
-                container = container.child(guide);
+        if (!agent.installed || expanded) && (install_hint.is_some() || login_hint.is_some()) {
+            let mut guide = v_flex()
+                .gap_1p5()
+                .pt_1()
+                .child(div().text_xs().font_medium().text_color(theme.muted_foreground).child(trf(cx, "external.installGuide", &[("os", &os_label)])));
+            if let Some(cmd) = install_hint {
+                guide = guide.child(self.render_copy_row(format!("ext-copy-install-{index}"), tr(cx, "external.installCmd"), cmd, cx));
             }
+            if let Some(cmd) = login_hint {
+                guide = guide.child(self.render_copy_row(format!("ext-copy-login-{index}"), tr(cx, "external.loginCmd"), cmd, cx));
+            }
+            container = container.child(guide);
         }
 
         if expanded && let Some(draft) = self.drafts.get(&key) {

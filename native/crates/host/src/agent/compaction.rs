@@ -388,7 +388,7 @@ mod tests {
 
         // A single oversized message still yields a fallback span so compaction cannot deadlock.
         let giant = Item { entry_id: "g0".into(), number: 1, message: Message::user("x".repeat(80_000)) };
-        assert_eq!(select_span(&[giant.clone()], &budget, Some("g0"), false), Some((0, 0)));
+        assert_eq!(select_span(std::slice::from_ref(&giant), &budget, Some("g0"), false), Some((0, 0)));
         let trimmed = truncate_message_to_fit(&giant.message, 500);
         assert!(estimate_messages("", &[], &[trimmed]) < 2000);
     }

@@ -771,13 +771,11 @@ impl Session {
 
     /// Publish run state again after Settings changed the default mode or the models; the meter takes the new window.
     pub fn refresh(&self) {
-        if let Some(budget) = self.resolved().and_then(|resolved| resolve_budget(resolved.setup.context_window, resolved.setup.max_tokens).ok()) {
-            if let Some(context) = &mut self.inner.lock().unwrap().context {
-                context.context_window = budget.context_window as f64;
-                context.input_limit = budget.input_limit as f64;
-                context.output_tokens = budget.output_tokens as f64;
-                context.compact_at = budget.compact_at as f64;
-            }
+        if let Some(budget) = self.resolved().and_then(|resolved| resolve_budget(resolved.setup.context_window, resolved.setup.max_tokens).ok()) && let Some(context) = &mut self.inner.lock().unwrap().context {
+            context.context_window = budget.context_window as f64;
+            context.input_limit = budget.input_limit as f64;
+            context.output_tokens = budget.output_tokens as f64;
+            context.compact_at = budget.compact_at as f64;
         }
         self.publish_state();
     }
@@ -1305,7 +1303,8 @@ mod tests {
             inner.external_pending.insert("q-next".into(), ("queued follow-up".into(), Vec::new()));
         }
         session.start_external_run_claimed(backend, "first prompt".into(), Vec::new(), true, StartGuard::new(&session)).await.unwrap();
-        if let Some(task) = session.task.lock().unwrap().take() {
+        let task = session.task.lock().unwrap().take();
+        if let Some(task) = task {
             task.await.unwrap();
         }
         {
