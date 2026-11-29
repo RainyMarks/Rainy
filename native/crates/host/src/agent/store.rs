@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rainy_protocol::chat::{ExternalBackendRef, SwarmLink, TranscriptEntry, Worktree};
 use serde::{Deserialize, Serialize};
@@ -269,6 +269,9 @@ struct Searched {
     read: u64,
     tail: super::util::JsonlTail,
     texts: Vec<SearchedText>,
+    /// The file's size and modification time in the chat folder's listing taken before the texts were last brought up
+    /// to date; while the listing still shows them, the file is not opened again.
+    listed: Option<(u64, Option<SystemTime>)>,
 }
 
 /// A message text in lower case, for matching; a snippet reads it as written from its line in the file, so the texts
@@ -280,9 +283,18 @@ struct SearchedText {
     block: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread brought a chat's search texts up to date, so tests can see files are not opened
+    /// needlessly.
+    static SEARCH_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Searched {
     /// Bring the texts up to date with the file at `path`.
     fn update(&mut self, path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        SEARCH_UPDATES.with(|count| count.set(count.get() + 1));
         let from = self.read;
         let delta = self.tail.update(path)?;
         if delta.reset {
@@ -839,6 +851,19 @@ impl ChatStore {
             return Vec::new();
         }
         let chats = self.list();
+        // One listing of the chat folder gives every file's size and modification time; on Windows it opens no file,
+        // where checking each file by opening it costs about a tenth of a millisecond with real-time protection on.
+        let files: HashMap<String, (u64, Option<SystemTime>)> = std::fs::read_dir(&self.dir)
+            .map(|dir| {
+                dir.flatten()
+                    .filter_map(|entry| {
+                        let id = entry.file_name().into_string().ok()?.strip_suffix(".jsonl")?.to_owned();
+                        let metadata = entry.metadata().ok()?;
+                        Some((id, (metadata.len(), metadata.modified().ok())))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut cache = self.searched.lock().unwrap();
         let listed: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
         let gone: Vec<String> = cache.chats.keys().filter(|id| !listed.contains(id.as_str())).cloned().collect();
@@ -854,8 +879,14 @@ impl ChatStore {
             }
             let mut read = cache.take(&chat.id);
             let path = self.path(&chat.id);
-            if read.update(&path).is_err() {
-                continue;
+            // A file the listing shows as before is not opened; a changed or missing one is checked in full (the reader
+            // also notices truncation, rewriting and replacement).
+            let file = files.get(chat.id.as_str()).copied();
+            if file.is_none() || read.listed != file {
+                if read.update(&path).is_err() {
+                    continue;
+                }
+                read.listed = file;
             }
             let title = chat.title.to_lowercase();
             if words.iter().all(|word| title.contains(word.as_str()) || read.texts.iter().any(|text| text.lower.contains(word.as_str()))) {
@@ -1161,6 +1192,32 @@ mod tests {
         let found = store.search(&["github".to_owned(), "workflows".to_owned()], 10);
         assert_eq!((found[0].0.as_str(), found[0].1.as_str()), (chat.id.as_str(), "The workflows run on GitHub Actions."));
         assert_eq!(store.search(&["which".to_owned()], 10)[0].1, "Which CI do we use?");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn searches_open_only_the_files_the_listing_shows_changed() {
+        let dir = std::env::temp_dir().join(format!("rainy-chats-{}", uuid::Uuid::new_v4()));
+        let store = ChatStore::load(dir.clone()).unwrap();
+        let id = chat_saying(&store, "alpha beta");
+        let alpha = ["alpha".to_owned()];
+        assert_eq!(store.search(&alpha, 10).len(), 1);
+        // Unchanged: the next search does not open the file at all.
+        let updates = || SEARCH_UPDATES.with(|count| count.get());
+        let before = updates();
+        assert_eq!(store.search(&alpha, 10).len(), 1);
+        assert_eq!(updates(), before, "an unchanged chat file was opened again");
+        // Changed in place behind the store's back, keeping size and modification time: the listing shows the file as
+        // before, so searches trust it and do not read it again.
+        let path = store.path(&id);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("alpha beta", "gamma beta")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert_eq!(store.search(&alpha, 10).len(), 1);
+        // Once the listing shows a change, the file is checked in full and read again.
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + Duration::from_secs(2)).unwrap();
+        assert_eq!(store.search(&["gamma".to_owned()], 10).len(), 1);
+        assert!(store.search(&alpha, 10).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
