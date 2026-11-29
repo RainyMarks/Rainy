@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rainy_protocol::chat::{ExternalBackendRef, SwarmLink, TranscriptEntry, Worktree};
 use serde::{Deserialize, Serialize};
@@ -206,14 +206,61 @@ pub struct ChatStore {
     /// One writer per chat file at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     index_lock: Mutex<()>,
-    /// What searches read of each chat file, kept so the next one reads only what was appended since.
-    searched: Mutex<HashMap<String, Searched>>,
+    /// What searches read of the chat files, kept so the next search reads only what was appended since.
+    searched: Mutex<SearchCache>,
     /// What usage counts read of each chat file (`usage.rs`).
     pub(super) tallied: Mutex<HashMap<String, super::usage::Tally>>,
 }
 
-/// Maximum chat search caches retained in memory (LRU evicted).
-const MAX_SEARCHED_CACHE: usize = 512;
+/// How much memory searches keep the chats' message texts in. When the history holds more, the newest chats keep theirs
+/// and each search that gets further reads the older ones from disk again: a fixed share rather than the least recently
+/// used, because every search walks the chats in the same order and would evict just the texts the next one needs first.
+const SEARCH_CACHE_BYTES: usize = 48 << 20;
+/// The kept texts are dropped this long after the last search, so the Host gives the memory back between searches.
+const SEARCH_CACHE_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// The message texts searches keep, per chat, within `limit` bytes in all.
+struct SearchCache {
+    chats: HashMap<String, Searched>,
+    /// The sum of [`Searched::bytes`] over `chats`.
+    bytes: usize,
+    limit: usize,
+    idle: Duration,
+    last_search: Option<Instant>,
+    /// A task waits to drop the texts once searches stop.
+    releasing: bool,
+}
+
+impl Default for SearchCache {
+    fn default() -> Self {
+        Self { chats: HashMap::new(), bytes: 0, limit: SEARCH_CACHE_BYTES, idle: SEARCH_CACHE_IDLE, last_search: None, releasing: false }
+    }
+}
+
+impl SearchCache {
+    /// Take a chat's texts out, or fresh ones that have read nothing yet.
+    fn take(&mut self, id: &str) -> Searched {
+        match self.chats.remove(id) {
+            Some(entry) => {
+                self.bytes -= entry.bytes();
+                entry
+            }
+            None => Searched::default(),
+        }
+    }
+
+    fn put(&mut self, id: String, entry: Searched) {
+        self.bytes += entry.bytes();
+        if let Some(old) = self.chats.insert(id, entry) {
+            self.bytes -= old.bytes();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.chats = HashMap::new();
+        self.bytes = 0;
+    }
+}
 
 /// The message texts read from a chat file for search, and how far it was read.
 #[derive(Default)]
@@ -221,35 +268,52 @@ struct Searched {
     /// Bytes read, up to the end of the last complete line.
     read: u64,
     tail: super::util::JsonlTail,
-    last_used: u64,
-    texts: Vec<String>,
-    lower: Vec<String>,
+    texts: Vec<SearchedText>,
+}
+
+/// A message text in lower case, for matching; a snippet reads it as written from its line in the file, so the texts
+/// are kept once rather than twice.
+struct SearchedText {
+    lower: String,
+    /// Where the text's line starts in the file, and which of that line's texts it is.
+    line: u64,
+    block: usize,
 }
 
 impl Searched {
     /// Bring the texts up to date with the file at `path`.
     fn update(&mut self, path: &Path) -> std::io::Result<()> {
+        let from = self.read;
         let delta = self.tail.update(path)?;
         if delta.reset {
             self.texts.clear();
-            self.lower.clear();
         }
+        let start = if delta.reset { 0 } else { from };
         self.read = delta.offset;
-        self.last_used = crate::text::now_ms();
         if !delta.added.is_empty() {
-            for text in message_texts(&delta.added) {
-                self.lower.push(text.to_lowercase());
-                self.texts.push(text);
+            for (at, block, text) in message_texts(&delta.added) {
+                self.texts.push(SearchedText { lower: text.to_lowercase(), line: start + at as u64, block });
             }
         }
         Ok(())
     }
+
+    /// About the memory these texts take: the texts and their list, plus the entry, its key and the reader's small
+    /// buffers.
+    fn bytes(&self) -> usize {
+        let text: usize = self.texts.iter().map(|text| text.lower.capacity()).sum();
+        text + self.texts.capacity() * std::mem::size_of::<SearchedText>() + std::mem::size_of::<Self>() + 256
+    }
 }
 
-/// The user's messages and the replies' text in chat file lines.
-fn message_texts(lines: &str) -> Vec<String> {
+/// The user's messages and the replies' text in chat file lines, each with the byte offset of its line in `lines` and
+/// its place among that line's texts.
+fn message_texts(lines: &str) -> Vec<(usize, usize, String)> {
     let mut texts = Vec::new();
+    let mut next = 0;
     for line in lines.split('\n') {
+        let at = next;
+        next += line.len() + 1;
         // Cheap filter before parsing: images make lines large, and most lines are not messages.
         if !line.contains("\"entry\"")
             || !(line.contains("\"kind\":\"user\"") || line.contains("\"kind\":\"assistant\""))
@@ -260,21 +324,31 @@ fn message_texts(lines: &str) -> Vec<String> {
             continue;
         };
         let entry = &record["entry"];
-        match entry["kind"].as_str() {
-            Some("user") => texts.extend(entry["text"].as_str().map(str::to_owned)),
-            Some("assistant") => texts.extend(
-                entry["message"]["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                    .map(str::to_owned),
-            ),
-            _ => {}
-        }
+        let found: Vec<&str> = match entry["kind"].as_str() {
+            Some("user") => entry["text"].as_str().into_iter().collect(),
+            Some("assistant") => entry["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect(),
+            _ => Vec::new(),
+        };
+        texts.extend(found.into_iter().enumerate().map(|(block, text)| (at, block, text.to_owned())));
     }
     texts
+}
+
+/// The message text `text` stands for, read as written from its line in the chat file at `path`; `None` when the line
+/// no longer holds it (the file was rewritten since).
+fn written_text(path: &Path, text: &SearchedText) -> Option<String> {
+    let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+    file.seek(SeekFrom::Start(text.line)).ok()?;
+    let mut line = String::new();
+    file.read_line(&mut line).ok()?;
+    let (_, _, written) = message_texts(line.trim_end_matches('\n')).into_iter().nth(text.block)?;
+    (written.to_lowercase() == text.lower).then_some(written)
 }
 
 /// An entry as stored. 3.x wrote what pi-ai held, which a provider could leave in shapes entries do not take: a
@@ -717,7 +791,7 @@ impl ChatStore {
             state.line_ended.remove(id);
         }
         self.locks.lock().unwrap().remove(id);
-        self.searched.lock().unwrap().remove(id);
+        self.searched.lock().unwrap().take(id);
         self.tallied.lock().unwrap().remove(id);
         self.schedule_index();
         Ok(())
@@ -760,45 +834,94 @@ impl ChatStore {
     /// Chats whose title or messages (the user's and the replies' text) hold every word of `words` (lower case),
     /// newest first, at most `limit`, each with a line around its first match. Reads the files: call it off the async
     /// threads.
-    pub fn search(&self, words: &[String], limit: usize) -> Vec<(String, String)> {
+    pub fn search(self: &Arc<Self>, words: &[String], limit: usize) -> Vec<(String, String)> {
         if words.is_empty() {
             return Vec::new();
         }
         let chats = self.list();
-        let mut searched = self.searched.lock().unwrap();
-        searched.retain(|id, _| chats.iter().any(|chat| &chat.id == id));
+        let mut cache = self.searched.lock().unwrap();
+        let listed: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
+        let gone: Vec<String> = cache.chats.keys().filter(|id| !listed.contains(id.as_str())).cloned().collect();
+        for id in gone {
+            cache.take(&id);
+        }
         let mut found = Vec::new();
-        for chat in chats {
+        // `chats[unkept..]` keep no texts: theirs were dropped, oldest first, to make room for newer chats' texts.
+        let mut unkept = chats.len();
+        for (at, chat) in chats.iter().enumerate() {
             if found.len() >= limit {
                 break;
             }
-            let read = searched.entry(chat.id.clone()).or_default();
-            if read.update(&self.path(&chat.id)).is_err() {
+            let mut read = cache.take(&chat.id);
+            let path = self.path(&chat.id);
+            if read.update(&path).is_err() {
                 continue;
             }
             let title = chat.title.to_lowercase();
-            if !words.iter().all(|word| {
-                title.contains(word.as_str())
-                    || read.lower.iter().any(|text| text.contains(word.as_str()))
-            }) {
-                continue;
+            if words.iter().all(|word| title.contains(word.as_str()) || read.texts.iter().any(|text| text.lower.contains(word.as_str()))) {
+                let snippet = read
+                    .texts
+                    .iter()
+                    .find(|text| text.lower.contains(words[0].as_str()))
+                    .map(|text| snippet(written_text(&path, text).as_deref().unwrap_or(&text.lower), &words[0]))
+                    .unwrap_or_default();
+                found.push((chat.id.clone(), snippet));
             }
-            let snippet = read
-                .texts
-                .iter()
-                .zip(&read.lower)
-                .find(|(_, lower)| lower.contains(words[0].as_str()))
-                .map(|(text, _)| snippet(text, &words[0]))
-                .unwrap_or_default();
-            found.push((chat.id, snippet));
+            // Keep these texts if they fit, dropping those of the oldest chats this search has not reached yet; texts
+            // bigger than the whole limit are read each time and push nothing out.
+            let size = read.bytes();
+            if size <= cache.limit {
+                while cache.bytes + size > cache.limit && unkept > at + 1 {
+                    unkept -= 1;
+                    cache.take(&chats[unkept].id);
+                }
+                if cache.bytes + size <= cache.limit {
+                    cache.put(chat.id.clone(), read);
+                }
+            }
         }
-        while searched.len() > MAX_SEARCHED_CACHE {
-            let Some(oldest) = searched.iter().min_by_key(|(_, entry)| entry.last_used).map(|(id, _)| id.clone()) else {
-                break;
-            };
-            searched.remove(&oldest);
+        cache.last_search = Some(Instant::now());
+        let idle = cache.idle;
+        let release = !std::mem::replace(&mut cache.releasing, true);
+        drop(cache);
+        if release {
+            self.release_search_cache_when_idle(idle);
         }
         found
+    }
+
+    /// Drop the texts searches keep once none has run for `idle`.
+    fn release_search_cache_when_idle(self: &Arc<Self>, idle: Duration) {
+        let Some(handle) = self.runtime.clone().or_else(|| tokio::runtime::Handle::try_current().ok()) else {
+            // A plain thread without a runtime: the texts stay within their limit, and the next search tries again.
+            self.searched.lock().unwrap().releasing = false;
+            return;
+        };
+        let store = Arc::downgrade(self);
+        handle.spawn(async move {
+            let mut wait = idle;
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(store) = store.upgrade() else { return };
+                match store.release_search_cache_if_idle() {
+                    Some(next) => wait = next,
+                    None => return,
+                }
+            }
+        });
+    }
+
+    /// Drop the texts searches keep if none has run for their idle time; otherwise how long until it may have.
+    fn release_search_cache_if_idle(&self) -> Option<Duration> {
+        // A search holds the lock: look again when it is likely done.
+        let Ok(mut cache) = self.searched.try_lock() else { return Some(Duration::from_secs(1)) };
+        let idle = cache.last_search.map_or(cache.idle, |at| at.elapsed());
+        if idle < cache.idle {
+            return Some(cache.idle - idle);
+        }
+        cache.clear();
+        cache.releasing = false;
+        None
     }
 
     /// Write any pending index change now.
@@ -900,7 +1023,7 @@ mod tests {
         assert_eq!(store.search(&words("无关"), 10)[0].0, other.id);
         assert!(store.search(&words("login 不存在的词"), 10).is_empty());
         // A later search reads only what was appended, and still finds it.
-        let read = store.searched.lock().unwrap()[&chat.id].read;
+        let read = store.searched.lock().unwrap().chats[&chat.id].read;
         let later: TranscriptEntry = serde_json::from_value(
             json!({ "kind": "user", "id": "e3", "ts": 3, "text": "再加一个暗色主题" }),
         )
@@ -909,8 +1032,8 @@ mod tests {
         assert_eq!(store.search(&words("暗色"), 10)[0].0, chat.id);
         {
             let searched = store.searched.lock().unwrap();
-            assert!(searched[&chat.id].read > read);
-            assert_eq!(searched[&chat.id].texts.len(), 3);
+            assert!(searched.chats[&chat.id].read > read);
+            assert_eq!(searched.chats[&chat.id].texts.len(), 3);
         }
         // A file written anew is read again from its start.
         let path = store.path(&chat.id);
@@ -919,7 +1042,7 @@ mod tests {
         write_atomic(&path, original.replace("请修复", "请检查").as_bytes()).unwrap();
         assert!(store.search(&words("请修复"), 10).is_empty());
         assert_eq!(store.search(&words("请检查"), 10)[0].0, chat.id);
-        assert_eq!(store.searched.lock().unwrap()[&chat.id].texts.len(), 3);
+        assert_eq!(store.searched.lock().unwrap().chats[&chat.id].texts.len(), 3);
         // Handing off: the chat moves to the checkout and ends its worktree; both survive a restart.
         store.set_meta(&chat.id, MetaPatch { read_at: Some(5e12), cwd: Some("/p".into()), worktree: Some(None), ..MetaPatch::default() }).await.unwrap();
         let file = ChatStore::load(dir.clone()).unwrap().read(&chat.id).await.unwrap();
@@ -964,5 +1087,101 @@ mod tests {
         let result = json!({ "kind": "toolResult", "id": "r1", "ts": 3, "toolCallId": "c1", "toolName": "read", "content": [{ "type": "text", "text": null }], "isError": null });
         assert!(matches!(parse_entry(&result), Some(TranscriptEntry::ToolResult { is_error: false, .. })));
         assert!(parse_entry(&json!({ "kind": "unknown", "id": "x" })).is_none());
+    }
+
+    /// A chat whose one message is `text`, made a little after the previous one so the newest-first order is fixed.
+    fn chat_saying(store: &Arc<ChatStore>, text: &str) -> String {
+        std::thread::sleep(Duration::from_millis(5));
+        let entry: TranscriptEntry = serde_json::from_value(json!({ "kind": "user", "id": "e1", "ts": 1, "text": text })).unwrap();
+        store.create(NewChat { cwd: "/w".into(), entries: vec![entry], ..NewChat::default() }).unwrap().id
+    }
+
+    /// The chats whose texts searches keep, sorted, after checking the bookkeeping.
+    fn kept(store: &ChatStore) -> Vec<String> {
+        let cache = store.searched.lock().unwrap();
+        assert!(cache.bytes <= cache.limit, "{} bytes kept over a limit of {}", cache.bytes, cache.limit);
+        assert_eq!(cache.bytes, cache.chats.values().map(Searched::bytes).sum::<usize>());
+        let mut ids: Vec<String> = cache.chats.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn sorted(ids: &[&String]) -> Vec<String> {
+        let mut ids: Vec<String> = ids.iter().map(|id| (*id).clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn searches_keep_the_newest_chats_texts_within_their_limit() {
+        let dir = std::env::temp_dir().join(format!("rainy-chats-{}", uuid::Uuid::new_v4()));
+        let store = ChatStore::load(dir.clone()).unwrap();
+        let ids: Vec<String> = (0..6).map(|n| chat_saying(&store, &format!("message {n} {}", "x".repeat(4000)))).collect();
+        let words = |query: &str| query.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        // Under the default limit one search keeps every chat's texts.
+        assert!(store.search(&words("nowhere"), 40).is_empty());
+        assert_eq!(kept(&store), sorted(&ids.iter().collect::<Vec<_>>()));
+        let one = store.searched.lock().unwrap().chats[&ids[0]].bytes();
+        // Room for three: the three newest keep theirs, and the next full search keeps the same three instead of
+        // evicting them for the ones it read last.
+        store.searched.lock().unwrap().limit = 3 * one + one / 2;
+        for _ in 0..2 {
+            assert!(store.search(&words("nowhere"), 40).is_empty());
+            assert_eq!(kept(&store), sorted(&[&ids[3], &ids[4], &ids[5]]));
+        }
+        // Kept or read again, every chat is still found.
+        assert_eq!(store.search(&words("message"), 40).len(), 6);
+        // A new chat is the newest: it gets in and the oldest of the kept ones goes.
+        let newer = chat_saying(&store, &format!("message 6 {}", "x".repeat(4000)));
+        assert!(store.search(&words("nowhere"), 40).is_empty());
+        assert_eq!(kept(&store), sorted(&[&ids[4], &ids[5], &newer]));
+        // Texts bigger than the whole limit are searched but not kept, and push nothing out.
+        let big = chat_saying(&store, &format!("needle {}", "y".repeat(10 * one)));
+        let found = store.search(&words("needle"), 40);
+        assert_eq!(found.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&big]);
+        assert_eq!(kept(&store), sorted(&[&ids[4], &ids[5], &newer]));
+        // A deleted chat's texts go with it.
+        store.delete(&ids[5]).await.unwrap();
+        assert_eq!(kept(&store), sorted(&[&ids[4], &newer]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snippets_show_the_text_as_written() {
+        let dir = std::env::temp_dir().join(format!("rainy-chats-{}", uuid::Uuid::new_v4()));
+        let store = ChatStore::load(dir.clone()).unwrap();
+        let user: TranscriptEntry = serde_json::from_value(json!({ "kind": "user", "id": "e1", "ts": 1, "text": "Which CI do we use?" })).unwrap();
+        let reply: TranscriptEntry = serde_json::from_value(json!({ "kind": "assistant", "id": "e2", "ts": 2, "message": { "content": [
+            { "type": "text", "text": "Let me look." },
+            { "type": "toolCall", "id": "c1", "name": "read", "arguments": { "path": ".github" } },
+            { "type": "text", "text": "The workflows run on GitHub Actions." },
+        ] } }))
+        .unwrap();
+        let chat = store.create(NewChat { cwd: "/w".into(), entries: vec![user, reply], ..NewChat::default() }).unwrap();
+        let found = store.search(&["github".to_owned(), "workflows".to_owned()], 10);
+        assert_eq!((found[0].0.as_str(), found[0].1.as_str()), (chat.id.as_str(), "The workflows run on GitHub Actions."));
+        assert_eq!(store.search(&["which".to_owned()], 10)[0].1, "Which CI do we use?");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn searches_give_their_texts_back_once_idle() {
+        let dir = std::env::temp_dir().join(format!("rainy-chats-{}", uuid::Uuid::new_v4()));
+        let store = ChatStore::load(dir.clone()).unwrap();
+        chat_saying(&store, "something to keep");
+        store.searched.lock().unwrap().idle = Duration::from_millis(50);
+        let nowhere = ["nowhere".to_owned()];
+        assert!(store.search(&nowhere, 40).is_empty());
+        assert_eq!(kept(&store).len(), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        {
+            let cache = store.searched.lock().unwrap();
+            assert!(cache.chats.is_empty() && cache.bytes == 0 && !cache.releasing);
+        }
+        // The next search keeps texts again and sets up a new release.
+        assert!(store.search(&nowhere, 40).is_empty());
+        assert_eq!(kept(&store).len(), 1);
+        assert!(store.searched.lock().unwrap().releasing);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
