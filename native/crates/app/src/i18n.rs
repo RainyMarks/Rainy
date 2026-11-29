@@ -519,7 +519,9 @@ fn missing(key: &str) -> &'static str {
     }
 }
 
-/// Look up one message and fill its `{name}` placeholders.
+/// Look up one message and fill its placeholders: `{name}` with the value of that name, and `{name|one|other}` with
+/// `one` when that value is 1 and with `other` when it is anything else ("{count} {count|file|files}"). Chinese counts
+/// without either form and English needs just these two.
 pub fn format(locale: Locale, key: &str, vars: &[(&str, &dyn std::fmt::Display)]) -> String {
     let template = text(locale, key);
     if vars.is_empty() {
@@ -530,16 +532,17 @@ pub fn format(locale: Locale, key: &str, vars: &[(&str, &dyn std::fmt::Display)]
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        match after.find('}') {
-            Some(close) if after[..close].chars().all(|c| c.is_alphanumeric() || c == '_') => {
-                let name = &after[..close];
-                match vars.iter().find(|(var, _)| *var == name) {
-                    Some((_, value)) => out.push_str(&value.to_string()),
-                    None => out.push_str(&rest[open..open + close + 2]),
+        let inside = after.find('}').map(|close| &after[..close]);
+        match inside.and_then(|inside| placeholder(inside).map(|parts| (inside.len(), parts))) {
+            Some((close, (name, forms))) => {
+                match (vars.iter().find(|(var, _)| *var == name), forms) {
+                    (Some((_, value)), None) => out.push_str(&value.to_string()),
+                    (Some((_, value)), Some((one, other))) => out.push_str(if value.to_string() == "1" { one } else { other }),
+                    (None, _) => out.push_str(&rest[open..open + close + 2]),
                 }
                 rest = &after[close + 1..];
             }
-            _ => {
+            None => {
                 out.push('{');
                 rest = after;
             }
@@ -547,6 +550,17 @@ pub fn format(locale: Locale, key: &str, vars: &[(&str, &dyn std::fmt::Display)]
     }
     out.push_str(rest);
     out
+}
+
+/// What stands between the braces of a placeholder: a name, or a name and the two forms it chooses between.
+fn placeholder(inside: &str) -> Option<(&str, Option<(&str, &str)>)> {
+    let mut parts = inside.split('|');
+    let name = parts.next().filter(|name| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))?;
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, ..) => Some((name, None)),
+        (Some(one), Some(other), None) => Some((name, Some((one, other)))),
+        _ => None,
+    }
 }
 
 /// The meaning of the Host's failure codes, for messages it could not write in the interface language (3.x
@@ -620,6 +634,22 @@ mod tests {
     }
 
     #[test]
+    fn english_counts_one_thing_in_the_singular() {
+        assert_eq!(format(Locale::En, "chat.readFiles", &[("count", &1)]), "Read 1 file");
+        assert_eq!(format(Locale::En, "chat.readFiles", &[("count", &12)]), "Read 12 files");
+        assert_eq!(format(Locale::En, "chat.readFiles", &[("count", &0)]), "Read 0 files");
+        assert_eq!(format(Locale::Zh, "chat.readFiles", &[("count", &1)]), format(Locale::Zh, "chat.readFiles", &[("count", &2)]).replace('2', "1"));
+        assert_eq!(format(Locale::En, "git.gitDiscardBody", &[("count", &1)]), "1 file goes back to its last staged or committed text, and new files are deleted. This cannot be undone.");
+        assert_eq!(format(Locale::En, "agent.bulkFailed", &[("count", &2), ("message", &"Busy.")]), "2 chats were not changed. Busy.");
+        // Only a name, or a name and two forms, is a placeholder; anything else stays as written.
+        assert_eq!(placeholder("count"), Some(("count", None)));
+        assert_eq!(placeholder("count|file|files"), Some(("count", Some(("file", "files")))));
+        assert_eq!(placeholder("count|files"), None);
+        assert_eq!(placeholder("a|b|c|d"), None);
+        assert_eq!(placeholder("not a name"), None);
+    }
+
+    #[test]
     fn describes_host_failures() {
         let error = |code: &str, message: &str| rainy_protocol::RpcError { code: code.into(), message: message.into(), data: None };
         let raw = error("not-found", "No such file or directory (os error 2)");
@@ -660,9 +690,9 @@ mod tests {
             while let Some(open) = rest.find('{') {
                 let after = &rest[open + 1..];
                 if let Some(close) = after.find('}')
-                    && after[..close].chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && let Some((name, _)) = placeholder(&after[..close])
                 {
-                    out.insert(after[..close].to_owned());
+                    out.insert(name.to_owned());
                     rest = &after[close + 1..];
                 } else {
                     rest = after;
