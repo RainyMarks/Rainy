@@ -1,0 +1,42 @@
+name: Dependencies
+
+# The Rust crate graph against native/deny.toml: known vulnerabilities, yanked versions, licenses and sources. It runs
+# when the crates change and every Monday, so an advisory published for a crate already in Cargo.lock shows up within a
+# week.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/Cargo.lock'
+      - 'native/**/Cargo.toml'
+      - 'native/deny.toml'
+      - '.github/workflows/dependencies.yml'
+  pull_request:
+    paths:
+      - 'native/Cargo.lock'
+      - 'native/**/Cargo.toml'
+      - 'native/deny.toml'
+      - '.github/workflows/dependencies.yml'
+  schedule:
+    # 04:00 on Mondays in Asia/Shanghai.
+    - cron: '0 20 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: Rust advisories, licenses and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+      - name: cargo deny check
+        working-directory: native
+        run: cargo deny --locked check

@@ -18,3 +18,23 @@ updates:
       timezone: "Asia/Shanghai"
     cooldown:
       default-days: 30
+
+  # The Rust crates, in one weekly pull request. GPUI is left out: gpui-kit pins the exact gpui-pre and gpui-base that
+  # native/vendor patches, so the three move together by hand (native/vendor/*/RAINY.md).
+  - package-ecosystem: "cargo"
+    directory: "/native"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Asia/Shanghai"
+    cooldown:
+      default-days: 30
+    groups:
+      rust-crates:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "gpui-kit"
+      - dependency-name: "gpui-pre*"
+      - dependency-name: "gpui-base"
+      - dependency-name: "gpui-component"

@@ -1,0 +1,54 @@
+# What `cargo deny check` (CI: .github/workflows/dependencies.yml) lets into Rainy's crate graph: no crate with a known
+# vulnerability, a yanked version or a license that does not go with GPL-3.0-only, and crates only from crates.io.
+# Locally: cargo install --locked cargo-deny, then `cargo deny check` in native/.
+
+[graph]
+# The platforms Rainy is built for; crates only other platforms use are not shipped and not checked.
+targets = ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+# Every vulnerability fails the check. A crate no longer maintained, or unsound, fails it when one of Rainy's crates
+# depends on it directly; deeper in the graph (GPUI's dependencies) it is for upstream to replace.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "deny"
+ignore = [
+    # Rainy uses chrono to read and write timestamps (logs, diagnostics, updates). No release replaces it; moving to
+    # jiff or time is a change of its own.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no successor release; to be replaced by jiff" },
+]
+
+[licenses]
+# Licenses that may be combined with GPL-3.0-only. A crate offering several (MIT OR Apache-2.0) needs one of them.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# Rainy's own crates are GPL-3.0-only and never published.
+[licenses.private]
+ignore = true
+
+[bans]
+# GPUI and its platform crates bring several versions of some crates; that is allowed.
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
