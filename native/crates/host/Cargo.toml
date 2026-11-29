@@ -32,7 +32,7 @@ dunce = "1"
 encoding_rs = "0.8"
 regex = "1.13"
 rainy-protocol = { path = "../protocol" }
-fancy-regex = "0.16"
+fancy-regex = "0.20"
 ignore = "0.4"
 tokio-util = "0.7"
 portable-pty = "0.9"
