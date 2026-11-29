@@ -38,3 +38,6 @@ updates:
       - dependency-name: "gpui-pre*"
       - dependency-name: "gpui-base"
       - dependency-name: "gpui-component"
+      # gpui-component depends on similar 2; moving Rainy to a new major alone builds two copies into Rainy.exe.
+      - dependency-name: "similar"
+        update-types: ["version-update:semver-major"]
