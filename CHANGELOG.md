@@ -9,7 +9,7 @@ English | [中文](CHANGELOG.zh.md)
 - **Regular-expression replace in the IDE changes only what the search shows**: with a regular expression, "Search in files" finds matches with one engine and replaces them with another, fancy-regex. The old fancy-regex let a case-insensitive flag set inside a group carry on past the group (for example `(a(?i)b)c`), so "Replace all" could change text the search results did not list. With fancy-regex 0.20 instead of 0.16 the two agree, and a few rarer constructs no longer match wrongly, such as the conditional `(?(1)(?:b|c))`, which was parsed as something else.
 - **A replace with a too complex expression no longer ends the execution backend**: when an expression ran past its backtracking limit in a file, the execution backend used to exit, and Rainy had to be restarted. Now that file is listed as not replaced, with the reason, and the other files are replaced as usual.
 - **Lookbehinds of any length**: an expression such as `(?<=price:\s*)\d+` used to be rejected as invalid; it now works, as in JavaScript.
-- **Dependency updates**: following Dependabot, the front-end development tools move to TypeScript 7, Vitest 5, @vitejs/plugin-react 5 and Milkdown 7.23; none of them is in the installer.
+- **Dependency updates**, following Dependabot: Milkdown, the IDE's rich Markdown editor, moves to 7.23, and @vitejs/plugin-react, which builds the IDE's web viewers, to 5, so those viewers (rich Markdown, image, hex, PDF, spreadsheet, Word) are rebuilt; each was opened side by side with 5.0.5 and behaves the same. TypeScript 7 and Vitest 5 are used only in development.
 
 ## 5.0.5 · 2026-11-28
 
