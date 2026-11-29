@@ -19,12 +19,12 @@
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1"
   },
   "devDependencies": {
-    "@milkdown/crepe": "7.22.3",
-    "@milkdown/kit": "7.22.3",
+    "@milkdown/crepe": "7.23.0",
+    "@milkdown/kit": "7.23.0",
     "@types/node": "22.20.5",
     "@types/react": "18.3.31",
     "@types/react-dom": "18.3.7",
-    "@vitejs/plugin-react": "4.7.0",
+    "@vitejs/plugin-react": "5.2.0",
     "clsx": "2.1.1",
     "diff": "9.0.0",
     "docx-preview": "0.4.1",
@@ -41,9 +41,9 @@
     "remark-math": "6.0.0",
     "tar": "7.5.22",
     "tsx": "4.23.15",
-    "typescript": "6.0.3",
+    "typescript": "7.0.2",
     "vite": "6.4.6",
-    "vitest": "4.1.12",
+    "vitest": "5.0.5",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   }
 }
