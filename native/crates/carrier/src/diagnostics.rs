@@ -1,5 +1,5 @@
-//! "Export diagnostics" (3.x `src/main/diagnostics.ts`): one zip with versions, Rainy's and the Host's logs and the newest
-//! WebView2 crash dumps, for the user to attach to a report. Nothing is uploaded. Logs are cut to their end and scrubbed
+//! "Export diagnostics" (3.x `src/main/diagnostics.ts`): one zip with versions, Rainy's and the Host's logs, their newest
+//! crash reports and minidumps and those of WebView2, for the user to attach to a report. Nothing is uploaded. Logs are cut to their end and scrubbed
 //! of keys, tokens, passwords and the Windows user name; chats and API keys are never included.
 
 use std::fs::File;
@@ -15,7 +15,7 @@ use flate2::write::DeflateEncoder;
 use regex::Regex;
 
 use crate::locale::localized;
-use crate::logging;
+use crate::{crash, logging};
 
 /// The context of a file that could not be read, as the export failure shows it.
 fn reading(path: &Path) -> String {
@@ -26,8 +26,12 @@ fn reading(path: &Path) -> String {
 const LOG_BYTES: u64 = 4 * 1024 * 1024;
 const SETTINGS_BYTES: u64 = 64 * 1024;
 const DUMP_BYTES: u64 = 64 * 1024 * 1024;
-/// The newest crash dumps packed.
+/// The newest crash dumps packed, from each place that has them, and the newest crash reports (crash.rs).
 const DUMPS: usize = 5;
+const REPORTS: usize = 5;
+const REPORT_BYTES: u64 = 256 * 1024;
+/// Where Rainy keeps the home of the Host that runs on Windows (`RAINY_HOME`, boot/targets.rs in the interface).
+const LOCAL_HOST_HOME: &str = "native-home";
 
 /// One file to include.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,8 +187,9 @@ fn tail(path: &Path, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-/// What Rainy packs from its user-data folder: its own log and the one before it, the Host's log, `desktop.json`, and
-/// the newest crash dumps of WebView2. Missing files are skipped when the zip is written.
+/// What Rainy packs from its user-data folder: its own log and the one before it, the Host's log, `desktop.json`, the
+/// newest crash dumps of WebView2, and the newest crash reports and minidumps of Rainy and of the Host that runs on
+/// Windows. Missing files are skipped when the zip is written.
 pub fn standard_files(user_data: &Path) -> Result<Vec<DiagnosticFile>> {
     let file = |name: &str, path: PathBuf, max_bytes: u64, text: bool| DiagnosticFile { name: name.to_owned(), path, max_bytes, text };
     let rainy = user_data.join(logging::FILE_NAME);
@@ -201,6 +206,15 @@ pub fn standard_files(user_data: &Path) -> Result<Vec<DiagnosticFile>> {
     for dump in dumps {
         let name = format!("crashes/{}", dump.file_name().unwrap_or_default().to_string_lossy());
         files.push(file(&name, dump, DUMP_BYTES, false));
+    }
+    // Reports are text, so they are scrubbed like the logs.
+    for folder in [user_data.join(crash::FOLDER), user_data.join(LOCAL_HOST_HOME).join(crash::FOLDER)] {
+        for (suffix, count, max_bytes, text) in [(".txt", REPORTS, REPORT_BYTES, true), (".dmp", DUMPS, DUMP_BYTES, false)] {
+            for path in newest_files(std::slice::from_ref(&folder), suffix, count).with_context(|| reading(&folder))? {
+                let name = format!("crashes/{}", path.file_name().unwrap_or_default().to_string_lossy());
+                files.push(file(&name, path, max_bytes, text));
+            }
+        }
     }
     Ok(files)
 }
@@ -828,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn packs_rainys_logs_the_host_log_settings_and_the_newest_webview_dumps() {
+    fn packs_the_logs_settings_and_the_newest_crash_reports_and_dumps() {
         let folder = tempfile::tempdir().unwrap();
         let user_data = folder.path();
         let reports = user_data.join("WebView2").join("EBWebView").join("Crashpad").join("reports");
@@ -838,6 +852,14 @@ mod tests {
             std::fs::write(&path, "dump").unwrap();
             age(&path, 100 * index);
         }
+        let own = user_data.join("crashes");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("rainy-20251128-130512-4.txt"), "report").unwrap();
+        std::fs::write(own.join("rainy-20251128-130512-4.dmp"), "dump").unwrap();
+        std::fs::write(own.join("seen"), "rainy-20251128-130512-4").unwrap();
+        let host = user_data.join("native-home").join("crashes");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("host-20251127-010203-5.txt"), "report").unwrap();
         let files = standard_files(user_data).unwrap();
         let listed: Vec<_> = files.iter().map(|file| (file.name.as_str(), file.max_bytes, file.text)).collect();
         assert_eq!(listed, [
@@ -850,6 +872,9 @@ mod tests {
             ("crashes/2.dmp", DUMP_BYTES, false),
             ("crashes/3.dmp", DUMP_BYTES, false),
             ("crashes/4.dmp", DUMP_BYTES, false),
+            ("crashes/rainy-20251128-130512-4.txt", REPORT_BYTES, true),
+            ("crashes/rainy-20251128-130512-4.dmp", DUMP_BYTES, false),
+            ("crashes/host-20251127-010203-5.txt", REPORT_BYTES, true),
         ]);
         assert_eq!(files[1].path, user_data.join("rainy.log.1"));
         assert_eq!(standard_files(&user_data.join("missing")).unwrap().len(), 4);

@@ -4,6 +4,11 @@
 mod activity;
 mod agent;
 mod control;
+// The crash reports Rainy writes too, from the one file (it needs nothing but std and windows-sys); the Host uses
+// part of it.
+#[allow(dead_code)]
+#[path = "../../carrier/src/crash.rs"]
+mod crash;
 mod credentials;
 mod env;
 mod error;
@@ -99,6 +104,9 @@ fn main() {
 
 async fn start() -> Result<()> {
     let env = HostEnv::read()?;
+    // A panic leaves a report in the Host's home and, through stderr, in Rainy's host.log, which reaches it from
+    // WSL and over SSH too.
+    crash::install(env.home.join(crash::FOLDER), "host", env.version, true);
     // Replies to the Host's own requests can arrive while it is still starting.
     let (control, mut commands) = ControlInput::start();
     store::create_private_dir(&env.home).context("The Host home cannot be created")?;

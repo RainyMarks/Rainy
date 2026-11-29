@@ -3,6 +3,7 @@
 
 pub mod askpass;
 pub mod control;
+pub mod crash;
 pub mod credential;
 pub mod diagnostics;
 pub mod download;

@@ -7,7 +7,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::*;
 use rainy_carrier::trust::TrustError;
 use rainy_carrier::{ExecutionTarget, ssh, targets};
@@ -89,6 +90,18 @@ pub(super) fn credential_alert(alert: &crate::boot::CredentialAlert, window: &mu
     window.open_alert_dialog(cx, move |alert, _, cx| {
         alert.title(title.clone()).description(description.clone()).ok_text(tr(cx, "native.ok"))
     });
+}
+
+/// The last run of Rainy crashed: say it kept a report, with the button that exports the diagnostics zip holding it.
+pub(super) fn crashed_last_time(window: &mut Window, cx: &mut App) {
+    let notification = Notification::warning(tr(cx, "native.crashedLastTime")).action(|_, _, cx| {
+        Button::new("crash-export").primary().small().label(tr(cx, "native.crashExport")).on_click(cx.listener(|this, _, window, cx| {
+            let handle = window.window_handle();
+            Store::global(cx).update(cx, |store, cx| store.export_diagnostics(handle, cx));
+            this.dismiss(window, cx);
+        }))
+    });
+    window.push_notification(notification, cx);
 }
 
 /// The daily recheck found installed files changed or damaged. Rainy keeps running; the next start checks every file again.

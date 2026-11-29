@@ -51,7 +51,7 @@ use crate::ui::tr;
 use crate::ui::tunnels::TunnelsView;
 
 pub(crate) use dialogs::confirm_switch;
-use dialogs::{credential_alert, resources_damaged, runtime_download_failed};
+use dialogs::{crashed_last_time, credential_alert, resources_damaged, runtime_download_failed};
 use layout::{DEFAULT_SIZES, PaneGroup, Side, SideTabBounds, Sizes};
 
 /// Snapshot of the subset of `Store` state rendered directly by `Workbench`.
@@ -417,6 +417,11 @@ impl Workbench {
         let early_alerts = store.update(cx, |store, _| store.take_credential_alerts());
         if let Some(first) = early_alerts.into_iter().next() {
             window.defer(cx, move |window, cx| credential_alert(&first, window, cx));
+        }
+        // A crash of the last run is mentioned once, on the next start.
+        let crashes = store.read(cx).paths.user_data.join(rainy_carrier::crash::FOLDER);
+        if rainy_carrier::crash::unseen(&crashes, "rainy").is_some() {
+            window.defer(cx, crashed_last_time);
         }
 
         // The questions `ssh` asks are shown here, one after another.

@@ -50,6 +50,8 @@ fn main() {
         }
     };
     rainy_carrier::logging::init(&user_data.join(rainy_carrier::logging::FILE_NAME));
+    // After the log's hook, so a panic is reported (and dumped) before it is logged and shown.
+    rainy_carrier::crash::install(user_data.join(rainy_carrier::crash::FOLDER), "rainy", env!("CARGO_PKG_VERSION"), false);
     let locale = boot::saved_locale(&user_data);
     store::ide::SKIP_LAST_CHAT.store(crashed_soon_after_start(&user_data), Ordering::Relaxed);
     report_panics(locale, &user_data);
@@ -224,7 +226,10 @@ fn report_panics(locale: Locale, user_data: &std::path::Path) {
         if cfg!(debug_assertions) {
             return;
         }
-        let detail = rainy_carrier::logging::panic_message(info);
+        let mut detail = rainy_carrier::logging::panic_message(info);
+        if let Some(report) = rainy_carrier::crash::last_report() {
+            detail = format!("{detail}\n\n{}", i18n::format(locale, "native.crashReport", &[("path", &report.display())]));
+        }
         let message = match (STARTING.load(Ordering::Relaxed), soon) {
             (true, _) => "native.startFailed",
             (false, true) => "native.crashedAtStart",
