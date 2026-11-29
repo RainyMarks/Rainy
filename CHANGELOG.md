@@ -4,6 +4,15 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.4 · 2026-11-28
+
+- **Thousands of chats no longer slow the lists down**: the chat list in IDE mode, the archived chats' window and the "Manage projects" window now draw only the rows in view. With thousands of chats these three used to draw every chat on every redraw: moving the pointer over the IDE chat list took a noticeable share of the CPU, and opening the archived chats' window took hundreds of MB of memory that closing it did not give back. Choosing chats, Shift ranges, Select all and search work as before.
+- **Large sidebar groups open in steps**: a group of more than 8 chats ends with "Show 200 more of N", which lists 200 more each time, and "Show fewer" goes back to 8; "Select all chats" in a project's menu opens one step. A title search lists at most 200 chats and says when more match, so you can type more to narrow it.
+- **A crash leaves a crash report**: when Rainy has to close after an error it leaves a crash report (where it failed, with the stack) and a memory dump in the `crashes` folder of the user data folder, and the error box names the report. The next start says so once, with a button that exports diagnostics. The diagnostics zip includes the newest reports and dumps; reports are scrubbed of tokens, passwords and the user name like the logs, and nothing is uploaded. When the execution backend fails (in WSL and over SSH too) the same report goes into `host.log`.
+- **Singular and plural in English**: counts of one read "Read 1 file" or "1 file goes back…", no longer "1 files".
+- **Security fix**: the url component is updated to 2.5.9 (RUSTSEC-2026-0592). Older versions recursed without end on nested `blob:` URLs, which a malicious MCP server could use to make the execution backend overflow its stack and exit. The yanked async-executor 1.14.0 is replaced too.
+- **Stricter release checks**: the code has no clippy warnings and any new warning fails the CI build; the dependencies are checked every week for known vulnerabilities, yanked versions, licenses and sources; and a new layout regression test fails if the sidebar groups that 5.0.3 fixed are ever squeezed again.
+
 ## 5.0.3 · 2026-11-27
 
 - **Choose several chats and pin, archive or delete them at once**: Ctrl-click chats in the sidebar (Agent mode) or the chat list (IDE mode) to choose them, Shift-click to choose every chat between two clicks, or pick "Select" in a chat's right-click menu. The top of the list then becomes a bar with the count, Select all, Pin (Unpin when all are pinned), Archive (Unarchive when all are archived) and Delete. While chats are chosen a click chooses or unchooses a chat and the right-click menu acts on all of them; Esc clears the choice and Delete deletes it. Deleting asks once and names the first few chats.

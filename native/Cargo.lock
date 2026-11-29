@@ -5272,7 +5272,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rainy"
-version = "5.0.3"
+version = "5.0.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5303,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "rainy-carrier"
-version = "5.0.3"
+version = "5.0.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5327,7 +5327,7 @@ dependencies = [
 
 [[package]]
 name = "rainy-host"
-version = "5.0.3"
+version = "5.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "rainy-protocol"
-version = "5.0.3"
+version = "5.0.4"
 dependencies = [
  "serde",
  "serde_json",
