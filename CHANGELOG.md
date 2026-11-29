@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.5 · 2026-11-28
+
+- **Much faster message search with many chats**: typing two or more characters in the chat list's search box also searches the chats' messages. The execution backend used to remember the text of only 512 chats, so with more chats every search read the rest of the chat files again from the start, and it held every chat's text in memory while it searched. It now keeps the text within a memory limit (48 MB), newest chats first and one copy of each text; in a test with 3000 chats all of it fits, and later searches only check whether the files changed. Five minutes after the last search that memory is given back.
+- **Steadier regular-expression search and replace in the IDE**: the fancy-regex engine goes from 0.14 to 0.16 and brings upstream fixes for a hang when the backtracking limit is hit, and for errors on case-insensitive backreferences over Chinese and other non-ASCII text and on references to a missing group; each of these could make the execution backend hang or exit.
+- **Dependency updates**: the Rust dependencies are updated to the versions Dependabot suggested (base64, uuid, ignore, notify). The 13 vulnerability alerts GitHub reported are all in front-end development tools (happy-dom, undici, katex) that are not in the installer and do not affect Rainy; they are updated too, and front-end dependencies no longer take a release younger than two weeks.
+
 ## 5.0.4 · 2026-11-28
 
 - **Thousands of chats no longer slow the lists down**: the chat list in IDE mode, the archived chats' window and the "Manage projects" window now draw only the rows in view. With thousands of chats these three used to draw every chat on every redraw: moving the pointer over the IDE chat list took a noticeable share of the CPU, and opening the archived chats' window took hundreds of MB of memory that closing it did not give back. Choosing chats, Shift ranges, Select all and search work as before.
