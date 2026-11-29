@@ -12,8 +12,15 @@ overrides:
   "@lezer/common": "1.5.3"
   "@lezer/highlight": "1.2.4"
   "@lezer/lr": "1.4.10"
+  # vite.config.ts bundles one KaTeX (the top-level one) for rehype-katex, Milkdown Crepe and Mermaid; install only
+  # that one, so older copies the bundle never uses (0.16 had GHSA-238p-pmpm-9mq7) do not sit in the lockfile.
+  "katex": "0.19.1"
 
 # Install scripts are denied unless listed here.
 allowBuilds:
   esbuild: true
+
+# No package version younger than two weeks (in minutes), the project's rule for new releases; pnpm's own default is
+# one day. Installs from the lockfile check it too, so a fresh version that slips into an update fails CI.
+minimumReleaseAge: 20160
 
