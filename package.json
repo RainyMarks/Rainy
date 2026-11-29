@@ -20,7 +20,7 @@
   },
   "devDependencies": {
     "@milkdown/crepe": "7.22.3",
-    "@milkdown/kit": "7.22.3",
+    "@milkdown/kit": "7.23.0",
     "@types/node": "22.20.5",
     "@types/react": "18.3.31",
     "@types/react-dom": "18.3.7",
