@@ -4,6 +4,13 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.6 · 2026-11-29
+
+- **Regular-expression replace in the IDE changes only what the search shows**: with a regular expression, "Search in files" finds matches with one engine and replaces them with another, fancy-regex. The old fancy-regex let a case-insensitive flag set inside a group carry on past the group (for example `(a(?i)b)c`), so "Replace all" could change text the search results did not list. With fancy-regex 0.20 instead of 0.16 the two agree, and a few rarer constructs no longer match wrongly, such as the conditional `(?(1)(?:b|c))`, which was parsed as something else.
+- **A replace with a too complex expression no longer ends the execution backend**: when an expression ran past its backtracking limit in a file, the execution backend used to exit, and Rainy had to be restarted. Now that file is listed as not replaced, with the reason, and the other files are replaced as usual.
+- **Lookbehinds of any length**: an expression such as `(?<=price:\s*)\d+` used to be rejected as invalid; it now works, as in JavaScript.
+- **Dependency updates**: following Dependabot, the front-end development tools move to TypeScript 7, Vitest 5, @vitejs/plugin-react 5 and Milkdown 7.23; none of them is in the installer.
+
 ## 5.0.5 · 2026-11-28
 
 - **Much faster message search with many chats**: typing two or more characters in the chat list's search box also searches the chats' messages. The execution backend used to remember the text of only 512 chats, so with more chats every search read the rest of the chat files again from the start, and it held every chat's text in memory while it searched. It now keeps the text within a memory limit (48 MB), newest chats first and one copy of each text, and one listing of the chat folder tells which files changed. In a test with 3000 chats all of it fits, and every search after the first takes under 40 ms of the execution backend's CPU time (it used to take several hundred milliseconds to over a second). Five minutes after the last search that memory is given back.
