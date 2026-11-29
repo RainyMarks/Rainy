@@ -437,10 +437,8 @@ impl Files {
             }
         }
         #[cfg(unix)]
-        if overwrite && existing.is_some() {
-            if let Ok(meta) = std::fs::metadata(&destination) {
-                let _ = std::fs::set_permissions(&target.temp_path, meta.permissions());
-            }
+        if overwrite && existing.is_some() && let Ok(meta) = std::fs::metadata(&destination) {
+            let _ = std::fs::set_permissions(&target.temp_path, meta.permissions());
         }
         if overwrite {
             crate::store::rename_retrying(&target.temp_path, &destination)?;

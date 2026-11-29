@@ -2,3 +2,5 @@
 channel = "1.99.1"
 targets = ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu"]
 profile = "minimal"
+# CI lints every crate with clippy (`-D warnings`); the minimal profile does not bring it.
+components = ["clippy"]

@@ -69,12 +69,18 @@ jobs:
         run: |
           rustc -vV
           cargo test --locked -p rainy-host -p rainy-protocol
+      # Clippy comes with the toolchain (rust-toolchain.toml); the lints the crates follow are in native/Cargo.toml.
+      # It runs after failed tests too, so one push shows both.
+      - name: Host and protocol lints
+        if: ${{ !cancelled() }}
+        working-directory: native
+        run: cargo clippy --locked -p rainy-host -p rainy-protocol --all-targets -- -D warnings
 
   windows-rust:
     # Covers the Windows-only desktop interface and carrier crates (rainy, rainy-carrier) plus Windows branches of rainy-host.
     name: Rust Windows / windows-2022
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -110,3 +116,10 @@ jobs:
             throw "Expected Rust host x86_64-pc-windows-gnu, got:`n$rustcInfo"
           }
           cargo test --locked -p rainy -p rainy-carrier -p rainy-host -p rainy-protocol
+      - name: Windows workspace lints (GNU)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        working-directory: native
+        run: |
+          $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:PATH"
+          cargo clippy --locked -p rainy -p rainy-carrier -p rainy-host -p rainy-protocol --all-targets -- -D warnings
