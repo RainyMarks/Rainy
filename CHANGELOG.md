@@ -4,6 +4,10 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.7 · 2026-11-30
+
+- **Settings say how Rainy's Antigravity connection fits Antigravity's terms**: the compliance note under Antigravity in Settings → Models is rewritten. Rainy connects through the ACP interface of the official agy CLI (`agy acp`), a use that section 6 of the Antigravity Additional Terms of Service expressly permits; agy handles sign-in itself, and Rainy never reads its credentials or uses it as a model for Rainy's own agent; conversations run as Antigravity runs them, without Rainy's system prompts or built-in tools; your own Antigravity account and terms apply. An "Antigravity terms" button under the note opens the official terms. The README's feature list and FAQ now say the same. The connection itself is unchanged.
+
 ## 5.0.6 · 2026-11-29
 
 - **Regular-expression replace in the IDE changes only what the search shows**: with a regular expression, "Search in files" finds matches with one engine and replaces them with another, fancy-regex. The old fancy-regex let a case-insensitive flag set inside a group carry on past the group (for example `(a(?i)b)c`), so "Replace all" could change text the search results did not list. With fancy-regex 0.20 instead of 0.16 the two agree, and a few rarer constructs no longer match wrongly, such as the conditional `(?(1)(?:b|c))`, which was parsed as something else.
