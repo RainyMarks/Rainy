@@ -1,5 +1,35 @@
 # Rainy 验收记录
 
+## 5.0.7（2026-11-30）
+
+被测产物为 `Rainy-5.0.7-windows-x64-setup.exe`（16,918,130 字节，比 5.0.6 小 978 字节，SHA-256 `4061782d519a01a14d330edabc8fe8282e167a973f5ed7d2e7e7686deabaa027`），构建自提交 `139b8e90a8`（改动在 `821542a4f7`，`139b8e90a8` 是版本号和更新日志）。六个可选分片已上传到 `v5.0.7-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，`ide-python`、`ide-web`、`php`、`linux-dev-packages`、`linux-runtime` 五个压缩包与 5.0.6 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。两版安装包解开后各 424 个文件，只有 7 个不同：界面程序 `RainyAgent.exe`（大了 4,329 字节）、卸载程序、执行后端 `rainy-host.exe`（大小不变，只有内嵌的版本号不同），以及四个记录版本号和摘要的清单文件；IDE 网页查看器的打包文件全部相同。
+
+本版只改说明文字：“设置 → 模型”里 Antigravity 下面的合规说明重新写过，并加了打开条款页的按钮；README 的功能介绍和常见问题、`docs/architecture.md` 同步。接入代码没有改。
+
+- **说明里每一句的依据**（对照 Antigravity 附加服务条款第 6 条和代码）：
+  - 第 6 条禁止的是：把 Antigravity 提供的凭据（如 OAuth 令牌）直接用在官方运行时之外的第三方软件里；修改或绕过 Antigravity 的运行时，或把它当成外部智能体循环、推理后端的模型代理；多人共享、合用或转售个人额度。同一条明确允许通过受支持的接口运行未经修改的 Antigravity，例如经 ACP 给它套上第三方界面、作为工具或子智能体调用、以无界面模式使用它的命令行。
+  - Rainy 启动的是官方命令行的 `agy acp`（`host/src/agent/external/acp.rs`）。建立会话时只传工作目录和空的 `mcpServers`，客户端能力里的文件读写和终端都关掉；每一轮只发送用户的原文（只把会话引用改写成 `@` 写法）和用户附的图片，不加入 Rainy 的系统提示词或工具。
+  - 登录：界面只提示用户运行 `agy acp --login`，登录信息由 agy 自己存在 Windows 凭据管理器里，Rainy 的代码不读取。模型列表用 `agy models`，额度用 `agy -p /usage`，都是运行 agy 本身。
+  - 不当模型后端：外部 Agent 的进程只在用户选了 Antigravity 的对话里使用；对话标题从第一句话在本地截取，编辑器补全和项目记忆用的是用户在 Rainy 里配置的模型。Swarm 面板显示的团队来自 agy 写在本机 `~/.gemini/antigravity{,-cli}/brain/` 下的状态文件，只读不写。
+
+### 检查
+
+- **测试**：Windows 上 `rainy` 203 项、`rainy-carrier` 336 项、`rainy-host` 287 + 4 + 3 项、`rainy-protocol` 30 + 1 项通过（分别忽略 1、7、1 项，都是原有的手动测试），数量与 5.0.6 相同；clippy 没有警告。
+- **调试版**：看过说明和按钮的排版。为了确认按钮本身，临时在点击回调里加了一行日志，点击后日志里有这一行；又临时把网址换成 `https://example.com/`，点击后 Chrome 打开了 “Example Domain”。这两处临时改动已还原，没有提交，打包版里只有 `https://antigravity.google/terms/`。
+- **打包版覆盖安装**（`tmp/overlay-5.0.7`）：先解开 5.0.6，用一份临时配置启动，看了旧说明的位置；再把 5.0.7 解到同一目录、用同一份配置启动，界面日志先后写着 `Rainy 5.0.6 starting, with release keys` 和 `Rainy 5.0.7 starting, with release keys`。“设置 → 模型”的 Antigravity 下显示新的中文说明和“查看 Antigravity 条款”按钮；另起一份英文配置，看了英文说明和 “Antigravity terms” 按钮。两份配置的界面和执行后端日志里没有警告和错误，也没有崩溃报告。
+- **条款按钮**：从 Claude 桌面版的 shell 启动的程序运行在一个容器里，所以另经资源管理器在容器外启动这份 5.0.7，相当于用户自己打开它。点击前桌面上没有标题含 Antigravity 的窗口，点击后 Chrome 打开了 “Google Antigravity” 条款页。最初两次点击（容器内、容器外各一次）之后没有看到这个页面，原因没有查清；之后在调试版里确认了点击会调用打开网址，打包版这次前后对照也打开了。同一个容器外实例里还点了“设置 → 通用设置”的“查看许可证”，打开了 GitHub 上的许可证页。
+- **安装包 QA（QA 身份）**：46 项全部通过（`tmp/qa/installer/run-qa.ps1 -Build`），最后一项确认真实安装的 Rainy、它的注册表项、快捷方式和用户数据都没有变化。上传分片时 GitHub 有几次 TLS 连接中断，脚本自动重试后 6 个分片都已上传，摘要一致。
+- **WSL**：用临时的 WSL 主目录（`RAINY_DEV_WSL_HOME=/tmp/rainy-507-qa-home`），在覆盖安装后的 5.0.7 里切到 WSL · Ubuntu，从 `v5.0.7-resources` 下载并装好应用层；WSL 里运行的 Linux 版执行后端位于 `.rainy-agent/runtime/d235733c8e99…`（即 5.0.7 应用层压缩包的摘要），底座目录 `base-ceb190296cbf…` 与 5.0.6 相同，状态栏显示已连接。界面和执行后端日志里没有警告和错误；关闭后 WSL 里没有留下执行后端进程。
+- **CI**：发布前先把 `139b8e90a8` 推到 main，GitHub 上的四项检查（Ubuntu 和 Windows 的前端检查、Windows 和 Linux 的 Rust 测试与 clippy）和依赖检查（cargo-deny）都通过。
+
+### 未验证
+
+- 条款按钮只在这台电脑上点过，默认浏览器是 Chrome。
+- 说明只在深色模式、这台电脑的一种缩放下看过。
+- 对条款的解读是对照条款原文和 Rainy 的代码做的，不是法律意见；Google 改条款后需要重新对照。
+- Linux 上的测试没有在本机跑（这一版没有改执行后端和共用代码），只由 CI 的 Linux 任务覆盖。
+- 测试实例和正式安装共用 `%LOCALAPPDATA%\rainy-agent-updater`（原有行为）：用临时配置第一次启动 5.0.6 时，日志写着它删除了 `pending` 里那份已经装好的 5.0.6 安装包和记录文件（这次是在容器里运行，删的可能只是容器里看到的那份）。这正是用户自己的 Rainy 下次启动时会做的清理，没有影响，但说明用临时配置做测试也会碰到这个目录。
+
 ## 5.0.6（2026-11-29）
 
 被测产物为 `Rainy-5.0.6-windows-x64-setup.exe`（16,919,108 字节，比 5.0.5 大 92,359 字节，SHA-256 `aaa4c7b730dea07432ec7afdde64bcc1511743e970f4ac45a6b7cd867b4ff41b`），构建自提交 `15c016692e`（改动在 `3c78498306`、`9d67440002`、`05e920dfa4` 三个提交，`15c016692e` 是版本号和更新日志；之后改正更新日志依赖说明的提交不进安装包）。六个可选分片已上传到 `v5.0.6-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，`ide-python`、`ide-web`、`php`、`linux-dev-packages`、`linux-runtime` 五个压缩包与 5.0.5 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。执行后端 `rainy-host.exe` 大了 41,472 字节（新版 fancy-regex），`RainyAgent.exe` 小了 1,981 字节；IDE 网页查看器的 203 个打包文件全部重新生成，合计从 7,727,754 字节变为 7,700,240 字节。
