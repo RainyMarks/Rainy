@@ -573,16 +573,28 @@ impl ExternalAgentsCard {
             }
         }
 
+        // How Rainy uses Antigravity, against the terms' section 6 (an unmodified harness behind a third-party UI over ACP is
+        // permitted; its credentials elsewhere, or the harness as a model proxy, are not), with the terms one click away.
         if agent.kind == "antigravity" {
             container = container.child(
-                div()
+                v_flex()
+                    .gap_1()
+                    .items_start()
                     .px_2p5()
                     .py_1p5()
                     .rounded(theme.radius)
                     .bg(theme.muted.opacity(0.6))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(tr(cx, "external.agyComplianceNote")),
+                    .child(tr(cx, "external.agyComplianceNote"))
+                    .child(
+                        Button::new(SharedString::from(format!("ext-agy-terms-{index}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .label(tr(cx, "external.agyTermsLink"))
+                            .on_click(|_, _, cx| cx.open_url(ANTIGRAVITY_TERMS_URL)),
+                    ),
             );
         }
 
@@ -734,6 +746,9 @@ impl Render for ExternalAgentsCard {
         card(cx, "external.settingsTitle", Some("external.settingsLead"), body)
     }
 }
+
+/// The Antigravity terms the compliance note refers to (their Additional Terms, section 6).
+const ANTIGRAVITY_TERMS_URL: &str = "https://antigravity.google/terms/";
 
 #[cfg(test)]
 mod tests {

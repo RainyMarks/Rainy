@@ -126,7 +126,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - **Checks its own work**: development servers keep running in the background; after changing a web app, the agent opens it in a local preview, reads the page, console errors and failed requests, and tells you what it saw.
 - **Delegates with live steps**: a long search goes to a sub-agent whose live card shows each step as it works and folds into its report when done, keeping the main conversation focused.
 - **Git worktrees**: start a chat in its **Own worktree** so parallel tasks work on isolated copies (with your uncommitted changes and `.worktreeinclude` files), then create a branch or hand changes back to the project via three-way merge.
-- **External CLI agents & teams**: enable **Codex** (`codex app-server`), **Antigravity** (`agy acp`) or any ACP agent in **Settings → Models**; view their remaining usage quotas, slash commands and active teams/sub-agents live in the **Swarm** panel.
+- **External CLI agents & teams**: enable **Codex** (`codex app-server`), **Antigravity** (`agy acp`) or any ACP agent in **Settings → Models**; view their remaining usage quotas, slash commands and active teams/sub-agents live in the **Swarm** panel. Antigravity runs through the official CLI's `agy acp` interface, a use that section 6 of the [Antigravity terms](https://antigravity.google/terms/) expressly permits (see the [FAQ](#faq-antigravity)).
 - **Orchestrator**: pick "A plans · B executes" in the model menu. The current model reads the code and writes a plan, then hands it to a faster or cheaper model that edits files and runs the tests; when the executor keeps failing or finds the plan wrong, it hands the turn back for a revised plan. Both share the same conversation.
 - **Swarm**: type `/swarm <task>` and the chat becomes a coordinator. It splits a large task among named workers (`@parser`, `@tests`, …), each a chat of its own working in parallel, optionally in its own worktree; everyone talks over one board with @mentions, and a worker's finished turn is reported to the coordinator on its own. The coordinator edits nothing itself: it splits, checks and reports. The **Swarm** panel shows the board and the members' state; click a member to open its chat, and **Stop all** stops every member at once.
 - **Long chats keep every detail**: click the context meter for a per-segment **context breakdown** (system, instructions, MCP, tools, history, recall); when the context fills up, older tool outputs leave it first, then an earlier span is folded into an index that `recall` reads back verbatim.
@@ -301,6 +301,13 @@ Yes, under the terms of <a href="LICENSE">GPL-3.0-only</a>, <a href="NOTICE">NOT
 <summary><b>Is my code uploaded anywhere?</b></summary>
 <br>
 Rainy collects no usage data. What the agent needs goes only to the model services you configured; web search appears only when you have a DeepSeek key and have not turned it off.
+</details>
+
+<a id="faq-antigravity"></a>
+<details>
+<summary><b>Is using Antigravity in Rainy allowed by its terms?</b></summary>
+<br>
+Yes. Rainy connects to Antigravity through the ACP interface of the official agy CLI (<code>agy acp</code>), and section 6 of the <a href="https://antigravity.google/terms/">Antigravity Additional Terms of Service</a> expressly permits putting a third-party UI on the unmodified Antigravity through a supported interface such as ACP. agy handles sign-in itself; Rainy never reads its credentials, never modifies agy and never uses it as a model for Rainy's own agent. Conversations run as Antigravity runs them, without Rainy's system prompts or built-in tools. Your own Antigravity account and terms apply, and Google handles conversation data under those terms; you can turn off its use for product improvement in Antigravity's settings.
 </details>
 
 <details>

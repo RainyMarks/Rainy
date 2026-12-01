@@ -126,7 +126,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - **会自查**：开发服务器放在后台一直跑；改完网页后，AI 在本机预览窗口里打开成果，看页面、控制台报错和失败的请求，再告诉你结果。
 - **能分工且过程可见**：费时的查找交给子 Agent，实时步骤卡片在工作时逐条展示进展、完成后收起为一份报告，不占主对话上下文。
 - **Git 独立工作区**：新建对话时可选在**独立工作区（worktree）**里干活，并行任务互不干扰（自动带入未提交改动与 `.worktreeinclude` 文件），做完可建分支或三路合并交回原项目。
-- **外部 CLI Agent 与团队面板**：在 **设置 → 模型**启用 **Codex**（`codex app-server`）、**Antigravity**（`agy acp`）或任意 ACP Agent；实时查看剩余使用额度、斜杠命令，并在 **Swarm** 面板中查看其活跃团队与子 Agent。
+- **外部 CLI Agent 与团队面板**：在 **设置 → 模型**启用 **Codex**（`codex app-server`）、**Antigravity**（`agy acp`）或任意 ACP Agent；实时查看剩余使用额度、斜杠命令，并在 **Swarm** 面板中查看其活跃团队与子 Agent。Antigravity 通过官方命令行的 `agy acp` 接口接入，是 [Antigravity 条款](https://antigravity.google/terms/)第 6 条明确允许的用法（见[常见问题](#faq-antigravity)）。
 - **编排模式**：在模型菜单里选“A 规划 · B 执行”。当前模型先读代码、写出计划，再交给另一个更快或更便宜的模型改文件、跑测试；执行模型连续出错或发现计划不对时，会把这一轮交回规划模型修订计划。两个模型共用同一段对话。
 - **Swarm**：在输入框写 `/swarm 任务`，这个对话就成了协调者：它把大任务拆给几位有名字的成员（`@parser`、`@tests`……），成员各开一个对话并行工作，需要时可以各用一份独立工作区；大家在同一块看板上用 @ 互相发消息，成员做完一轮会自动向协调者回报。协调者自己不改文件，只负责拆分、验收和汇报。面板里的 **Swarm** 显示看板和成员状态，点成员跳到它的对话，“全部停止”一键停下所有成员。
 - **长对话不丢细节**：点开上下文占比可查看**上下文构成**（系统提示、指令文件、MCP、工具、历史消息、召回）；上下文快满时，先把较早的工具输出移出上下文，再把较早的对话收成一份索引，模型用 `recall` 原样查回之前的任何消息、命令输出或粘贴的文档。
@@ -301,6 +301,13 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 <summary><b>我的代码和文件会被上传吗？</b></summary>
 <br>
 Rainy 不收集使用数据。AI 需要的内容只会发给你自己配置的模型服务；联网搜索只在你有 DeepSeek 密钥且没有关闭时出现。
+</details>
+
+<a id="faq-antigravity"></a>
+<details>
+<summary><b>在 Rainy 里用 Antigravity 符合它的条款吗？</b></summary>
+<br>
+符合。Rainy 通过官方 agy 命令行的 ACP 接口（<code>agy acp</code>）接入 Antigravity，<a href="https://antigravity.google/terms/">Antigravity 附加服务条款</a>第 6 条明确允许通过 ACP 等受支持的接口，给未经修改的 Antigravity 套上第三方界面。登录由 agy 自己完成，Rainy 不读取它的登录凭据，不修改 agy，也不拿它给 Rainy 自己的智能体当模型用；对话按 Antigravity 原样运行，不加入 Rainy 的系统提示词或内置工具。使用时适用你自己的 Antigravity 账号和条款，对话数据由 Google 按这些条款处理，是否用于改进产品可以在 Antigravity 的设置里关闭。
 </details>
 
 <details>
