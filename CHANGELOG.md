@@ -4,6 +4,10 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.8 · 2026-12-03
+
+- **The Strata card no longer checks the computer again after Rainy restarts**: the model list and the hardware check lived only in memory, so after every new start of Rainy the Strata card in Settings → Tools showed "Reading the model list and checking this computer" for about half a minute. The result is now kept in Strata's folder (`tools\strata\rainy-catalog.json`) and shows at once after a restart. It is used only while the Strata Terminal, the engine version and the model folder are unchanged; once it is a day old it is read again quietly in the background while the last result stays on screen, with no spinner. Downloading or removing a model reads the list again, and removing Strata removes the file with it.
+
 ## 5.0.7 · 2026-11-30
 
 - **Settings say how Rainy's Antigravity connection fits Antigravity's terms**: the compliance note under Antigravity in Settings → Models is rewritten. Rainy connects through the ACP interface of the official agy CLI (`agy acp`), a use that section 6 of the Antigravity Additional Terms of Service expressly permits; agy handles sign-in itself, and Rainy never reads its credentials or uses it as a model for Rainy's own agent; conversations run as Antigravity runs them, without Rainy's system prompts or built-in tools; your own Antigravity account and terms apply. An "Antigravity terms" button under the note opens the official terms. The README's feature list and FAQ now say the same. The connection itself is unchanged.
