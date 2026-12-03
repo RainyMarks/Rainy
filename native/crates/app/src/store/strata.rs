@@ -71,14 +71,12 @@ impl Store {
         .detach();
     }
 
-    /// Look at the port and the disk again, and read the catalog when it is not known yet.
+    /// Look at the port and the disk again, and read the catalog when none is shown or the one kept is out of date.
     pub fn refresh_strata(&mut self, cx: &mut Context<Self>) {
         let Some(manager) = self.strata.manager.clone() else { return };
         cx.background_spawn(async move {
             manager.refresh();
-            if manager.status().installed.is_some() && manager.status().catalog.is_none() {
-                manager.load_catalog();
-            }
+            manager.load_catalog_if_needed();
         })
         .detach();
     }

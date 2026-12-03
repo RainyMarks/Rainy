@@ -16,7 +16,9 @@ use super::health;
 use super::mcp;
 use super::process::{self, Failure, Terminal};
 use super::storage::{folder_bytes, free_gb, models_in, read_json, remembered_data_dir, remove_folder, same_folder, write_record};
-use super::types::{Choice, Connection, Engine, FoundModel, Inner, Installed, Job, JobKind, Phase, Server, ServerHealth, Settings, Status, Update};
+use super::types::{
+    CatalogKey, Choice, Connection, Engine, FoundModel, Inner, Installed, Job, JobKind, Phase, SavedCatalog, Server, ServerHealth, Settings, Status, Update,
+};
 use crate::locale::localized;
 
 /// How long the management server stays open without calls.
@@ -29,6 +31,11 @@ const FIRST_CHECK: Duration = Duration::from_secs(45);
 const START_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const SETTINGS_FILE: &str = "rainy.json";
 const RECORD_FILE: &str = "rainy-strata.json";
+/// The last catalog Strata gave (see [`SavedCatalog`]).
+const CATALOG_FILE: &str = "rainy-catalog.json";
+/// A kept catalog older than this is shown at once and read again quietly behind it: the models Strata offers and the
+/// computer's memory rarely change within a day.
+const CATALOG_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Shared state for the single stdio management server, protected by one short-lived lock.
 #[derive(Default)]
@@ -92,6 +99,16 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0)
 }
 
+/// What a catalog read now would be for; none while Strata is not installed.
+fn catalog_key(inner: &Inner) -> Option<CatalogKey> {
+    let installed = inner.installed.as_ref()?;
+    Some(CatalogKey {
+        control: installed.control.clone(),
+        engine: installed.engine.as_ref().map(|engine| engine.version.clone()),
+        data_dir: inner.settings.data_dir.clone(),
+    })
+}
+
 /// A data folder for messages; none means the person's own Strata's folder.
 fn shown(folder: &Option<PathBuf>) -> String {
     folder.as_ref().map_or_else(|| localized("Strata 的模型文件夹", "Strata's model folder"), |folder| folder.display().to_string())
@@ -146,7 +163,17 @@ impl Manager {
             changed: Arc::new(changed),
         });
         let installed = manager.read_installed();
-        manager.inner.lock().unwrap().installed = installed;
+        let saved = read_json::<SavedCatalog>(&manager.folders.root.join(CATALOG_FILE));
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.installed = installed;
+            // The catalog of an earlier run shows at once while it was read for the same Strata and data folder.
+            if let Some(saved) = saved.filter(|saved| Some(&saved.key) == catalog_key(&inner).as_ref()) {
+                inner.catalog = Some(Catalog::parse(&saved.answer));
+                inner.catalog_stale = now().saturating_sub(saved.saved) >= CATALOG_FRESH.as_secs();
+                inner.catalog_key = Some(saved.key);
+            }
+        }
         manager
     }
 
@@ -792,6 +819,8 @@ impl Manager {
             let mut inner = this.inner.lock().unwrap();
             inner.installed = None;
             inner.catalog = None;
+            inner.catalog_key = None;
+            inner.catalog_generation += 1;
             inner.update = None;
             inner.automatic_data = None;
             inner.settings = Settings::default();
@@ -918,27 +947,70 @@ impl Manager {
         }
     }
 
+    /// Read the catalog when the settings open: when none is shown, when the one shown was read for another Strata or
+    /// data folder, or when the one kept from an earlier run is a day old. The catalog shown stays while it is read.
+    pub fn load_catalog_if_needed(self: &Arc<Self>) {
+        let needed = {
+            let inner = self.inner.lock().unwrap();
+            inner.installed.is_some() && (inner.catalog.is_none() || inner.catalog_stale || inner.catalog_key != catalog_key(&inner))
+        };
+        if needed {
+            self.load_catalog();
+        }
+    }
+
+    /// The catalog no longer says which models are installed: drop it, with the copy kept for the next start.
+    fn forget_catalog(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.catalog = None;
+            inner.catalog_key = None;
+            inner.catalog_generation += 1;
+        }
+        let _ = fs::remove_file(self.folders.root.join(CATALOG_FILE));
+    }
+
     /// Read Strata's catalog with what fits this computer (half a minute the first time).
     pub fn load_catalog(self: &Arc<Self>) {
-        {
+        let (key, generation) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.catalog_loading || inner.installed.is_none() {
                 return;
             }
             inner.catalog_loading = true;
             inner.catalog_error = None;
-        }
+            inner.catalog_stale = false;
+            (catalog_key(&inner), inner.catalog_generation)
+        };
         self.notify();
         let this = self.clone();
         if let Err(error) = std::thread::Builder::new().name("strata-catalog".into()).spawn(move || {
             let result = this.call("strata_models", json!({}), Duration::from_secs(300));
-            {
+            let outdated = {
                 let mut inner = this.inner.lock().unwrap();
                 inner.catalog_loading = false;
+                // A model was downloaded or removed meanwhile: this answer is from before, read again.
+                let outdated = inner.catalog_generation != generation;
                 match result {
-                    Ok(answer) => inner.catalog = Some(Catalog::parse(&answer)),
+                    _ if outdated => {}
+                    Ok(answer) => {
+                        inner.catalog = Some(Catalog::parse(&answer));
+                        inner.catalog_key = key.clone();
+                        drop(inner);
+                        // Kept for the next start of Rainy, which then shows it at once.
+                        if let Some(key) = key {
+                            let saved = SavedCatalog { key, saved: now(), answer };
+                            if let Ok(text) = serde_json::to_string(&saved) {
+                                let _ = write_record(&this.folders.root.join(CATALOG_FILE), &(text + "\n"));
+                            }
+                        }
+                    }
                     Err(error) => inner.catalog_error = Some(format!("{error:#}")),
                 }
+                outdated
+            };
+            if outdated {
+                this.load_catalog();
             }
             this.notify();
         }) {
@@ -1050,7 +1122,7 @@ impl Manager {
                 }
                 return match job.get("result").and_then(Value::as_str) {
                     Some("installed") => {
-                        this.inner.lock().unwrap().catalog = None;
+                        this.forget_catalog();
                         this.load_catalog();
                         Ok(Some(if present {
                             localized("已有的模型文件已设置好，可以启动了。", "The model files you had are set up and ready to start.")
@@ -1090,7 +1162,7 @@ impl Manager {
             .ok_or_else(|| anyhow!(localized("找不到这个模型。", "This model was not found.")))?;
         self.begin(JobKind::Remove { id: id.clone() }, "remove", false, move |this, _| {
             let answer = this.call("strata_remove", json!({ "model": id, "confirm": true }), Duration::from_secs(30 * 60))?;
-            this.inner.lock().unwrap().catalog = None;
+            this.forget_catalog();
             this.load_catalog();
             let failed = answer.get("failed").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
             if failed > 0 {

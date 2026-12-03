@@ -220,6 +220,24 @@ pub struct Connection {
     pub context_window: u64,
 }
 
+/// What a catalog was read for: the Terminal and engine versions and the chosen data folder. Strata's answer depends on
+/// them, so a catalog kept from an earlier run is shown only while they are the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CatalogKey {
+    pub control: String,
+    pub engine: Option<String>,
+    pub data_dir: Option<String>,
+}
+
+/// The last catalog Strata gave, in `tools\strata\rainy-catalog.json`, so that a new start of Rainy shows it at once.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct SavedCatalog {
+    pub key: CatalogKey,
+    /// Seconds since 1970 when it was read.
+    pub saved: u64,
+    pub answer: serde_json::Value,
+}
+
 #[derive(Default)]
 pub(super) struct Inner {
     pub settings: Settings,
@@ -234,6 +252,12 @@ pub(super) struct Inner {
     pub catalog: Option<Catalog>,
     pub catalog_loading: bool,
     pub catalog_error: Option<String>,
+    /// What the catalog shown was read for.
+    pub catalog_key: Option<CatalogKey>,
+    /// The catalog shown was kept from an earlier run long enough ago to read again, quietly, when asked next.
+    pub catalog_stale: bool,
+    /// Counts the times the catalog went out of date, so that an answer read before is not shown.
+    pub catalog_generation: u64,
     pub update: Option<Update>,
     pub checking: bool,
     /// An update found while a model served, to install once it stops.

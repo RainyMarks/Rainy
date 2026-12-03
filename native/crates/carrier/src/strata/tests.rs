@@ -112,6 +112,45 @@ fn the_data_folder_stays_where_strata_put_the_models() {
 }
 
 #[test]
+fn a_new_start_shows_the_catalog_read_before_without_reading_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_data = dir.path().join("rainy");
+    fake_terminal(&user_data);
+    let file = user_data.join("tools").join("strata").join("rainy-catalog.json");
+    let answer = json!({"families": [{"family": "qwen", "title": "Qwen", "sizes": [{"model": "Q2_0", "id": "q2_0", "download_gb": 66.4, "installed": true}]}], "this_pc": {"ram_gb": 63.4}});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let save = |control: &str, saved: u64| {
+        let key = super::types::CatalogKey { control: control.into(), engine: None, data_dir: None };
+        fs::write(&file, serde_json::to_string(&super::types::SavedCatalog { key, saved, answer: answer.clone() }).unwrap()).unwrap();
+    };
+    // Read an hour ago for this Terminal: shown at once, and opening the settings does not read it again.
+    save("0.1.57", now - 3600);
+    let manager = Manager::with_own(&user_data, None, || {});
+    let catalog = manager.status().catalog.expect("the kept catalog shows at once");
+    assert_eq!((catalog.families[0].sizes[0].id.as_str(), catalog.ram_gb), ("q2_0", Some(63.4)));
+    manager.load_catalog_if_needed();
+    assert!(!manager.status().catalog_loading);
+    // Read for another Terminal version: Strata's answer may differ, so nothing shows until it is read.
+    save("0.1.56", now - 3600);
+    assert!(Manager::with_own(&user_data, None, || {}).status().catalog.is_none());
+    // A day old: still shown at once, while it is read again behind it; a failed read leaves it shown.
+    save("0.1.57", now - 2 * 24 * 3600);
+    let old = Manager::with_own(&user_data, None, || {});
+    assert!(old.status().catalog.is_some());
+    old.load_catalog_if_needed();
+    let until = Instant::now() + Duration::from_secs(60);
+    while old.status().catalog_loading {
+        assert!(Instant::now() < until, "the quiet read did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = old.status();
+    assert!(status.catalog.is_some() && status.catalog_error.is_some());
+    // Not tried again on every opening of the settings after that.
+    old.load_catalog_if_needed();
+    assert!(!old.status().catalog_loading);
+}
+
+#[test]
 fn finds_model_files_strata_has_not_set_up() {
     let dir = tempfile::tempdir().unwrap();
     let user_data = dir.path().join("rainy");
