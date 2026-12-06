@@ -4,6 +4,11 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.9 · 2026-12-06
+
+- **Strata local models are removed**: Rainy no longer downloads, starts or connects Strata; the Strata card in Settings → Tools and the pointer to it in Settings → Models are gone. To use a model on your own PC, run a local server with an OpenAI-compatible API yourself (llama.cpp or Ollama, for example) and enter its address and model name in Settings → Models → Custom model → Local model. A model saved through the Strata card stays in the model list and works while a server runs at the same address.
+- **The Strata files earlier versions downloaded are not deleted**: the program and its engine are in `%APPDATA%\RainyAgent\tools\strata`, the models in the folder chosen then (by default `Strata-data` on the non-system drive with the most room, or `tools\strata\Strata-data` without such a drive). Delete the two folders by hand when you no longer need them; to have Rainy delete them, remove Strata in Settings → Tools of 5.0.8 before updating.
+
 ## 5.0.8 · 2026-12-03
 
 - **The Strata card no longer checks the computer again after Rainy restarts**: the model list and the hardware check lived only in memory, so after every new start of Rainy the Strata card in Settings → Tools showed "Reading the model list and checking this computer" for about half a minute. The result is now kept in Strata's folder (`tools\strata\rainy-catalog.json`) and shows at once after a restart. It is used only while the Strata Terminal, the engine version and the model folder are unchanged; once it is a day old it is read again quietly in the background while the last result stays on screen, with no spinner. Downloading or removing a model reads the list again, and removing Strata removes the file with it.
