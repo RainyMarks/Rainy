@@ -1,5 +1,5 @@
 //! OpenAI Chat Completions (`POST {base}/chat/completions`), as pi-ai sends it to OpenAI-compatible servers: DeepSeek,
-//! Qwen, local servers such as Strata, and others.
+//! Qwen, local servers, and others.
 
 use std::collections::HashMap;
 
@@ -557,7 +557,7 @@ mod tests {
             Model::from_setup(&setup, 8000)
         };
         let fields = |model: &Model, level: Level| reasoning_fields(&body_for(model, Some(level)));
-        // llama.cpp, Ollama and Strata read `reasoning_effort`; Qwen3.8 keeps its own names, Qwen3.6 only switches.
+        // llama.cpp and Ollama read `reasoning_effort`; Qwen3.8 keeps its own names, Qwen3.6 only switches.
         assert_eq!(fields(&local("Qwen3.8-27B", Some("openai")), Level::XHigh), json!({ "reasoning_effort": "xhigh" }));
         assert_eq!(fields(&local("Qwen3.8-27B", Some("openai")), Level::Off), json!({ "reasoning_effort": "none" }));
         assert_eq!(fields(&local("qwen3.6-35b-a3b", None), Level::Medium), json!({ "reasoning_effort": "high" }));

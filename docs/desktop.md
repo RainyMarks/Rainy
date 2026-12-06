@@ -2,7 +2,7 @@
 
 English | [中文](desktop.zh.md)
 
-Rainy is a lightweight AI workbench for office work, research and code on Windows x64. The interface is a native program (Rust and GPUI, `native/`) with document previews in the WebView2 that comes with Windows, and since 4.1 the Host is a Rust program too: Rainy ships no Node.js. The core installer includes the Windows Host. The editor's tools, Windows PHP and the Linux runtime base are optional components downloaded when needed; Strata local models and their weights are downloaded in Settings → Tools. The agent runs in the Host with the tools `read`, `write`, `edit`, `grep`, `glob`, the selected platform shell (`pwsh` or `bash`), `task`, the web and browser tools, plus the MCP tools the user enables. Projects run on native Windows, in a WSL2 distribution, or on an x86_64 Linux server reached over SSH.
+Rainy is a lightweight AI workbench for office work, research and code on Windows x64. The interface is a native program (Rust and GPUI, `native/`) with document previews in the WebView2 that comes with Windows, and since 4.1 the Host is a Rust program too: Rainy ships no Node.js. The core installer includes the Windows Host. The editor's tools, Windows PHP and the Linux runtime base are optional components downloaded when needed. The agent runs in the Host with the tools `read`, `write`, `edit`, `grep`, `glob`, the selected platform shell (`pwsh` or `bash`), `task`, the web and browser tools, plus the MCP tools the user enables. Projects run on native Windows, in a WSL2 distribution, or on an x86_64 Linux server reached over SSH.
 
 The [Chinese installation and configuration guide](desktop-setup.zh-CN.md) owns the product workflow, configuration reference and source build instructions. [Validation](validation.md) distinguishes simulated providers from real API runs and records unresolved acceptance items. [Attribution](../THIRD_PARTY_NOTICES.md) describes the packaged dependencies and their licenses.
 
@@ -16,7 +16,6 @@ The [Chinese installation and configuration guide](desktop-setup.zh-CN.md) owns 
 
 - The Host is the Rust program `rainy-host` on every target: Windows, WSL and SSH servers. Rainy no longer contains Node.js; running and debugging your own JavaScript and TypeScript uses the Node.js installed on the target. Chats, settings, keys, projects and memory keep their formats, so 3.x, 4.0 and 4.1 read each other's data.
 - The editor's language services and formatters are native programs: ty for Python, TypeScript 7's native compiler for JavaScript and TypeScript (language service and formatting), Ruff for Python formatting, and the installed clangd and clang-format for C and C++.
-- [Strata local inference](#strata-local-inference) is back in Settings → Models.
 - Each MCP server in Settings → Skills & MCP lists its tools with a switch per tool.
 
 ## What 4.6 changes
@@ -27,7 +26,6 @@ The [Chinese installation and configuration guide](desktop-setup.zh-CN.md) owns 
 ## What 4.5 changes
 
 - Each model family gets its own agent's guidance, edit tool and plan tool, from `native/crates/host/src/agent/profile.rs` ([Per-model agent adaptation](model-adaptation.md)): GPT-5 and later edit with `apply_patch` and plan with `update_plan`, Gemini plans with `write_todos`, the others use `edit`, `write` and `todo_write`. Undo snapshots of `apply_patch` go by `<call id>#<n>`, one per file.
-- Strata: without a Strata of Rainy's own, the one the person installed (`%LOCALAPPDATA%\Strata\terminal\<version>`, or the Control `components\control\active.json` names) is used with their own folders and is never updated or removed by Rainy. Model files the person has are set up in place: `strata models import <path> --plan` names the model, then `strata_install` gets `gguf_dir`.
 - A downloaded update installs silently when Rainy quits (`--updated /S`, Rainy not started again; an installer that needs elevation waits for the next offer) unless `autoUpdate` in `desktop.json` is false (Settings → General → Automatic updates).
 
 ## What 4.4 changes
@@ -39,11 +37,10 @@ The [Chinese installation and configuration guide](desktop-setup.zh-CN.md) owns 
 
 - A new Settings → Tools page: Rainy ships no third-party tools; download what you need and uninstall it any time.
 - On Windows the editor's tools are two optional components: the Python tools (`ide-python`: Ruff, ty and debugpy, about 26 MB) and the JavaScript / TypeScript tools (`ide-web`: TypeScript 7 and js-debug, about 11 MB). The Linux runtime still carries them.
-- [Strata local inference](#strata-local-inference) moves to Settings → Tools and downloads Strata's newest release, keeps it up to date and recommends a model for the PC. Rainy no longer provides the Strata 0.1.39 runtime component.
 
 ## Offline installation and recovery
 
-The [releases page](https://github.com/RainyMarks/Rainy/releases) provides the core installer. Each version's `v<version>-resources` release holds that version's PHP component and Linux runtime pieces. The [1.0.0 resource archive](https://github.com/RainyMarks/Rainy/releases/tag/v1.0.0-resources) still holds the Strata archive, the `environment/` WSL installation media and the `environment-components/` runtime archives. The core starts natively on Windows without WSL or scientific libraries. Source packaging restores the pinned inputs of [the input manifest](../toolpacks/build-inputs.v1.json) under `release/offline-<version>`.
+The [releases page](https://github.com/RainyMarks/Rainy/releases) provides the core installer. Each version's `v<version>-resources` release holds that version's PHP component and Linux runtime pieces. The [1.0.0 resource archive](https://github.com/RainyMarks/Rainy/releases/tag/v1.0.0-resources) still holds the `environment/` WSL installation media and the `environment-components/` runtime archives. The core starts natively on Windows without WSL or scientific libraries. Source packaging restores the pinned inputs of [the input manifest](../toolpacks/build-inputs.v1.json) under `release/offline-<version>`.
 
 Rainy 3.0 no longer includes the CTF tool catalog. Tools that earlier versions downloaded stay where they were installed, in the installation's `tools` folder or in `%APPDATA%\RainyAgent\native-tools`, and are no longer updated, repaired or launched by Rainy. Delete those folders if you no longer need the tools. Uninstalling the application preserves `runtime/` and user data.
 
@@ -53,7 +50,7 @@ New installations start on Windows; existing saved WSL choices are retained. Run
 
 The core installer does not contain the editor's tools, Windows PHP, the Linux runtime base (`linux-runtime.tar.xz`) or the offline Ubuntu development packages. The signed carrier resource `optional-modules.json` pins each component's archive, and the application downloads it on demand from GitHub release pieces into `%APPDATA%\RainyAgent\modules\<id>`. Each piece and the assembled archive are checked by SHA-256, interrupted downloads resume with HTTP Range requests, and cancellation keeps the downloaded pieces for the next attempt.
 
-Settings → Tools downloads and removes the Python tools (`ide-python`, about 26 MB), the JavaScript / TypeScript tools (`ide-web`, about 11 MB) and PHP. The Host looks a tool up each time it needs it, so a download works at once and a removal is noticed: the status bar says which download a language needs and opens the Tools page, and formatting and debugging say the same. PHP serves the Windows native target; the code workspace section explains how a project chooses PHP. Strata is not one of these components; see [Strata local inference](#strata-local-inference).
+Settings → Tools downloads and removes the Python tools (`ide-python`, about 26 MB), the JavaScript / TypeScript tools (`ide-web`, about 11 MB) and PHP. The Host looks a tool up each time it needs it, so a download works at once and a removal is noticed: the status bar says which download a language needs and opens the Tools page, and formatting and debugging say the same. PHP serves the Windows native target; the code workspace section explains how a project chooses PHP.
 
 WSL and SSH targets both use the Linux runtime, which comes in two layers. The base (the Linux IDE tools: Ruff, ty, TypeScript's native compiler, debugpy and js-debug; about 27 MB to download, 90 MB unpacked) is downloaded only when it changes, with progress on the startup page; the application layer (`rainy-host`, the viewer pages and small resources, about 10 MB) is downloaded the first time a version starts on WSL or connects to an SSH server, so the installer carries neither. An update with an unchanged base downloads only the new application layer; on the first update to layered runtimes, an earlier runtime with the same content is reused as the base through hard links. Each version unpacks to `~/.rainy-agent/runtime/<application digest>/`, whose IDE tools link to `base-<content digest>/`. If the download fails, the dialog offers Retry, continue with Windows native, or Exit. Continuing with Windows native records Windows as the execution target, like a switch in settings. About a minute after a WSL start, the installed application deletes the runtimes earlier versions unpacked in `~/.rainy-agent/runtime` and bases no longer used, keeping this version's runtime, its base and any runtime a running process still uses. [SSH remote development](#ssh-remote-development) describes how a server receives the runtime.
 
@@ -78,7 +75,7 @@ Paths opened this way reach Rainy on its command line; when Rainy is already run
 
 ## Diagnostics
 
-Rainy keeps the crash records of WebView2 locally and uploads nothing. Settings → General → Diagnostics → Export… saves a zip with the version and system information, the end of the execution Host log and of the Strata logs, and the five newest crash dumps, then shows it in its folder. Keys, tokens, passwords and the Windows user name are removed from the logs; settings, chats and API keys are never included. Errors, dialogs and menus follow the interface language chosen in Settings → General.
+Rainy keeps the crash records of WebView2 locally and uploads nothing. Settings → General → Diagnostics → Export… saves a zip with the version and system information, the end of the interface and execution Host logs, and the five newest crash dumps, then shows it in its folder. Keys, tokens, passwords and the Windows user name are removed from the logs; settings, chats and API keys are never included. Errors, dialogs and menus follow the interface language chosen in Settings → General.
 
 ## Runtime contract
 
@@ -109,7 +106,7 @@ On an SSH host:
 
 - Folders open through the in-app folder browser; the Windows folder picker is not offered. Files dropped from the PC are not mapped to server paths.
 - Prepare offline components points to installing tools on the server (apt, pip, nvm) and to Detect existing environments.
-- The Strata local model on the PC is not reachable from the server; configure a model endpoint the server can reach. Model requests are made from the server's network.
+- A local model server on the PC is not reachable from the server; configure a model endpoint the server can reach. Model requests are made from the server's network.
 - Model settings and API keys belong to each execution target. API keys are stored encrypted on the server, under a key the PC supplies on each run.
 - Projects and project memory stay on the server; switching between the PC and a server does not carry projects across.
 
@@ -139,18 +136,12 @@ Offline components provide isolated Python 3.12, Node 24, Windows PHP, native C/
 
 The desktop permits clipboard text writes from its authenticated Host origin. Stored chats show each tool call as a terminal, read, diff or generic card by tool type.
 
-<a id="strata-local-inference"></a>
-## Strata local inference
+<a id="local-models"></a>
+## Local models
 
-Strata ([Niko1221/Strata](https://github.com/Niko1221/Strata), MIT license) is downloaded on demand in Settings → Tools → Strata local models; Rainy does not ship it. Download reads the install manifest of Strata's newest release, downloads the Strata Terminal it lists, checks it against the manifest's SHA-256 and GitHub's digest and confirms it with Strata's signed feed, then lets `strata update` install the inference engine for this PC's graphics card. The feed is checked about 45 seconds after start and every six hours, and Strata updates itself when no model runs (this can be turned off); Check for updates checks at once.
+Rainy comes with no local inference engine. To use a model on your own PC, run a local server with an OpenAI-compatible API yourself (llama.cpp or Ollama, for example) and enter its address and model name in Settings → Models → Custom model → Local model. A WSL Host can use it only when it reaches that address; a Host on an SSH server does not reach a server on this PC.
 
-The model list comes from Strata's own catalog (the management server Strata's app uses): every size of every model shows its download size, the memory it needs and whether it fits, fits slowly or does not fit on this PC, and the size Strata recommends for this PC's memory and VRAM is marked. Downloads show progress, can be cancelled and continue next time, come from Hugging Face or ModelScope, and go to a `Strata-data` folder on the roomiest non-system drive unless another folder is chosen. A downloaded size can be started and deleted.
-
-Start loads the model through `strata launch`; Strata picks the context length for the model and PC unless one is fixed, and the port is 8080 by default. Connect and set as default asks the selected Host to verify the loaded model and context before saving the local endpoint. Rainy stops only servers it started; a Strata server started elsewhere is shown as such. Strata runs on Windows even when the project Host is WSL; if WSL NAT cannot reach Windows loopback, select the Windows target for Strata. A Host on an SSH server cannot reach Strata on this PC.
-
-All of Strata's files except the models live in `%APPDATA%\RainyAgent\tools\strata`. Every Strata process gets its folders there and a writable temporary folder with an ASCII path, inherits no credential-like variables or outside Python settings, and ends with Rainy. Uninstall removes the folder and, if asked, the downloaded models. The Strata component of 4.1–4.2 (`modules\strata`) and its cache can be deleted from the card.
-
-This release checked download, verification, engine install, a model download, start, chatting through the connection and stop on a real RTX 5090 laptop GPU; other GPUs and AMD cards are not yet tested. [Validation](validation.md) records the tested artifacts and what remains.
+Up to 5.0.8, Settings → Tools had a Strata card; 5.0.9 removed it. A model saved through it stays in the model list and works while a server runs at the same address. Rainy does not delete the Strata files earlier versions downloaded: the program is in `%APPDATA%\RainyAgent\tools\strata`, the models in the folder chosen then (by default `Strata-data` on the non-system drive with the most room, or `tools\strata\Strata-data` without such a drive); delete them by hand when you no longer need them.
 
 ## Model experience
 

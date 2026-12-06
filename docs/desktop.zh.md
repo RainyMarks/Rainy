@@ -2,7 +2,7 @@
 
 [English](desktop.md) | 中文
 
-Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编程。界面是原生程序（Rust + GPUI，`native/`），文档预览嵌入系统自带的 WebView2；自 4.1 起 Host 也是 Rust 程序，Rainy 不再附带 Node.js。核心安装包包含 Windows Host。编辑器的编程工具、Windows PHP 和 Linux 运行环境底座是可选组件，用到时下载；Strata 本地大模型及其模型也在“设置 → 工具”中按需下载。智能体运行在 Host 中，内置 `read`、`write`、`edit`、`grep`、`glob`、所选平台的 Shell（`pwsh` 或 `bash`）、`task` 以及联网和浏览器工具，另加用户启用的 MCP 工具。项目可以在 Windows 原生环境、WSL2 发行版，或通过 SSH 连接的 x86_64 Linux 服务器上运行。
+Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编程。界面是原生程序（Rust + GPUI，`native/`），文档预览嵌入系统自带的 WebView2；自 4.1 起 Host 也是 Rust 程序，Rainy 不再附带 Node.js。核心安装包包含 Windows Host。编辑器的编程工具、Windows PHP 和 Linux 运行环境底座是可选组件，用到时下载。智能体运行在 Host 中，内置 `read`、`write`、`edit`、`grep`、`glob`、所选平台的 Shell（`pwsh` 或 `bash`）、`task` 以及联网和浏览器工具，另加用户启用的 MCP 工具。项目可以在 Windows 原生环境、WSL2 发行版，或通过 SSH 连接的 x86_64 Linux 服务器上运行。
 
 [中文安装与配置指南](desktop-setup.zh-CN.md)负责产品流程、配置参考和源码构建说明。[验收记录](validation.md)区分模拟服务与真实 API 调用，并记录尚未完成的验收项。[第三方说明](../THIRD_PARTY_NOTICES.md)介绍打包的依赖及其许可。
 
@@ -16,7 +16,6 @@ Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编
 
 - Host 在每个执行目标上都是 Rust 程序 `rainy-host`：Windows、WSL 和 SSH 服务器。Rainy 不再包含 Node.js；运行和调试你自己的 JavaScript、TypeScript 使用目标环境中已安装的 Node.js。对话、设置、密钥、项目和记忆的格式不变，3.x、4.0 和 4.1 可以互相读取。
 - 编辑器的语言服务和格式化改用原生程序：Python 用 ty，JavaScript 和 TypeScript 用 TypeScript 7 的原生编译器（语言服务和格式化），Python 格式化用 Ruff，C/C++ 用已安装的 clangd 和 clang-format。
-- [Strata 本地推理](#strata-local-inference)回到“设置 → 模型”。
 - “设置 → Skills 与 MCP”中每个 MCP 服务器都列出它的工具，可逐个开关。
 
 ## 4.6 的变化
@@ -27,7 +26,6 @@ Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编
 ## 4.5 的变化
 
 - 每个模型家族用它自家 Agent 的提示、改文件工具和计划工具，规则在 `native/crates/host/src/agent/profile.rs`，说明见[按模型适配说明](model-adaptation.md)：GPT-5 及以后用 `apply_patch` 改文件、`update_plan` 记计划，Gemini 用 `write_todos`，其他模型用 `edit`、`write` 和 `todo_write`。`apply_patch` 的撤销快照按 `<调用 id>#<序号>` 每个文件一份。
-- Strata：Rainy 自己没有下载 Strata 时，使用用户自己安装的那份（`%LOCALAPPDATA%\Strata\terminal\<版本>`，或 `components\control\active.json` 指向的终端组件），按用户自己的文件夹运行，Rainy 不会更新或卸载它。用户已有的模型文件就地使用：先用 `strata models import <路径> --plan` 认出型号，再给 `strata_install` 传 `gguf_dir`。
 - 已下载的更新在关闭 Rainy 时静默安装（`--updated /S`，不重新打开 Rainy；需要管理员权限的安装留到下次提示），除非 `desktop.json` 的 `autoUpdate` 为 false（“设置 → 通用 → 自动更新”）。
 
 ## 4.4 的变化
@@ -39,11 +37,10 @@ Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编
 
 - 新的“设置 → 工具”页：Rainy 默认不带任何第三方工具，需要哪个就下载哪个，不用了随时卸载。
 - Windows 上编辑器的编程工具改为两个可选组件：Python 工具（`ide-python`：Ruff、ty、debugpy，约 26 MB）和 JavaScript / TypeScript 工具（`ide-web`：TypeScript 7、js-debug，约 11 MB）。Linux 运行环境仍自带这些工具。
-- [Strata 本地推理](#strata-local-inference)移到“设置 → 工具”，改为下载 Strata 官方最新版并跟随更新，按这台电脑推荐模型。Rainy 不再提供 Strata 0.1.39 运行时组件。
 
 ## 离线安装与恢复
 
-[发行页面](https://github.com/RainyMarks/Rainy/releases)提供核心安装程序。每个版本的 `v<版本>-resources` 发行存放该版本的 PHP 组件和 Linux 运行环境分片。[1.0.0 资源存档](https://github.com/RainyMarks/Rainy/releases/tag/v1.0.0-resources)仍存放 Strata 归档、`environment/` WSL 安装介质和 `environment-components/` 运行环境归档。核心可直接在 Windows 原生启动，无需 WSL 或科学计算库。源码打包按[输入清单](../toolpacks/build-inputs.v1.json)把固定版本的输入恢复至 `release/offline-<版本>`。
+[发行页面](https://github.com/RainyMarks/Rainy/releases)提供核心安装程序。每个版本的 `v<版本>-resources` 发行存放该版本的 PHP 组件和 Linux 运行环境分片。[1.0.0 资源存档](https://github.com/RainyMarks/Rainy/releases/tag/v1.0.0-resources)仍存放 `environment/` WSL 安装介质和 `environment-components/` 运行环境归档。核心可直接在 Windows 原生启动，无需 WSL 或科学计算库。源码打包按[输入清单](../toolpacks/build-inputs.v1.json)把固定版本的输入恢复至 `release/offline-<版本>`。
 
 Rainy 3.0 不再包含 CTF 工具目录。旧版本下载的工具留在原安装位置（安装目录的 `tools` 文件夹或 `%APPDATA%\RainyAgent\native-tools`），Rainy 不再更新、修复或启动它们；不再需要时可自行删除这些文件夹。卸载应用会保留 `runtime/` 及用户数据。
 
@@ -53,7 +50,7 @@ Rainy 3.0 不再包含 CTF 工具目录。旧版本下载的工具留在原安�
 
 核心安装包不含编辑器的编程工具、Windows PHP、Linux 运行环境底座（`linux-runtime.tar.xz`）和 Ubuntu 离线开发软件包。签名的载体资源 `optional-modules.json` 固定每个组件的归档，应用在需要时从 GitHub 发行分片下载到 `%APPDATA%\RainyAgent\modules\<id>`。每个分片和组装后的归档都校验 SHA-256，中断的下载通过 HTTP Range 续传，取消后保留已下载的分片供下次使用。
 
-“设置 → 工具”可下载和删除 Python 编程工具（`ide-python`，约 26 MB）、JavaScript / TypeScript 编程工具（`ide-web`，约 11 MB）和 PHP。Host 在每次需要时才查找这些工具，所以下载完立即可用，删除后会提示缺少：状态栏说明某种语言缺哪个下载并可点开“工具”页，格式化和调试给出同样的提示。PHP 用于 Windows 原生目标；“代码工作区”一节说明项目如何选择 PHP。Strata 不是这里的组件，见 [Strata 本地推理](#strata-local-inference)。
+“设置 → 工具”可下载和删除 Python 编程工具（`ide-python`，约 26 MB）、JavaScript / TypeScript 编程工具（`ide-web`，约 11 MB）和 PHP。Host 在每次需要时才查找这些工具，所以下载完立即可用，删除后会提示缺少：状态栏说明某种语言缺哪个下载并可点开“工具”页，格式化和调试给出同样的提示。PHP 用于 Windows 原生目标；“代码工作区”一节说明项目如何选择 PHP。
 
 WSL 和 SSH 目标都使用 Linux 运行环境。Linux 运行环境分两层：底座（Linux 开发工具：Ruff、ty、TypeScript 原生编译器、debugpy 和 js-debug，下载约 27 MB，解开后约 90 MB）只在这些内容变化时才需要联网下载，启动页显示进度；应用层（`rainy-host`、预览页面和小资源，约 10 MB）在某个版本第一次以 WSL 启动或连接 SSH 服务器时下载，安装包里两层都不带。底座没变的更新只下载新的应用层；第一次升级到分层版本时，内容相同的旧版运行环境会以硬链接复用为底座，也不下载。每个版本解包为 `~/.rainy-agent/runtime/<应用层摘要>/`，其中的开发工具是指向 `base-<内容摘要>/` 的链接。下载失败时，对话框提供“重试”“改用 Windows 原生运行”和“退出”。改用 Windows 原生运行会把 Windows 记录为执行目标，与在设置中切换相同。以 WSL 启动约一分钟后，已安装的应用会删除旧版本解压在 `~/.rainy-agent/runtime` 中的运行环境和不再使用的底座，保留本版本、它的底座以及仍有进程在使用的运行环境。服务器如何获得运行环境见 [SSH 远程开发](#ssh-remote-development)。
 
@@ -78,7 +75,7 @@ WSL 和 SSH 目标都使用 Linux 运行环境。Linux 运行环境分两层：�
 
 ## 诊断信息
 
-Rainy 在本机保存 WebView2 的崩溃记录，不会上传。“设置 → 通用 → 诊断信息 → 导出…”会把版本和系统信息、执行后端日志和 Strata 日志的末尾部分，以及最近 5 份崩溃记录打包成 zip，并在文件夹中显示。日志里的密钥、令牌、密码和 Windows 用户名会被隐去；设置、对话和 API 密钥不会被打包。报错、对话框和菜单跟随“设置 → 通用”中选择的界面语言。
+Rainy 在本机保存 WebView2 的崩溃记录，不会上传。“设置 → 通用 → 诊断信息 → 导出…”会把版本和系统信息、界面和执行后端日志的末尾部分，以及最近 5 份崩溃记录打包成 zip，并在文件夹中显示。日志里的密钥、令牌、密码和 Windows 用户名会被隐去；设置、对话和 API 密钥不会被打包。报错、对话框和菜单跟随“设置 → 通用”中选择的界面语言。
 
 ## 运行时约定
 
@@ -109,7 +106,7 @@ Host 在服务器上只监听 127.0.0.1，ssh 把同一端口号转发到这台�
 
 - 用应用内的文件夹浏览器打开文件夹，不提供 Windows 文件夹选择框。从这台电脑拖入的文件不会映射为服务器路径。
 - “准备离线组件”会提示在服务器上安装工具（apt、pip、nvm），再使用“检测已有环境”。
-- 服务器访问不到这台电脑上的 Strata 本地模型，请配置服务器能访问的模型地址。模型请求从服务器的网络发出。
+- 服务器访问不到这台电脑上的本地模型服务，请配置服务器能访问的模型地址。模型请求从服务器的网络发出。
 - 模型设置和 API 密钥按执行目标分别保存。API 密钥加密保存在服务器上，加密用的钥匙由这台电脑在每次运行时提供。
 - 项目和项目记忆保存在服务器上；在这台电脑和服务器之间切换时，项目不会随之迁移。
 
@@ -139,18 +136,12 @@ Markdown 的所见即所得视图按 Typora 的习惯设计。侧栏“大纲”
 
 桌面应用允许已认证 Host 同源的页面复制文本。历史对话中的工具调用按工具类型显示为终端、读取、差异或通用卡片。
 
-<a id="strata-local-inference"></a>
-## Strata 本地推理
+<a id="local-models"></a>
+## 本地模型
 
-Strata（[Niko1221/Strata](https://github.com/Niko1221/Strata)，MIT 许可）在“设置 → 工具 → Strata 本地大模型”中按需下载，Rainy 不附带它。点击“下载”后，Rainy 读取 Strata 最新发行版的安装清单，下载其中的 Strata Terminal，按清单的 SHA-256 和 GitHub 给出的摘要校验，再用 Strata 签名的更新源确认，然后由 `strata update` 为这台电脑的显卡安装推理引擎。之后启动约 45 秒时和每 6 小时检查一次更新源，没有模型运行时自动更新（可关闭），也可手动“检查更新”。
+Rainy 不带本地推理引擎。要用自己电脑上的模型，先自己运行一个提供 OpenAI 兼容接口的本地服务（如 llama.cpp、Ollama），再在“设置 → 模型 → 自定义模型 → 本地模型”里填它的地址和模型名。WSL 的 Host 只有在能访问该地址时才能使用它；SSH 服务器上的 Host 访问不到这台电脑上的服务。
 
-模型列表来自 Strata 自己的目录（与 Strata 应用相同的管理服务）：每个模型的每个尺寸都标出下载大小、需要的内存和在这台电脑上“放得下 / 会变慢 / 放不下”，并显示 Strata 按这台电脑的内存和显存推荐的尺寸。下载显示进度，可以取消，下次继续；来源可选 Hugging Face 或 ModelScope；默认放在空间最大的非系统盘的 `Strata-data` 文件夹，也可另选。下载完成的尺寸可“启动”和“删除”。
-
-启动通过 `strata launch` 加载模型，上下文长度默认由 Strata 按模型和这台电脑决定，也可固定；端口默认 8080。“连接并设为默认模型”先让当前 Host 验证实际已加载的模型和上下文，再保存本地端点。只能停止 Rainy 自己启动的服务；别处启动的 Strata 服务单独标识。即使项目 Host 使用 WSL，Strata 仍在 Windows 运行；若 WSL NAT 无法访问 Windows loopback，请为 Strata 选择 Windows 执行环境。SSH 服务器上的 Host 无法访问这台电脑上的 Strata。
-
-Strata 的所有文件都在 `%APPDATA%\RainyAgent\tools\strata`（模型除外），每个 Strata 进程都使用这里的文件夹和一个可写、纯英文路径的临时目录，不继承凭据类环境变量和外部 Python 设置，并随 Rainy 退出一起结束。“卸载”删除这个文件夹，并可选择同时删除下载的模型。4.1–4.2 下载的旧 Strata 组件（`modules\strata`）和缓存可在卡片中一键删除。
-
-本版用真实的 RTX 5090 笔记本显卡验证了下载、校验、引擎安装、模型下载、启动、连接对话和停止；其他显卡和 AMD 显卡尚未实测。[验收记录](validation.md)记录具体被测产物和剩余项目。
+5.0.8 及更早版本的“设置 → 工具”里有 Strata 卡片，5.0.9 起已移除。以前通过它保存的模型留在模型列表里，同一地址上有服务运行时照常可用。旧版本下载的 Strata 文件 Rainy 不会删除：程序在 `%APPDATA%\RainyAgent\tools\strata`，模型在当时选的文件夹（默认是空间最大的非系统盘上的 `Strata-data`，没有这样的盘时在 `tools\strata\Strata-data`），不再需要时可以手动删除。
 
 ## 模型体验
 

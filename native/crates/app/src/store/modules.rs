@@ -41,7 +41,6 @@ impl Store {
     pub(super) fn modules_ready(&mut self, cx: &mut Context<Self>) {
         self.modules.ready = true;
         self.refresh_modules(cx);
-        self.strata_ready(cx);
     }
 
     /// A module operation published its state.

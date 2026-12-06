@@ -7,7 +7,6 @@ pub mod ide;
 pub mod language;
 pub mod modules;
 pub mod shell;
-pub mod strata;
 pub mod update;
 
 mod lifecycle;
@@ -127,22 +126,19 @@ const MODULES_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Shutdown {
     pub(super) host: Option<Arc<HostProcess>>,
     pub(super) modules: Arc<rainy_carrier::modules::Modules>,
-    pub(super) strata: Option<Arc<rainy_carrier::strata::Manager>>,
     pub(super) tunnels: Arc<TunnelManager>,
 }
 
 impl Shutdown {
-    /// Stop the Host (asked first, killed after its grace period), active SSH port-forwarding tunnels, and the Strata
-    /// server Rainy started at the same time, and wait for a component operation to stop at its next chunk; whether
-    /// none still runs. Blocks for up to about ten seconds.
+    /// Stop the Host (asked first, killed after its grace period) and the active SSH port-forwarding tunnels at the
+    /// same time, and wait for a component operation to stop at its next chunk; whether none still runs. Blocks for up
+    /// to about ten seconds.
     pub fn finish(self) -> bool {
         let stop = |name: &str, run: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.to_owned()).spawn(run).ok();
         let tunnels = stop("stop-tunnels", Box::new(move || self.tunnels.stop_all()));
         let host = self.host.and_then(|host| stop("stop-host", Box::new(move || host.stop())));
-        // The model server Rainy started does not outlive it; a server it did not start is left running.
-        let strata = self.strata.and_then(|strata| stop("stop-strata", Box::new(move || strata.close())));
         let idle = self.modules.wait_idle(MODULES_TIMEOUT);
-        for thread in [tunnels, host, strata].into_iter().flatten() {
+        for thread in [tunnels, host].into_iter().flatten() {
             let _ = thread.join();
         }
         idle
@@ -219,8 +215,6 @@ pub struct Store {
     pub(super) prompt: async_channel::Sender<RuntimePrompt>,
     /// Optional components: PHP in Settings, the Linux runtime base for WSL and SSH.
     pub modules: modules::OptionalModules,
-    /// The Strata local model engine, once the modules are read.
-    pub strata: strata::Strata,
     pub(super) stopping: bool,
     /// Quitting or restarting gracefully ([`Store::quit`], [`Store::restart`]) is under way.
     pub(super) quitting: bool,
@@ -370,7 +364,6 @@ impl Store {
                 runtime_prompts,
                 prompt,
                 modules: modules::OptionalModules::new(manager),
-                strata: strata::Strata::default(),
                 stopping: false,
                 quitting: false,
                 info: None,

@@ -109,7 +109,7 @@ mod tests {
         let others = [
             ModuleError::Unavailable,
             ModuleError::Invalid("x".into()),
-            ModuleError::NotOffered("strata".into()),
+            ModuleError::NotOffered("x".into()),
             ModuleError::Busy,
             ModuleError::Closing,
             ModuleError::RemoveBusy,

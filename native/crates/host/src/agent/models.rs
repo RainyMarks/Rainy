@@ -1,4 +1,4 @@
-//! Saved model profiles, presets, discovery, the connection probe and Strata (3.x `models.ts`).
+//! Saved model profiles, presets, discovery and the connection probe (3.x `models.ts`).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -484,37 +484,6 @@ impl Models {
             tool_call = tool_reply.content.iter().any(|block| matches!(block, AssistantBlock::ToolCall { name, .. } if name == "rainy_probe"));
         }
         Ok(json!({ "stream": !text.is_empty(), "toolCall": tool_call, "text": text }))
-    }
-
-    /// Save a loaded local Strata server as the default model, after this Host reached it itself.
-    pub async fn connect_strata(&self, input: &Value) -> HostResult<ModelSelection> {
-        let base = string(input, "baseURL").ok_or_else(|| HostError::invalid(l("Strata 连接需要本机服务地址。", "Connecting to Strata needs the local service address.")))?;
-        let health = crate::strata::inspect(&self.network, base).await.map_err(|detail| {
-            HostError::other(l(
-                &format!("当前执行环境无法连接已加载的 Strata：{detail} Windows 本地模型请使用 Windows 执行环境；不会切换到云端。"),
-                &format!("This execution environment cannot reach the loaded Strata model: {detail} Use the Windows execution environment for local Windows models; Rainy does not switch to a cloud model."),
-            ))
-        })?;
-        let expected = input.get("expectedContextWindow");
-        if let Some(expected) = expected
-            && expected.as_u64() != Some(health.context_window)
-        {
-            return Err(HostError::other(l("Strata 的实际上下文已改变，请刷新后重新连接。", "The Strata context length changed. Refresh and connect again.")));
-        }
-        if input.get("maxTokens").is_some() && (!input["maxTokens"].is_u64() || expected.is_none()) {
-            return Err(HostError::other(l("调整输出上限需要确认当前 Strata 上下文。", "Changing the output limit requires confirming the current Strata context length.")));
-        }
-        let previous = self.settings.get().models.into_iter().find(|model| model.provider == "rainy-strata");
-        let max_tokens = input["maxTokens"].as_u64().or_else(|| previous.as_ref().and_then(|model| model.max_tokens));
-        let mut form = json!({
-            "provider": "rainy-strata", "baseURL": health.base_url, "model": health.model, "contextWindow": health.context_window, "local": true,
-            "api": "openai-completions", "thinkingFormat": "openai", "maxTokensField": "max_tokens",
-            "thinking": previous.and_then(|model| model.thinking).unwrap_or_else(|| "off".into()),
-        });
-        if let Some(max_tokens) = max_tokens {
-            form["maxTokens"] = json!(max_tokens);
-        }
-        self.configure(&form)
     }
 
     /// One request outside a chat (probe, compaction, memory, titles, commit messages); failures are recorded in the

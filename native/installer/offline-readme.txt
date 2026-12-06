@@ -13,11 +13,6 @@ Rainy 默认不带任何第三方工具，需要哪个就下载哪个，不用�
 - PHP 8.5（约 38 MB）：Windows 原生运行 PHP 时使用。
 这些组件由安装包内签名的 optional-modules.json 固定，从 GitHub 发行分片下载到 %APPDATA%\RainyAgent\modules\<id>。每个分片和完整归档都校验 SHA-256，支持断点续传。编辑某种语言而缺少工具时，状态栏会提示，点击即可打开下载页。
 
-Strata 本地大模型
-在“设置 → 工具 → Strata 本地大模型”点击下载，Rainy 下载 Strata 官方最新版本，校验安装清单、GitHub 摘要和 Strata 的签名更新源，再按这台电脑的显卡安装推理引擎；没有模型运行时自动更新到最新版。
-模型列表来自 Strata 官方目录，每个尺寸都标出下载大小、需要的内存以及在这台电脑上是否放得下，并标出 Strata 推荐的尺寸。点击下载（可选 Hugging Face 或 ModelScope，默认放在空间最大的非系统盘），完成后点击“启动”，再点“连接并设为默认模型”即可对话。
-Strata 的文件放在 %APPDATA%\RainyAgent\tools\strata（模型除外），随 Rainy 退出一起结束；“卸载”删除它，并可选择同时删除模型。WSL NAT 无法连接 Windows loopback 时请选择 Windows 执行环境；SSH 服务器上的 Host 无法使用本机的 Strata。应用不会自动回退到云端模型。
-
 项目与执行环境
 打开文件夹作为项目，可再添加其他根目录。编辑器草稿、文件标签和布局按项目恢复，保存冲突先显示差异。
 在“设置 → 运行环境”检测已有 Python、Conda、虚拟环境、Node、PHP 和 C/C++ 编译器，再选择项目解释器。检测不安装软件包，不修改已有环境或全局 PATH。

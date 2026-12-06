@@ -228,7 +228,6 @@ Rainy 会在后台下载稳定版更新，下载完成后可选择 **稍后** �
 | Linux 运行环境 | 约 37 MB（底座 27 MB + 每个版本 10 MB） | 第一次使用 WSL 或 SSH 主机时自动下载；更新时底座没变就只下载 10 MB |
 | Python 编程工具 | 约 26 MB | **设置 → 工具**：Ruff、ty、debugpy，编辑和调试 Python 时 |
 | JavaScript / TypeScript 编程工具 | 约 11 MB | **设置 → 工具**：TypeScript 7、js-debug |
-| Strata 本地大模型 | 视显卡而定 | **设置 → 工具**：Strata 官方最新版，模型另行下载 |
 | Ubuntu 开发工具包 | 约 165 MB | 在“准备开发工具”中点击安装时，装好后自动删除 |
 | PHP | 约 38 MB | **设置 → 工具** |
 
@@ -254,7 +253,7 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 
 输入框下方的模型按钮显示模型名和推理强度（外部 Agent 剩余额度低于 20% 时同时显示额度），点开是推理强度卡片：每个模型只列出它官方支持的档位（如 GPT 的低到最高、DeepSeek 的关闭到最高、Claude 的自适应思考档位）并标注官方默认档，开启光学质感后切换为星光滑块；点模型名可以换模型。各模型的档位和请求参数见[推理强度说明](docs/reasoning-models.md)。
 
-所选的 Windows、WSL 或 SSH 环境必须能访问模型服务。通过中转使用 Claude 时，协议保持 `anthropic-messages`，模型 ID 填 Claude 的模型名（如 `claude-opus-5-5`）。想在自己的电脑上跑模型，可在 **设置 → 工具 → Strata 本地大模型** 下载 Strata，从推荐表里下载适合这台电脑的模型，启动后连接并设为默认模型。
+所选的 Windows、WSL 或 SSH 环境必须能访问模型服务。通过中转使用 Claude 时，协议保持 `anthropic-messages`，模型 ID 填 Claude 的模型名（如 `claude-opus-5-5`）。想用自己电脑上的模型，先自己运行 llama.cpp、Ollama 这类提供 OpenAI 兼容接口的本地服务，再在 **设置 → 模型 → 自定义模型 → 本地模型** 里填它的地址。
 
 <a id="privacy"></a>
 ## 隐私与安全

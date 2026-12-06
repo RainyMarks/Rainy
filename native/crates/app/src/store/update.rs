@@ -481,7 +481,7 @@ async fn install(
     }
     // Nothing of Rainy may keep a file in the installation folder open once the installer runs. The window stays
     // responsive while the Host stops.
-    log::info!("Update {version}: saving the window placement and stopping the Host, Strata and the module manager");
+    log::info!("Update {version}: saving the window placement and stopping the Host and the module manager");
     let shutdown = cx.update(|cx| {
         crate::placement::save(cx);
         crate::web::preview::close();

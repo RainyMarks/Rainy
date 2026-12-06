@@ -77,7 +77,7 @@ fn main() {
         let prefs = store.read(cx).prefs.clone();
         theme::apply(&prefs, None, cx);
 
-        // Closing the window and restarting stop the Host and Strata off the interface thread before they quit
+        // Closing the window and restarting stop the Host off the interface thread before they quit
         // (`Store::quit`, `Store::restart`); any other quit (Windows shutting down, `cx.quit`) hides the windows at
         // once and stops what is still running on a thread of its own, which quitting waits for. An install stops at
         // its next chunk; waiting for it keeps the module folders whole.

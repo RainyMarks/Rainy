@@ -76,7 +76,6 @@ impl Agent {
         self.on("models.select", |agent, selection: ModelSelection| async move { agent.services.models.select(&selection) });
         self.on("models.discover", |agent, input: Value| async move { agent.services.models.discover(&input).await });
         self.on("models.probe", |agent, input: Value| async move { agent.services.models.probe(&input).await });
-        self.on("models.connectStrata", |agent, input: Value| async move { agent.services.models.connect_strata(&input).await });
         self.on("prompt.global", |agent, params: TextParams| async move { agent.services.models.set_global_prompt(&params.text) });
         self.on("prompts.status", |agent, params: prompts::StatusParams| async move {
             let cwd = agent.project_folder(params.workspace_id.as_deref());

@@ -11,7 +11,6 @@ mod prompts;
 mod runtime;
 mod security;
 mod shortcuts;
-mod strata;
 mod tools;
 mod widgets;
 
@@ -357,7 +356,7 @@ impl Render for SettingsView {
             // Pages that read the Host are made when first shown and kept while the window is open.
             Section::Tools => {
                 let store = self.store.clone();
-                self.tools.get_or_insert_with(|| cx.new(|cx| tools::ToolsPage::new(store, window, cx))).clone().into_any_element()
+                self.tools.get_or_insert_with(|| cx.new(|cx| tools::ToolsPage::new(store, cx))).clone().into_any_element()
             }
             Section::Extensions => {
                 let store = self.store.clone();

@@ -55,7 +55,7 @@ The protocol and the service decide the request field; the family decides the le
 
 Where a field cannot carry a model's grades (a thinking budget over Chat Completions outside DashScope and OpenRouter,
 or over the Responses API), the model only switches reasoning off and on. Under `reasoning_effort` an ungraded "on"
-sends `high`, which llama.cpp, Ollama and Strata read as on.
+sends `high`, which llama.cpp and Ollama read as on.
 
 ## Families
 
@@ -128,9 +128,8 @@ Qwen3.5–3.7 have no named grades; Rainy uses the budgets DashScope gives Qwen3
 effort together with a budget, so one of them is sent. Local servers: llama.cpp reads `reasoning_effort` (`none` turns
 thinking off, other values go to the chat template, and Qwen3.8's template refuses `high` and `max`) and
 `chat_template_kwargs.enable_thinking`; vLLM and SGLang read `chat_template_kwargs.enable_thinking` (the `qwen`
-format); Ollama reads `reasoning_effort` as on or off. Strata (the local engine) reads `reasoning_effort`
-(none/off/minimal off, low, medium, high/xhigh/max as xhigh) and not `enable_thinking`, which is why its profile uses
-the `openai` format. Over a local server or the Responses API, budget-only models only switch.
+format); Ollama reads `reasoning_effort` as on or off. Over a local server or the Responses API, budget-only models
+only switch.
 
 ### Google Gemini (OpenAI-compatible endpoint, `reasoning_effort`)
 
@@ -246,8 +245,7 @@ over Responses `reasoning.effort` off/low/medium/high; over Anthropic Messages a
   Qwen3.5-27B, Qwen3.6-27B and Qwen3.8-27B on Hugging Face.
 - Local servers: "Reasoning Outputs" on [docs.vllm.ai](https://docs.vllm.ai) (latest and stable), llama.cpp
   (`github.com/ggml-org/llama.cpp`) `tools/server/README.md` and `common/chat.cpp`, SGLang's "Reasoning Parser" and
-  "Thinking Budget" pages, Ollama `docs/api/openai-compatibility.mdx`, Strata (`github.com/Niko1221/Strata`)
-  `README.md`, `serve/frontend.py` and `serve/server.py`.
+  "Thinking Budget" pages, Ollama `docs/api/openai-compatibility.mdx`.
 - Google: [OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai),
   [Gemini thinking](https://ai.google.dev/gemini-api/docs/thinking),
   [Thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures),

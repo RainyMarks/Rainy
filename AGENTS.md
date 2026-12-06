@@ -10,7 +10,7 @@ native/           Cargo workspace (GNU toolchain)
   crates/host       rainy-host: HTTP/WebSocket server, RPC, settings, projects, runtime, search, Git, project map
     src/agent/      models and model requests, chats, tools, permissions, prompt, compaction, memory, skills, MCP
     src/ide/        files, editor state, run/debug, terminals, language servers, formatting, change hints
-  crates/carrier    Host launch and control requests, /rpc, SSH, WSL, modules, Strata, updates, Explorer integration
+  crates/carrier    Host launch and control requests, /rpc, SSH, WSL, modules, updates, Explorer integration
   crates/app        the GPUI window: store/ (state), ui/ (views), web/ (WebView2 panes); assets/messages.json (strings)
   installer/        NSIS script and the offline readme
   scripts/          build-hosts.sh, build-release.sh, run-ui.sh, drive.ps1 and other development tools

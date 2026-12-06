@@ -47,7 +47,7 @@ pub(crate) fn kill_process_tree(pid: u32) {
 }
 
 /// Assign `child` (and any descendants it spawns) to Rainy's kill-on-close Job Object so a crash or hard termination
-/// of Rainy never leaves orphan Host, SSH tunnel, WSL or Strata processes behind.
+/// of Rainy never leaves orphan Host, SSH tunnel or WSL processes behind.
 #[cfg(windows)]
 pub(crate) fn contain(child: &Child) {
     use std::os::windows::io::AsRawHandle as _;

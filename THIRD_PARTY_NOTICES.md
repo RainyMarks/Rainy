@@ -16,12 +16,6 @@ The PDF viewer uses [pdf.js](https://github.com/mozilla/pdf.js) 2.16.105 (`pdfjs
 
 Rainy's installer carries no fonts of its own. Settings → Appearance offers open-source fonts that are downloaded only when the user chooses one, from Rainy's [fonts-v1](https://github.com/RainyMarks/Rainy/releases/tag/fonts-v1) release, which holds each font file unmodified (only renamed) with its license, and are checked against the size and SHA-256 recorded in the application: Inter, Geist and Geist Mono, JetBrains Mono, Fira Code and Noto Sans SC from [google/fonts](https://github.com/google/fonts), and LXGW WenKai and LXGW WenKai Mono 1.530 from [lxgw/LxgwWenKai](https://github.com/lxgw/LxgwWenKai). All are under the SIL Open Font License 1.1; Copyright their authors as stated in each `OFL-*.txt`. They are kept in `<user data>\fonts` and loaded only while a preference names them.
 
-## Strata local models
-
-Rainy does not ship or redistribute Strata. Settings → Tools downloads [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT license) from that project's own GitHub releases when the user asks for it, checks it against the release's install manifest, GitHub's digest and Strata's signed feed, and lets Strata's own updater install its inference engine and later updates. Strata's components, including any GPU runtime libraries, come with Strata's own license and notice files. Models are downloaded from Hugging Face or ModelScope at the user's request under their publishers' licenses; Rainy distributes no model weights.
-
-Rainy 4.1 to 4.2 offered a Strata 0.1.39 runtime component built from pinned inputs; 4.3 no longer offers it, and its files can be deleted from the Strata card.
-
 ## Offline environment
 
 The offline environment media include Microsoft WSL and the Ubuntu WSL image from the recorded Microsoft and Ubuntu release locations. Their upstream license and notice files remain with the corresponding distributions. `runtime/environment/media-verification.json` records the environment download locations and digests. These records identify the packaged components and do not make a licensing determination.

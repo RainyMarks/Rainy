@@ -1,6 +1,5 @@
 //! Tools: the third-party tools Rainy can add. None comes with Rainy; each is downloaded when the user asks and can be
-//! removed again: Strata for local models, and the optional components (the editor's Python and JavaScript/TypeScript
-//! tools, PHP).
+//! removed again: the optional components (the editor's Python and JavaScript/TypeScript tools, PHP).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -12,7 +11,6 @@ use rainy_carrier::modules::{ModuleError, Phase, State, Status};
 use super::heading;
 use super::models_extra::{card, notice};
 use super::runtime::file_size_text;
-use super::strata::StrataCard;
 use crate::store::modules::OFFERED;
 use crate::store::{Store, StoreEvent};
 use crate::ui::{motion, tr, trf};
@@ -37,14 +35,12 @@ impl ModulesFingerprint {
 
 pub struct ToolsPage {
     store: Entity<Store>,
-    strata: Entity<StrataCard>,
     fingerprint: ModulesFingerprint,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ToolsPage {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let strata = cx.new(|cx| StrataCard::new(store.clone(), window, cx));
+    pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         let fingerprint = ModulesFingerprint::capture(store.read(cx));
         let subscriptions = vec![
             cx.observe(&store, |this, store, cx| {
@@ -61,7 +57,7 @@ impl ToolsPage {
             }),
         ];
         store.update(cx, |store, cx| store.refresh_modules(cx));
-        Self { store, strata, fingerprint, _subscriptions: subscriptions }
+        Self { store, fingerprint, _subscriptions: subscriptions }
     }
 
     /// The optional components: each offered module with its size and state, and download, cancel or remove.
@@ -165,6 +161,6 @@ impl ToolsPage {
 
 impl Render for ToolsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().gap_4().child(heading(cx, "settings.navTools", "settings.toolsLead")).child(self.strata.clone()).child(self.render_modules(cx))
+        v_flex().gap_4().child(heading(cx, "settings.navTools", "settings.toolsLead")).child(self.render_modules(cx))
     }
 }

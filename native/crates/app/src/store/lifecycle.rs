@@ -242,13 +242,11 @@ impl Store {
         Shutdown {
             host: self.host.take(),
             modules: self.modules.manager.clone(),
-            strata: self.strata.manager.clone(),
             tunnels: self.tunnels.clone(),
         }
     }
 
-    /// Quit as 3.x did: the editor's unsaved text is stored, the Host and the Strata server Rainy started stop, then Rainy
-    /// exits. The windows go at once; nothing here blocks the interface thread, and a second request while this runs
+    /// Quit as 3.x did: the editor's unsaved text is stored, the Host stops, then Rainy exits. The windows go at once; nothing here blocks the interface thread, and a second request while this runs
     /// does nothing.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         if self.quitting {

@@ -228,7 +228,6 @@ Rainy downloads stable updates in the background and then offers **Later** or **
 | Linux runtime | about 37 MB (27 MB base + 10 MB per version) | Automatically, the first time you use WSL or an SSH host; an update downloads only the 10 MB part unless the base changed |
 | Python tools | about 26 MB | **Settings → Tools**: Ruff, ty and debugpy, for editing and debugging Python |
 | JavaScript / TypeScript tools | about 11 MB | **Settings → Tools**: TypeScript 7 and js-debug |
-| Strata local models | depends on the GPU | **Settings → Tools**: Strata's newest release; models are downloaded separately |
 | Ubuntu development packages | about 165 MB | When you install the development tools; deleted once installed |
 | PHP | about 38 MB | **Settings → Tools** |
 
@@ -254,7 +253,7 @@ Long chats keep their full record. When the context fills up, older tool outputs
 
 The model button under the composer shows the model and its reasoning effort (plus remaining quota when an external agent drops below 20%) and opens the reasoning card: each model lists only the levels its provider documents (low to max for GPT, off to max for DeepSeek, Claude's adaptive-thinking levels) with the provider's default marked — or a starry slider when Optical look is enabled; click the model's name to switch models. [Reasoning levels](docs/reasoning-models.md) lists every family's levels and request fields.
 
-The selected Windows, WSL or SSH environment must reach the model service. Through a relay, keep the `anthropic-messages` protocol and the Claude model ID (for example `claude-opus-5-5`). To run a model on your own PC, **Settings → Tools → Strata local models** downloads Strata and the model it recommends for your PC; start it, then connect it as the default model.
+The selected Windows, WSL or SSH environment must reach the model service. Through a relay, keep the `anthropic-messages` protocol and the Claude model ID (for example `claude-opus-5-5`). To use a model on your own PC, run a local server with an OpenAI-compatible API yourself (llama.cpp or Ollama, for example), then enter its address in **Settings → Models → Custom model → Local model**.
 
 <a id="privacy"></a>
 ## Privacy and security

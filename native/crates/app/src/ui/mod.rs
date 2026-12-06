@@ -232,21 +232,6 @@ pub fn format_bytes_kb(bytes: u64) -> String {
     }
 }
 
-/// Decimal byte size for model catalogs and downloads: `620 MB`, `1.5 GB`, `12 GB`.
-pub fn format_bytes_decimal(bytes: u64) -> String {
-    let gb = bytes as f64 / 1e9;
-    if gb >= 1.0 {
-        format_gb(gb)
-    } else {
-        format!("{:.0} MB", bytes as f64 / 1e6)
-    }
-}
-
-/// Decimal gigabytes: `1.5 GB`, `12 GB`.
-pub fn format_gb(gb: f64) -> String {
-    format_scaled_unit(gb, " ", "GB")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,8 +259,5 @@ mod tests {
         assert_eq!(format_bytes_short(38_191_707), "36MB");
         assert_eq!(format_bytes_short(1_288_490_189), "1.2GB");
         assert_eq!((format_bytes_kb(900), format_bytes_kb(2048)), ("900 B".into(), "2.0 KB".into()));
-        assert_eq!(format_bytes_decimal(620_430_878), "620 MB");
-        assert_eq!(format_bytes_decimal(1_500_000_000), "1.5 GB");
-        assert_eq!(format_bytes_decimal(12_300_000_000), "12 GB");
     }
 }

@@ -1,5 +1,5 @@
-//! The loopback HTTP/1.1 answers the carrier reads itself, from the Host (its launch redirect and file bytes) and from
-//! Strata's status page: read until the server closes the connection, a chunked body joined.
+//! The loopback HTTP/1.1 answers the carrier reads itself, from the Host (its launch redirect and file bytes): read
+//! until the server closes the connection, a chunked body joined.
 
 use anyhow::{Result, bail};
 

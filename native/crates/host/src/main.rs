@@ -29,7 +29,6 @@ mod search;
 mod server;
 mod settings;
 mod store;
-mod strata;
 mod sysinfo;
 mod text;
 

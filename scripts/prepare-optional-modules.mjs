@@ -23,7 +23,7 @@ async function unpackedBytes(archive) {
 /**
  * Write the signed-resource descriptor for the editor's Windows tools (ide-python: Ruff, ty and debugpy; ide-web:
  * TypeScript and js-debug), PHP, the Linux runtime base and the offline Ubuntu development packages, each published in
- * pieces of this release. (Strata is no longer one: Rainy downloads Strata's own release when asked.)
+ * pieces of this release.
  * @param {{appDirectory:string,releaseVersion:string,pieces:string,output:string}} options Locations and identity.
  * @returns {Promise<{modules:object[],uploads:string[]}>} Descriptor entries and the piece files to upload.
  */

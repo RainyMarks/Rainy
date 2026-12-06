@@ -698,9 +698,9 @@ mod tests {
         assert_eq!((names(&found), found.control, found.toggle()), (vec!["off", "high"], Control::Effort, true));
         let template = reasoning(&Profile { thinking_format: Some("qwen"), ..local });
         assert_eq!(template.control, Control::Template);
-        // Strata and llama.cpp take Qwen3.8's own names.
-        let strata = reasoning(&Profile { model: "Qwen3.8-27B", ..local });
-        assert_eq!(names(&strata), ["off", "low", "medium", "xhigh"]);
+        // llama.cpp takes Qwen3.8's own names.
+        let llama = reasoning(&Profile { model: "Qwen3.8-27B", ..local });
+        assert_eq!(names(&llama), ["off", "low", "medium", "xhigh"]);
         let together = reasoning(&profile(Api::Completions, "https://api.together.xyz/v1", "deepseek-ai/DeepSeek-V4-Pro-0813"));
         assert_eq!((names(&together), together.control), (vec!["off", "high"], Control::Together));
         let oss = reasoning(&profile(Api::Completions, "https://api.together.xyz/v1", "openai/gpt-oss-120b"));
