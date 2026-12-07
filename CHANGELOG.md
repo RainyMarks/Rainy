@@ -4,6 +4,10 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.10 · 2026-12-06
+
+- **DOMPurify 3.4.18**: the rich Markdown editor and mermaid diagrams filter HTML with this library. 3.4.17 has a moderate advisory (GHSA-qm7q-q8h9-jg8q): with the `SAFE_FOR_TEMPLATES` option on, template expressions could reassemble when sanitized output is parsed again. Neither library turns that option on, so earlier versions were not affected; this update follows the fixed version.
+
 ## 5.0.9 · 2026-12-06
 
 - **Strata local models are removed**: Rainy no longer downloads, starts or connects Strata; the Strata card in Settings → Tools and the pointer to it in Settings → Models are gone. To use a model on your own PC, run a local server with an OpenAI-compatible API yourself (llama.cpp or Ollama, for example) and enter its address and model name in Settings → Models → Custom model → Local model. A model saved through the Strata card stays in the model list and works while a server runs at the same address.
