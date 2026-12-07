@@ -1,6 +1,7 @@
 //! Rainy's desktop interface: one GPUI window over the Host (`src/host`), which runs on Windows, in WSL or over SSH.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_server;
 mod assets;
 mod boot;
 mod fonts;
@@ -35,6 +36,10 @@ fn main() {
         std::process::exit(code);
     }
     if let Some(code) = maintenance(&std::env::args_os().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    // Started by another agent (Claude Code, Codex, Antigravity) as its MCP server: no window, no single-instance lock.
+    if let Some(code) = agent_server::serve_if_asked(&std::env::args_os().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     // GPUI's DirectComposition tree is drawn above child windows, which would hide the WebView2 panes; drawing to the

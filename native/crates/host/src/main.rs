@@ -26,6 +26,7 @@ mod registry;
 mod rpc;
 mod runtime;
 mod search;
+mod serve;
 mod server;
 mod settings;
 mod store;
@@ -108,43 +109,17 @@ async fn start() -> Result<()> {
     crash::install(env.home.join(crash::FOLDER), "host", env.version, true);
     // Replies to the Host's own requests can arrive while it is still starting.
     let (control, mut commands) = ControlInput::start();
+    if std::env::var("RAINY_MCP_SERVE").as_deref() == Ok("1") {
+        return serve_mcp(env, control, commands).await;
+    }
     store::create_private_dir(&env.home).context("The Host home cannot be created")?;
     store::create_private_dir(&env.tmp).context("The Host's temporary folder cannot be created")?;
 
-    // API keys are encrypted with a key the carrier keeps with Windows data protection; it is null when Windows cannot.
-    let mut seal = None;
-    if std::env::var("RAINY_CARRIER_CREDENTIALS").as_deref() == Ok("1") {
-        let reply = control.ask(control::request("credential-key", Value::Null), Duration::from_secs(30)).await?;
-        match reply.get("key") {
-            Some(Value::String(key)) => {
-                use base64::Engine as _;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(key).context("The carrier sent an invalid credential key")?;
-                seal = Some(credentials::Seal::new(&bytes)?);
-            }
-            Some(Value::Null) => {}
-            _ => anyhow::bail!("The carrier sent an invalid credential key"),
-        }
-    }
+    let seal = credential_key(&control).await?.map(|bytes| credentials::Seal::new(&bytes)).transpose()?;
     let settings = Arc::new(Settings::load(&env.home, seal)?);
     locale::set(&settings.locale());
 
-    // The Windows carrier answers which proxy the system uses for each address; without it, the environment decides.
-    let system: Option<network::SystemProxy> = (std::env::var("RAINY_CARRIER_PROXY").as_deref() == Ok("1")).then(|| {
-        let control = control.clone();
-        let ask: network::SystemProxy = Arc::new(move |url: String| {
-            let control = control.clone();
-            Box::pin(async move {
-                let reply = control.ask(control::request("system-proxy", json!({ "url": url })), Duration::from_secs(5)).await?;
-                match reply.get("url") {
-                    Some(Value::String(url)) => Ok(Some(url.clone())),
-                    Some(Value::Null) => Ok(None),
-                    _ => Err(anyhow::anyhow!("The carrier sent an invalid system proxy")),
-                }
-            })
-        });
-        ask
-    });
-    let network = Arc::new(Network::new(env.windows, system));
+    let network = Arc::new(Network::new(env.windows, system_proxy(&control)));
     network.configure(settings.get().proxy);
 
     let projects = Arc::new(Projects::load(env.home.join("projects.json"))?);
@@ -227,6 +202,61 @@ async fn start() -> Result<()> {
     }
     agent.close().await;
     stop(&host).await;
+    Ok(())
+}
+
+/// The key API keys are encrypted with, which the carrier keeps with Windows data protection; none when Windows
+/// cannot keep it or no carrier answers for keys.
+async fn credential_key(control: &ControlInput) -> Result<Option<Vec<u8>>> {
+    if std::env::var("RAINY_CARRIER_CREDENTIALS").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let reply = control.ask(control::request("credential-key", Value::Null), Duration::from_secs(30)).await?;
+    match reply.get("key") {
+        Some(Value::String(key)) => {
+            use base64::Engine as _;
+            Ok(Some(base64::engine::general_purpose::STANDARD.decode(key).context("The carrier sent an invalid credential key")?))
+        }
+        Some(Value::Null) => Ok(None),
+        _ => anyhow::bail!("The carrier sent an invalid credential key"),
+    }
+}
+
+/// The Windows carrier answers which proxy the system uses for each address; without it, the environment decides.
+fn system_proxy(control: &ControlInput) -> Option<network::SystemProxy> {
+    (std::env::var("RAINY_CARRIER_PROXY").as_deref() == Ok("1")).then(|| {
+        let control = control.clone();
+        let ask: network::SystemProxy = Arc::new(move |url: String| {
+            let control = control.clone();
+            Box::pin(async move {
+                let reply = control.ask(control::request("system-proxy", json!({ "url": url })), Duration::from_secs(5)).await?;
+                match reply.get("url") {
+                    Some(Value::String(url)) => Ok(Some(url.clone())),
+                    Some(Value::Null) => Ok(None),
+                    _ => Err(anyhow::anyhow!("The carrier sent an invalid system proxy")),
+                }
+            })
+        });
+        ask
+    })
+}
+
+/// Rainy as an MCP server for another agent ([`serve`]): no loopback server, no project registration, and nothing
+/// written to the Host home; the client's messages arrive as control lines.
+async fn serve_mcp(env: HostEnv, control: ControlInput, commands: tokio::sync::mpsc::UnboundedReceiver<control::Command>) -> Result<()> {
+    store::create_private_dir(&env.tmp).context("The Host's temporary folder cannot be created")?;
+    let key = credential_key(&control).await?;
+    if env.home.join("settings.json").is_file() {
+        let settings = Settings::load(&env.home, key.as_deref().map(credentials::Seal::new).transpose()?)?;
+        locale::set(&settings.locale());
+    }
+    let network = Arc::new(Network::new(env.windows, system_proxy(&control)));
+    let projects = Arc::new(Projects::load(env.tmp.join("projects.json"))?);
+    let registry = Arc::new(Registry::new(env.tmp.join("carrier-state"), env.target_id.clone()));
+    let runtime = Runtime::new(env.clone(), projects, registry, Arc::new(Activity::default()))?;
+    log::info!("serving MCP for another agent");
+    serve::Serve::new(env.clone(), key, network, runtime).run(commands).await;
+    let _ = std::fs::remove_dir_all(&env.tmp);
     Ok(())
 }
 

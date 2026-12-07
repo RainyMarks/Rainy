@@ -18,6 +18,7 @@ pub mod logging;
 pub mod lsp;
 pub mod maintenance;
 pub mod mcp_json;
+pub mod mcp_relay;
 pub mod modules;
 pub mod paths;
 pub(crate) mod process_win;

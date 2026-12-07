@@ -11,7 +11,7 @@ pub use events::{CarrierEvents, CredentialAlert};
 pub(crate) use messages::grouped;
 pub use messages::{download_message, module_message, trust_message};
 pub use paths::{Paths, clean_up, recheck_resources, saved_locale, user_data_dir, user_data_path, verify_resources};
-pub use targets::{Prune, RuntimeChoice, reconnect_ssh, ssh_profile, start, start_target};
+pub use targets::{Prune, RuntimeChoice, reconnect_ssh, ssh_profile, start, start_target, windows_host};
 
 /// How long after the workbench is ready the background maintenance starts (3.x `BACKGROUND_CHECK_DELAY_MS`).
 pub const MAINTENANCE_DELAY: Duration = Duration::from_secs(60);

@@ -61,6 +61,7 @@ pub struct ModelsPage {
     busy: bool,
     loaded: bool,
     external_agents: Entity<super::external_agents::ExternalAgentsCard>,
+    agent_server: Entity<super::agent_server::AgentServerCard>,
     proxy: Entity<super::models_extra::ProxyCard>,
     _subscriptions: Vec<Subscription>,
 }
@@ -103,8 +104,10 @@ impl ModelsPage {
         ];
         let external_agents = cx.new(|cx| super::external_agents::ExternalAgentsCard::new(store.clone(), window, cx));
         let proxy = cx.new(|cx| super::models_extra::ProxyCard::new(store.clone(), window, cx));
+        let agent_server = cx.new(|cx| super::agent_server::AgentServerCard::new(store.clone(), cx));
         let mut page = Self {
             external_agents,
+            agent_server,
             proxy,
             provider,
             model,
@@ -735,6 +738,7 @@ impl Render for ModelsPage {
             .child(self.external_agents.clone())
             .child(editor_ai)
             .child(web_search)
+            .child(self.agent_server.clone())
             .child(
                 h_flex()
                     .gap_3()

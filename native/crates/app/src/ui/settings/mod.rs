@@ -1,5 +1,6 @@
 //! The settings window: a section list on the left and the chosen section on the right (`SettingsDialog.tsx`).
 
+mod agent_server;
 mod appearance;
 mod extensions;
 mod external_agents;
