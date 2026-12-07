@@ -16,6 +16,12 @@ ignore = [
     # Rainy uses chrono to read and write timestamps (logs, diagnostics, updates). No release replaces it; moving to
     # jiff or time is a change of its own.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no successor release; to be replaced by jiff" },
+    # serde_json before 1.0.157 (published 2026-12-07): the vendored GPUI turns on `raw_value`, so crafted JSON from a
+    # model endpoint or MCP server could overflow the stack (a crash, nothing more); Rainy itself never deserializes a
+    # RawValue from a Map. The repository installs releases two weeks old: upgrade to 1.0.157 after 2026-12-21 and drop
+    # these two lines.
+    { id = "RUSTSEC-2026-0649", reason = "Rainy does not deserialize RawValue from a Map; serde_json 1.0.157 is due after 2026-12-21" },
+    { id = "RUSTSEC-2026-0650", reason = "crash only; serde_json 1.0.157 is due after 2026-12-21 under the two-week rule" },
 ]
 
 [licenses]
