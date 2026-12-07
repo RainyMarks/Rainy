@@ -4,6 +4,16 @@
 
 [English](CHANGELOG.md) | 中文
 
+## 5.0.11 · 2026-12-07
+
+- **供其他 Agent 调用**：Rainy 可以作为 MCP 服务，给 Claude Code、Codex 和 Antigravity 调用，调用时不需要打开 Rainy。它提供四个工具：
+  - `web_search`、`web_fetch`：用你的 DeepSeek 密钥联网搜索、读取网页；
+  - `list_models`：列出你在 Rainy 里配置的模型；
+  - `subagent`：把一个调查任务交给你在 Rainy 里配置的某个模型去做，它只能读取调用方指定的文件夹，最后交回一份报告。
+  
+  在“设置 → 模型 → 供其他 Agent 调用”可以一键添加，或者复制命令自己运行。添加时用的是各家自己的 `mcp add` 命令；添加到 Codex 时，会把它等待工具的时间放宽到 10 分钟。
+- **更新时不被这些服务卡住**：安装程序会先通知其他 Agent 开着的 Rainy 服务退出，再检查 Rainy 是否已关闭。更新后，在 Agent 里重新连接一次 Rainy 服务即可。
+
 ## 5.0.10 · 2026-12-06
 
 - **DOMPurify 升到 3.4.18**：Markdown 富文本编辑器和 mermaid 图表用这个库过滤 HTML。3.4.17 有一条中危安全公告（GHSA-qm7q-q8h9-jg8q）：开启 `SAFE_FOR_TEMPLATES` 选项时，过滤后的内容再次解析可能重新拼出模板表达式。Rainy 用到的两个库都没有开启这个选项，以前的版本不受影响；这次升级是为了跟上修复版本。

@@ -4,6 +4,16 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.11 · 2026-12-07
+
+- **Use Rainy from other agents**: Rainy works as an MCP server for Claude Code, Codex and Antigravity, without its window open. It offers four tools:
+  - `web_search` and `web_fetch`: web search and page reading with your DeepSeek key;
+  - `list_models`: the models you configured in Rainy;
+  - `subagent`: hands an investigation to one of those models, which reads only the folder the caller names and reports back.
+  
+  Add it in **Settings → Models → Use from other agents** with one click, or copy the command and run it yourself. Rainy adds itself with each agent's own `mcp add`; for Codex it also raises the tool timeout to 10 minutes.
+- **Updates are not blocked by these servers**: setup asks Rainy servers that other agents keep open to exit before it checks that Rainy has closed. After an update, reconnect the Rainy server in the agent once.
+
 ## 5.0.10 · 2026-12-06
 
 - **DOMPurify 3.4.18**: the rich Markdown editor and mermaid diagrams filter HTML with this library. 3.4.17 has a moderate advisory (GHSA-qm7q-q8h9-jg8q): with the `SAFE_FOR_TEMPLATES` option on, template expressions could reassemble when sanitized output is parsed again. Neither library turns that option on, so earlier versions were not affected; this update follows the fixed version.
