@@ -1,5 +1,28 @@
 # Rainy 验收记录
 
+## 5.0.11（2026-12-07）
+
+被测产物为 `Rainy-5.0.11-windows-x64-setup.exe`（16,771,672 字节，比 5.0.10 大 54,442 字节，SHA-256 `e498163263593ccf72b62830cc5e71debbfa74794c660d6060e292314d3f7f4b`），构建自提交 `096b72cb2d`（功能在 `11f1bb5811`，`096b72cb2d` 是版本号和更新日志）。六个可选分片已上传到 `v5.0.11-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，其余五个压缩包与 5.0.10 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。
+
+本版新增“供其他 Agent 调用”：`RainyAgent.exe --rainy-mcp` 不开窗口，通过标准输入输出（MCP stdio）给 Claude Code、Codex 和 Antigravity 提供 `web_search`、`web_fetch`、`list_models`、`subagent` 四个工具。界面程序只做中转：它用和窗口版相同的方式启动 Windows 执行后端，替后端解开保存的密钥、读系统代理，后端的诊断输出写进用户数据目录的 `mcp.log`。子代理只能用只读工具，读取范围限定在调用方给的文件夹（默认是调用方的当前目录），同时最多 4 个，每个最多 5 分钟。服务不占单实例锁，Rainy 窗口开着或关着都能用；安装程序在检查 Rainy 是否关闭之前，先通过命名事件 `Local\RainyAgentMcpStop` 让这些服务退出。设置 → 模型里的新卡片为三家各给出一条 `mcp add` 命令，可复制或一键添加；添加到 Codex 后会在它的配置里写 `tool_timeout_sec = 600`。
+
+### 检查
+
+- **测试**：Rust 测试 rainy 204 项、rainy-carrier 307 项、rainy-host 289 + 4 + 3 项、protocol 30 + 1 项通过，clippy 无警告。新增的测试覆盖协议握手和版本协商、工具列表、未知工具和未知方法的错误码、取消请求不回复、只读守卫拒绝越界读取、中转对密钥和代理请求的应答，以及三家 `mcp add` 参数和 Codex 超时写入。
+- **调试版端到端**（`tmp/mcp-qa`，假模型两个 + 一个故意填错密钥的 DeepSeek 模型，临时配置）：测试客户端走完握手、`ping`、`list_models`、`web_search`、两个模型上的子代理（带进度通知）、越界读取被拒、缺失模型和相对路径的报错、调用中途取消（没有回复，之后 `ping` 照常）、停止事件（0.1 秒内退出，不留进程）。`web_search` 收到 DeepSeek 的 401，说明加密保存的密钥被正确解开并发出。真实的 Codex（`codex exec --ephemeral`）和真实的 Antigravity（`agy`，临时用户目录）都成功调用了 `list_models` 和 `subagent`。
+- **打包版**（`tmp/mcp-pack`）：先解开 5.0.10 启动，再把 5.0.11 解到同一目录启动（像覆盖安装那样），界面日志先后写着 `Rainy 5.0.10 starting, with release keys` 和 `Rainy 5.0.11 starting, with release keys`。对正式版的 `RainyAgent.exe`（无控制台的窗口程序）重复上面的客户端测试：标准输入输出正常，`serverInfo` 版本为 5.0.11，全部项目与调试版一致；停止事件发出后服务 3.9 秒内自行退出，退出码 0。设置 → 模型里的卡片显示三条命令；在把三家配置目录指向临时目录的情况下依次点“添加”，Claude Code（`--scope user`）、Codex（含 `tool_timeout_sec = 600`）、Antigravity 的配置都写对了，按钮变成“已添加”；测试前后对用户真实的 Claude Code、Codex 配置做 SHA-256 比对，没有变化。关闭后没有留下进程，`mcp.log` 和界面日志里没有错误和崩溃报告。
+- **安装包 QA（QA 身份）**：46 项全部通过（`tmp/qa/installer/run-qa.ps1 -Build`），最后一项确认真实安装的 Rainy、它的注册表项、快捷方式和用户数据都没有变化。
+- **CI**：发布前先把 `096b72cb2d` 推到 main，依赖检查 cargo-deny 因当天新公布的两条 serde_json 公告失败（处理见下方“未验证”）；`676d8cf5b1` 只改了 `native/deny.toml`，推送后五项检查（Ubuntu 和 Windows 的前端检查、Windows 和 Linux 的 Rust 测试与 clippy、依赖检查）都通过。
+
+### 未验证
+
+- 没有用真实的 Claude Code 调用：本机命令行里的 `claude` 没有登录。它的配置格式由一键添加写出并核对过，协议部分与 Codex、Antigravity 共用。
+- 安装程序发出停止事件这一步只在测试脚本里模拟过（与安装程序调用的是同一个事件名），没有在开着 MCP 服务时跑一次真实的覆盖安装。
+- `web_search` 和 `web_fetch` 只验证到密钥被发出并收到 401，没有用有效密钥做真实搜索（这两个工具沿用窗口版已有的实现）。
+- Linux 版只经 CI 编译和测试；MCP 服务目前只在 Windows 上提供。
+- 推送 `096b72cb2d` 后依赖检查报出两条当天公布的 serde_json 公告（RUSTSEC-2026-0649、0650），修复版 1.0.157 也是当天发布。内置的 GPUI 开启了 serde_json 的 `raw_value` 特性，所以 0650 适用：用户配置的模型接口或 MCP 服务返回恶意构造的 JSON 时，Rainy 可能栈溢出崩溃（只是崩溃，不泄露数据）；0649 要求从 Map 反序列化 RawValue，Rainy 自己的代码没有这样用。5.0.10 及以前各版用的都是同一个 1.0.154，本版风险没有变化。按“发布满两周才安装”的规则，`676d8cf5b1` 在 `native/deny.toml` 里暂时豁免这两条，12 月 21 日之后升级到 1.0.157 并去掉豁免；本版安装包仍是 `096b72cb2d` 构建的。
+- 另有 node-tar 的 34 条和 DOMPurify 的 1 条（GHSA-hrxw-jjj6-2g2j，修复在 3.5.0）依赖告警仍开着，都是开发或查看器依赖，按 12 月 6 日的决定在 12 日之后一起升级。
+
 ## 5.0.10（2026-12-06）
 
 被测产物为 `Rainy-5.0.10-windows-x64-setup.exe`（16,717,230 字节，比 5.0.9 小 4,178 字节，SHA-256 `a2059db46aa7266f13f303181cbe56dd347f6a257e7b583959aff932cac3c2a2`），构建自提交 `47bf2a8f85`（改动在 `8451d8b159`，`47bf2a8f85` 是版本号和更新日志）。六个可选分片已上传到 `v5.0.10-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，`ide-python`、`ide-web`、`php`、`linux-dev-packages`、`linux-runtime` 五个压缩包与 5.0.9 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。
