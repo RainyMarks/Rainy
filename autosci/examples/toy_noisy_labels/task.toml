@@ -1,0 +1,30 @@
+# 玩具任务：带标签噪声的多分类。只依赖 numpy，CPU 几秒跑完，用来测试流程。
+
+[task]
+name = "toy-noisy-labels"
+problem = "problem.md"
+paper = ""
+baseline = "baseline"
+venue = "ICLR 2025"
+data_note = "数据由 data.py 按固定种子合成，不需要下载。"
+
+[eval]
+subset_cmd = "python run.py --subset"
+full_cmd = "python run.py"
+metrics_file = "results/metrics.json"
+primary_metric = "mean_acc"
+higher_is_better = true
+protected = ["data.py", "eval_protocol.py"]
+
+[loop]
+# 玩具任务用小循环，省钱
+limitation_rounds = 3
+n_seed = 4
+idea_rounds = 2
+success_target = 2
+
+[budget]
+total_usd = 30.0
+
+[compute]
+runner = "local"

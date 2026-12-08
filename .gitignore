@@ -28,3 +28,9 @@ tmp/
 
 # Rust build output of the GPUI interface
 /native/target/
+
+# autosci: bytecode, and what runs of its tasks leave behind
+/autosci/**/__pycache__/
+/autosci/**/*.pyc
+/autosci/**/runs/
+/autosci/**/results/

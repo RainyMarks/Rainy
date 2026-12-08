@@ -123,3 +123,33 @@ jobs:
         run: |
           $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:PATH"
           cargo clippy --locked -p rainy -p rainy-carrier -p rainy-host -p rainy-protocol --all-targets -- -D warnings
+
+  autosci:
+    # The research pipeline in autosci/: its tests run offline (mock backend, a toy task that needs numpy, the Rainy
+    # protocol against a fake RainyAgent.exe), and the mock backend's doctor checks the code-mode path end to end.
+    name: autosci / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install numpy for the toy task
+        run: python -m pip install numpy==2.5.5
+      - name: Tests
+        working-directory: autosci
+        run: python -m unittest discover -s tests -v
+      - name: Mock backend check
+        if: ${{ !cancelled() }}
+        working-directory: autosci
+        run: python -m autosci doctor --backend mock --code
