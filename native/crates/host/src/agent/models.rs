@@ -111,6 +111,11 @@ fn parse_connection(input: &Value) -> HostResult<Connection> {
         return Err(invalid("服务地址必须是 HTTP(S) Base URL，不能包含密钥或查询参数。", "The service address must be an HTTP(S) base URL without credentials or query parameters."));
     }
     let api = string(input, "api").filter(|api| llm::Api::parse(api).is_some()).ok_or_else(|| invalid("不支持的 API 协议。", "This API protocol is not supported."))?;
+    // A pasted full endpoint names its protocol; Rainy appends the path itself.
+    let (url, api) = match rainy_protocol::models::split_endpoint(url.as_str()) {
+        Some((base, endpoint_api)) => (url::Url::parse(&base).map_err(|_| invalid("服务地址无效。", "The service address is not valid."))?, endpoint_api),
+        None => (url, api),
+    };
     let api_key = match input.get("apiKey") {
         None | Some(Value::Null) => None,
         Some(Value::String(key)) => Some(key.clone()),
@@ -466,7 +471,18 @@ impl Models {
         let resolved = self.resolve(Some(&ModelSelection { provider: saved.provider.clone(), model: saved.model.clone(), thinking: saved.thinking.clone() })).ok_or_else(|| HostError::other("model"))?;
         let reply = self.complete(&resolved, "Connection diagnostic. Reply only with Rainy connected.", &[], Duration::from_secs(180), Completion::default()).await;
         if reply.stop_reason == "error" || reply.stop_reason == "aborted" {
-            return Err(HostError::new("probe-failed", reply.error_message.unwrap_or_else(|| l("连接失败。", "The connection failed."))));
+            let message = reply.error_message.unwrap_or_else(|| l("连接失败。", "The connection failed."));
+            // Many relays and self-hosted servers take only Chat Completions: say so when that is what works.
+            if reply.stop_reason == "error" && resolved.model.api == llm::Api::Responses && self.completions_work(&resolved).await {
+                return Err(HostError::new(
+                    "probe-failed",
+                    l(
+                        &format!("{message}\n这个服务不支持 OpenAI Responses 协议，但 Chat Completions 能连通：把“API 协议”改成 openai-completions 后保存再试。"),
+                        &format!("{message}\nThis service does not take the OpenAI Responses protocol, but Chat Completions works: set API protocol to openai-completions, save and check again."),
+                    ),
+                ));
+            }
+            return Err(HostError::new("probe-failed", message));
         }
         let mut text: String = llm::reply_text(&reply).chars().take(300).collect();
         let tools = [ToolSpec {
@@ -484,6 +500,16 @@ impl Models {
             tool_call = tool_reply.content.iter().any(|block| matches!(block, AssistantBlock::ToolCall { name, .. } if name == "rainy_probe"));
         }
         Ok(json!({ "stream": !text.is_empty(), "toolCall": tool_call, "text": text }))
+    }
+
+    /// Whether the same profile answers over Chat Completions (for the model check's hint).
+    async fn completions_work(&self, resolved: &Resolved) -> bool {
+        let setup = ModelSetup { api: Some("openai-completions".into()), ..resolved.setup.clone() };
+        let output = resolve_budget(setup.context_window, setup.max_tokens).map(|budget| budget.output_tokens).unwrap_or(4096);
+        let thinking = effective_thinking(&setup, resolved.thinking.map(Level::as_str));
+        let alternative = Resolved { model: Model::from_setup(&setup, output), setup, thinking };
+        let reply = self.complete(&alternative, "Connection diagnostic. Reply only with Rainy connected.", &[], Duration::from_secs(60), Completion::default()).await;
+        reply.stop_reason != "error" && reply.stop_reason != "aborted" && !llm::reply_text(&reply).trim().is_empty()
     }
 
     /// One request outside a chat (probe, compaction, memory, titles, commit messages); failures are recorded in the

@@ -63,7 +63,32 @@ pub struct ModelSetup {
     pub images: Option<bool>,
 }
 
+/// A base URL pasted as a full endpoint, as other apps take it (`…/v1/chat/completions`, `…/v1/responses`,
+/// `…/v1/messages`): the base Rainy appends the path to, and the protocol that path belongs to. `None` for a plain base.
+pub fn split_endpoint(base_url: &str) -> Option<(String, &'static str)> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    [("/chat/completions", "openai-completions"), ("/responses", "openai-responses"), ("/messages", "anthropic-messages")].into_iter().find_map(|(path, api)| {
+        let base = &trimmed[..lower.strip_suffix(path)?.len()];
+        // Something must be left of the address itself: `https://host/responses` keeps its path.
+        let host_end = base.find("://").map(|scheme| scheme + 3)?;
+        base[host_end..].contains('/').then(|| (base.to_owned(), api))
+    })
+}
+
 impl ModelSetup {
+    /// Take a pasted endpoint apart (see [`split_endpoint`]); whether anything changed.
+    pub fn fix_endpoint(&mut self) -> bool {
+        match split_endpoint(&self.base_url) {
+            Some((base, api)) => {
+                self.base_url = base;
+                self.api = Some(api.into());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// What this profile's model offers for reasoning.
     pub fn reasoning(&self) -> reasoning::Reasoning {
         reasoning::reasoning(&reasoning::Profile {
@@ -217,6 +242,27 @@ pub struct Workspace {
     pub workspace_id: String,
     pub path: String,
     pub title: String,
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::split_endpoint;
+
+    #[test]
+    fn takes_a_pasted_endpoint_apart() {
+        let split = |url| split_endpoint(url).map(|(base, api)| (base, api.to_owned()));
+        let pair = |base: &str, api: &str| Some((base.to_owned(), api.to_owned()));
+        assert_eq!(split("https://aibalance.yaklang.com/v1/chat/completions"), pair("https://aibalance.yaklang.com/v1", "openai-completions"));
+        assert_eq!(split("https://co.air-outer.com/v1/chat/completions/"), pair("https://co.air-outer.com/v1", "openai-completions"));
+        assert_eq!(split("https://api.openai.com/v1/Responses"), pair("https://api.openai.com/v1", "openai-responses"));
+        assert_eq!(split("https://api.anthropic.com/v1/messages"), pair("https://api.anthropic.com/v1", "anthropic-messages"));
+        assert_eq!(split("https://gw.example.com/openai/v1/chat/completions"), pair("https://gw.example.com/openai/v1", "openai-completions"));
+        // Plain bases, and an address that is nothing but the path, stay as they are.
+        assert_eq!(split("https://api.deepseek.com"), None);
+        assert_eq!(split("https://co.air-outer.com/v1"), None);
+        assert_eq!(split("https://host.example.com/responses"), None);
+        assert_eq!(split("https://host.example.com/v1/completions"), None);
+    }
 }
 
 #[cfg(test)]

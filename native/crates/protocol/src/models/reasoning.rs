@@ -163,11 +163,14 @@ pub struct Reasoning {
     pub control: Control,
     /// The model reasons by itself and takes no level.
     pub always: bool,
+    /// Off sends no reasoning parameter: a service the table does not know may refuse `none`, or take it and answer
+    /// off the point (StepFun's step-5 over Chat Completions), while leaving the field out always works.
+    pub off_unsent: bool,
 }
 
 impl Reasoning {
     /// A model that does not reason.
-    pub const NONE: Reasoning = Reasoning { levels: &[], default: None, control: Control::None, always: false };
+    pub const NONE: Reasoning = Reasoning { levels: &[], default: None, control: Control::None, always: false, off_unsent: false };
 
     pub fn levels(&self) -> impl Iterator<Item = Level> + '_ {
         self.levels.iter().map(|(level, _)| *level)
@@ -566,7 +569,8 @@ fn generic(profile: &Profile<'_>, service: Service, control: Control) -> Reasoni
         (Api::Completions, Control::Thinking { .. } | Control::DashScope | Control::Template | Control::Together) => (TOGGLE, High),
         _ => (NONE_TO_HIGH, Medium),
     };
-    Reasoning { levels, default: Some(default), control, always: false }
+    let off_unsent = service == Service::Other && control == Control::Effort;
+    Reasoning { levels, default: Some(default), control, always: false, off_unsent }
 }
 
 /// What a profile's model offers for reasoning.
@@ -589,7 +593,7 @@ pub fn reasoning(profile: &Profile<'_>) -> Reasoning {
     };
     let budgets = family.levels.iter().any(|(_, wire)| matches!(wire, Wire::Budget(_)));
     let family = if budgets && !takes_budgets(profile.api, control) { switch_only(family) } else { family };
-    Reasoning { levels: family.levels, default: family.default, control, always: false }
+    Reasoning { levels: family.levels, default: family.default, control, always: false, off_unsent: false }
 }
 
 #[cfg(test)]

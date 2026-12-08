@@ -214,6 +214,7 @@ fn reasoning(model: &Model, wire: Wire, body: &mut Map<String, Value>) {
         Control::Effort => {
             // `none` turns reasoning off; a level the model names no grade for turns it on at the server's own amount.
             let value = match wire {
+                Wire::Off if model.reasoning.off_unsent => None,
                 Wire::Off => Some("none"),
                 Wire::Effort(name) => Some(name),
                 Wire::On => Some("high"),
@@ -517,6 +518,9 @@ mod tests {
             ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.1-pro-preview", None, json!({ "reasoning_effort": "low" })),
             ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", Some(Off), json!({ "reasoning_effort": "none" })),
             ("https://api.x.ai/v1", "grok-4.7", Some(XHigh), json!({ "reasoning_effort": "xhigh" })),
+            // A service the table does not know: off leaves the field out (step-5 answers off the point to `none`).
+            ("https://co.air-outer.com/v1", "step-5", Some(Off), json!({})),
+            ("https://co.air-outer.com/v1", "step-5", Some(High), json!({ "reasoning_effort": "high" })),
             ("https://api.x.ai/v1", "grok-4.20-0309-reasoning", Some(High), json!({})),
             // Zhipu GLM keeps earlier reasoning; GLM-5.3 always thinks.
             ("https://open.bigmodel.cn/api/paas/v4", "glm-5.2", Some(Max), json!({ "thinking": { "type": "enabled", "clear_thinking": false }, "reasoning_effort": "max" })),

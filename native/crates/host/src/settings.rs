@@ -45,6 +45,16 @@ pub struct ModelSetup {
     pub images: Option<bool>,
 }
 
+impl ModelSetup {
+    /// Take a base URL saved as a full endpoint apart (`rainy_protocol::models::split_endpoint`).
+    pub fn fix_endpoint(&mut self) {
+        if let Some((base, api)) = rainy_protocol::models::split_endpoint(&self.base_url) {
+            self.base_url = base;
+            self.api = Some(api.into());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredModel {
@@ -443,6 +453,10 @@ fn check_data(data: &SettingsData) -> HostResult<()> {
 /// Read `settings.json` as 3.x does: preferences this version does not accept are dropped instead of failing the file.
 fn parse_file(raw: Value) -> io::Result<SettingsData> {
     let mut data: SettingsData = serde_json::from_value(raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {error}")))?;
+    // A base URL saved as a full endpoint (before 5.0.12) works from now on, with the protocol its path names.
+    data.models.iter_mut().for_each(|model| {
+        model.fix_endpoint();
+    });
     data.ui.retain(|key, value| valid_pref(key, value));
     check_data(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {}", error.message)))?;
     Ok(data)
@@ -458,7 +472,15 @@ fn salvage(raw: Option<Value>) -> SettingsData {
         _ => Vec::new(),
     };
     let mut data = SettingsData {
-        models: each("models").into_iter().filter_map(|item| serde_json::from_value(item).ok()).filter(|model| check_model(model).is_ok()).collect(),
+        models: each("models")
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<ModelSetup>(item).ok())
+            .map(|mut model| {
+                model.fix_endpoint();
+                model
+            })
+            .filter(|model| check_model(model).is_ok())
+            .collect(),
         selected: serde_json::from_value(field("selected")).unwrap_or_default(),
         global_prompt: serde_json::from_value::<String>(field("globalPrompt"))
             .ok()
@@ -1003,4 +1025,19 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved["futureFeature"], json!({"enabled": true}));
     }
+
+    #[test]
+    fn a_base_url_saved_as_a_full_endpoint_is_taken_apart_on_load() {
+        let model = |url: &str, api: &str| json!({ "provider": "blade", "baseURL": url, "model": "blade", "contextWindow": 1000000, "local": false, "api": api });
+        let raw = json!({ "version": 1, "models": [
+            model("https://aibalance.yaklang.com/v1/chat/completions", "openai-responses"),
+            model("https://co.air-outer.com/v1", "openai-responses"),
+        ] });
+        let data = parse_file(raw.clone()).unwrap();
+        assert_eq!((data.models[0].base_url.as_str(), data.models[0].api.as_deref()), ("https://aibalance.yaklang.com/v1", Some("openai-completions")));
+        assert_eq!((data.models[1].base_url.as_str(), data.models[1].api.as_deref()), ("https://co.air-outer.com/v1", Some("openai-responses")));
+        let salvaged = salvage(Some(raw));
+        assert_eq!(salvaged.models[0].base_url, "https://aibalance.yaklang.com/v1");
+    }
+
 }

@@ -184,6 +184,7 @@ pub(crate) fn request(model: &Model, request: &Request<'_>, api_key: Option<&str
         }
     }
     match model.level(request.reasoning).map(|(_, wire)| wire) {
+        Some(Wire::Off) if model.reasoning.off_unsent => {}
         Some(Wire::Off) => {
             body.insert("reasoning".into(), json!({ "effort": "none" }));
         }
@@ -617,4 +618,13 @@ mod tests {
         assert_eq!((input[2]["type"].as_str(), input[3]["type"].as_str()), (Some("function_call"), Some("function_call_output")));
         assert!(input[2].get("id").is_none());
     }
+
+    #[test]
+    fn off_on_an_unknown_service_sends_no_reasoning() {
+        let unknown = Model::from_setup(&setup(Api::Responses, "https://co.air-outer.com/v1", "step-5"), 8000);
+        assert_eq!(reasoning_fields(&body_for(&unknown, Some(Level::Off))), json!({}));
+        let openai = Model::from_setup(&setup(Api::Responses, "https://api.openai.com/v1", "gpt-5.5"), 8000);
+        assert_eq!(reasoning_fields(&body_for(&openai, Some(Level::Off))), json!({ "reasoning": { "effort": "none" } }));
+    }
+
 }
