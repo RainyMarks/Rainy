@@ -6,6 +6,9 @@ English | [中文](CHANGELOG.zh.md)
 
 ## 5.0.12 · 2026-12-08
 
+- **Paste a full endpoint as the base URL**: many apps take the whole address, such as `https://…/v1/chat/completions`, while Rainy took `https://…/v1` and appended the path itself, so a pasted endpoint became `…/chat/completions/responses` and relays answered "prompt is empty" or 404. Both forms work now: Rainy drops the path from a full endpoint and picks the API protocol it names, and profiles saved that way are fixed when Rainy starts.
+- **The model check suggests the right protocol**: when OpenAI Responses fails on a service that takes only Chat Completions (most relays and self-hosted servers), the check tries Chat Completions and, if that works, tells you to switch the protocol to openai-completions.
+- **"Off" sends no reasoning parameter to services Rainy does not know**: it used to send `reasoning_effort: none`, which makes StepFun's step-5 answer off the point; the field is now left out.
 - **Keep thinking and command output folded while they run**: a new switch, **Settings → General → Chat → Open while running**, is on by default as before. Turned off, thinking shows one "Thinking…" line and a running command one line with its description; click to see the details.
 - **Fold thinking while it runs**: live thinking used to stay open whatever you clicked. Now thinking and a running command's output can be folded or opened at any time, and a card you folded no longer opens again when the command starts printing.
 
