@@ -21,6 +21,7 @@ pub use builder::{build_rows, rebuild_rows};
 pub use model::{
     Block, Diff, Exit, Expanded, Footer, Fork, LineKind, Refusal, ResultView, RowSource, SubagentView, Toggle, ToolRow, ToolState, TurnRow, TurnStyle,
 };
+use model::{live_click, live_open};
 use tool_card::{render_tool, tool_key};
 
 /// Frame-capped synced spinner (30 fps) delegated to [`motion::spinner_with_id`].
@@ -79,13 +80,15 @@ struct ThinkingRender<'a> {
     duration_ms: Option<f64>,
     started_at: Option<Instant>,
     open: bool,
+    /// The key a click toggles: its own while live, so folding live thinking does not open the finished block.
+    fold: SharedString,
     row: usize,
     toggle: &'a Toggle,
     locale: Locale,
 }
 
 fn render_thinking(input: ThinkingRender<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let ThinkingRender { key, prepared, redacted, live, duration_ms, started_at, open, row, toggle, locale } = input;
+    let ThinkingRender { key, prepared, redacted, live, duration_ms, started_at, open, fold, row, toggle, locale } = input;
     let live_ms = if live {
         started_at.map(|since| since.elapsed().as_millis() as f64).or(duration_ms)
     } else {
@@ -122,7 +125,7 @@ fn render_thinking(input: ThinkingRender<'_>, window: &mut Window, cx: &mut App)
         apply_reveal(reveal, content, cx)
     });
     let toggle = toggle.clone();
-    let key_for_click = key.clone();
+    let key_for_click = fold;
     v_flex()
         .gap_1()
         .child(
@@ -223,7 +226,10 @@ pub fn render_turn(
         }
         let element = match block {
             Block::Thinking { key, prepared, redacted, live, duration_ms, started_at, .. } => {
-                let open = *live || expanded.contains(key);
+                // Live thinking opens by itself unless the person turned that off; a click folds it either way.
+                let live_key = format!("live:{key}");
+                let open = if *live { live_open(expanded, &live_key, style.live_details) } else { expanded.contains(key) };
+                let fold = if *live { live_click(&live_key, open) } else { key.clone() };
                 render_thinking(
                     ThinkingRender {
                         key,
@@ -233,6 +239,7 @@ pub fn render_turn(
                         duration_ms: *duration_ms,
                         started_at: *started_at,
                         open,
+                        fold,
                         row: index,
                         toggle,
                         locale,
@@ -252,7 +259,11 @@ pub fn render_turn(
                 let plan = tool.result.as_ref().is_some_and(|result| result.plan.is_some());
                 let working_agent = tool.subagent.is_some() && tool.state == ToolState::Running;
                 let streams = tool.subagent.is_none() && tool.state == ToolState::Running && tool.output.is_some();
-                let open = expanded.contains(&key) != (detailed || plan || working_agent || streams);
+                let open = if tool.state == ToolState::Running {
+                    live_open(expanded, &key, detailed || plan || (style.live_details && (working_agent || streams)))
+                } else {
+                    expanded.contains(&key) != (detailed || plan)
+                };
                 render_tool(tool, open, index, toggle, style, window, cx)
             }
             Block::Notice { level, text } => {

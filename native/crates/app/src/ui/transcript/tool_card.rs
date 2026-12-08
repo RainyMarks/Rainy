@@ -15,16 +15,16 @@ use crate::store::Store;
 use crate::store::ide::Ide;
 use crate::ui::{tr, trf};
 
-use super::model::{Exit, LineKind, Refusal, SubagentView, Toggle, ToolRow, ToolState, TurnStyle};
+use super::model::{Exit, LineKind, Refusal, SubagentView, Toggle, ToolRow, ToolState, TurnStyle, live_click};
 use super::{animated_chevron, apply_reveal, limited_spinner, readable, reveal_progress};
 
 /// Lines of a working sub-agent's text its card shows.
 const SUBAGENT_LIVE_LINES: usize = 6;
 
-/// The key a tool card's open state goes by. A working sub-agent's card has its own: it starts open, and folding it
-/// while it works does not leave the finished card open.
+/// The key a tool card's open state goes by. A running card has its own, read with [`live_open`]: a click while it runs
+/// holds until it ends (even when output starts and the default opens it) and does not carry over to the finished card.
 pub(super) fn tool_key(tool: &ToolRow) -> SharedString {
-    if tool.subagent.is_some() && tool.state == ToolState::Running {
+    if tool.state == ToolState::Running {
         format!("tool-live:{}", tool.call_id)
     } else {
         format!("tool:{}", tool.call_id)
@@ -236,7 +236,7 @@ pub(super) fn render_tool(
         let theme = cx.theme();
         (theme.mono_font_family.clone(), theme.muted_foreground, theme.foreground, theme.border, theme.link, theme.success, theme.danger)
     };
-    let key = tool_key(tool);
+    let key = if tool.state == ToolState::Running { live_click(&tool_key(tool), open) } else { tool_key(tool) };
     let toggle = toggle.clone();
     let (good, bad) = (readable(success, cx), readable(danger, cx));
     let title = tool.command.clone().filter(|command| !command.is_empty() && tool.title == *command).unwrap_or(tool.title.clone());

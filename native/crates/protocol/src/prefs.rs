@@ -24,6 +24,9 @@ pub struct UiPreferences {
     pub step_detail: String,
     #[serde(default = "default_true")]
     pub show_usage: bool,
+    /// Whether thinking and running tool output open by themselves while they are live (a click still folds them).
+    #[serde(default = "default_true")]
+    pub live_details: bool,
     #[serde(default = "default_color_scheme")]
     pub color_scheme: String,
     #[serde(default = "default_accent")]
@@ -117,6 +120,7 @@ impl Default for UiPreferences {
             busy_enter: default_busy_enter(),
             step_detail: default_step_detail(),
             show_usage: default_true(),
+            live_details: default_true(),
             color_scheme: default_color_scheme(),
             accent: default_accent(),
             ui_font: String::new(),
@@ -150,6 +154,7 @@ mod tests {
         assert_eq!(prefs.ui_font_size, 14.0);
         assert_eq!(prefs.code_font_size, 13.0);
         assert!(prefs.show_usage);
+        assert!(prefs.live_details);
         assert_eq!(prefs.color_scheme, "graphite");
         assert_eq!(prefs.accent, "auto");
         assert!(prefs.auto_keep_changes);
@@ -181,7 +186,7 @@ mod tests {
         // Removing any single field from a full object must still deserialize cleanly to its default.
         let full = serde_json::to_value(UiPreferences::default()).unwrap();
         let object = full.as_object().unwrap();
-        assert_eq!(object.len(), 22);
+        assert_eq!(object.len(), 23);
         for key in object.keys() {
             let mut partial = object.clone();
             partial.remove(key);

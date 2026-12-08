@@ -197,6 +197,24 @@ pub struct TurnRow {
 /// Expanded tool cards and thinking blocks, by key.
 pub type Expanded = Rc<HashSet<SharedString>>;
 
+/// Whether a live fold (thinking or a running tool) is open: the person's last click while it runs wins, else the
+/// default. The default may change during the run (a command starts printing), so the click is kept as the state it
+/// chose, not as "the opposite of the default".
+pub fn live_open(expanded: &Expanded, key: &str, default: bool) -> bool {
+    if expanded.contains(format!("{key}#open").as_str()) {
+        true
+    } else if expanded.contains(format!("{key}#shut").as_str()) {
+        false
+    } else {
+        default
+    }
+}
+
+/// What a click on a live fold records: the state it asks for. [`Toggle`] drops the opposite one.
+pub fn live_click(key: &str, open: bool) -> SharedString {
+    format!("{key}#{}", if open { "shut" } else { "open" }).into()
+}
+
 /// Called with a key when a fold is clicked, and the row index to measure again.
 pub type Toggle = Rc<dyn Fn(SharedString, usize, &mut Window, &mut App)>;
 
@@ -207,6 +225,8 @@ pub type Fork = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 pub struct TurnStyle {
     pub locale: Locale,
     pub show_usage: bool,
+    /// Whether live thinking and running tool output open by themselves.
+    pub live_details: bool,
     /// `compact` folds a finished turn's steps; `detailed` opens tool cards.
     pub step_detail: SharedString,
     /// The chat shown, for actions on one tool call.
@@ -215,4 +235,36 @@ pub struct TurnStyle {
     pub chat_busy: bool,
     /// Who a live turn waits for: the external agent or the model.
     pub waiting_for: SharedString,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit::*` brings GPUI's own `test` macro; use Rust's.
+    use ::core::prelude::v1::test;
+
+    fn set(keys: &[&str]) -> Expanded {
+        Rc::new(keys.iter().map(|key| SharedString::from(*key)).collect())
+    }
+
+    #[test]
+    fn a_click_on_a_live_fold_holds_when_the_default_changes() {
+        // Folded by a click before the command printed anything: still folded once output opens it by default.
+        let folded = set(&["tool-live:c1#shut"]);
+        assert!(!live_open(&folded, "tool-live:c1", false));
+        assert!(!live_open(&folded, "tool-live:c1", true));
+        // Opened by a click with auto-open off: stays open whatever the default.
+        let opened = set(&["live:t1#open"]);
+        assert!(live_open(&opened, "live:t1", false));
+        assert!(live_open(&opened, "live:t1", true));
+        // No click: the default.
+        assert!(live_open(&set(&[]), "live:t1", true));
+        assert!(!live_open(&set(&[]), "live:t1", false));
+    }
+
+    #[test]
+    fn a_live_click_asks_for_the_other_state() {
+        assert_eq!(live_click("live:t1", true).as_ref(), "live:t1#shut");
+        assert_eq!(live_click("live:t1", false).as_ref(), "live:t1#open");
+    }
 }

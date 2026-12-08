@@ -578,7 +578,12 @@ impl ChatPane {
 
     fn toggle(&mut self, key: SharedString, row: usize, cx: &mut Context<Self>) {
         let mut expanded: HashSet<SharedString> = (*self.expanded).clone();
-        if !expanded.remove(&key) {
+        // A live fold's click names the state it asks for (`<key>#open` / `<key>#shut`); the other one goes.
+        if let Some(base) = key.strip_suffix("#open").or_else(|| key.strip_suffix("#shut")) {
+            expanded.remove(format!("{base}#open").as_str());
+            expanded.remove(format!("{base}#shut").as_str());
+            expanded.insert(key);
+        } else if !expanded.remove(&key) {
             expanded.insert(key);
         }
         self.expanded = Rc::new(expanded);
@@ -773,6 +778,7 @@ impl Render for ChatPane {
         let style = TurnStyle {
             locale,
             show_usage,
+            live_details: self.store.read(cx).prefs.live_details,
             step_detail: self.store.read(cx).prefs.step_detail.clone().into(),
             session: self.session_id(cx).map(SharedString::from),
             waiting_for: waiting_for(&self.store, self.chat.as_ref(), cx),

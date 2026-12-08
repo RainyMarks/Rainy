@@ -66,6 +66,14 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
             ),
             row(
                 cx,
+                t(cx, "liveDetailsTitle"),
+                Some(t(cx, "liveDetailsDescription")),
+                Switch::new("live-details").checked(prefs.live_details).on_click(|checked: &bool, window, cx| {
+                    set_prefs(json!({ "liveDetails": *checked }), window, cx);
+                }),
+            ),
+            row(
+                cx,
                 t(cx, "notifyTitle"),
                 Some(t(cx, "notifyDescription")),
                 Switch::new("notify").checked(prefs.notify).on_click(|checked: &bool, window, cx| {

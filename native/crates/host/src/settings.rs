@@ -267,7 +267,7 @@ impl Default for SettingsData {
 pub fn default_prefs() -> Map<String, Value> {
     let Value::Object(map) = json!({
         "locale": "zh", "theme": "system", "uiFontSize": 14, "codeFontSize": 13, "busyEnter": "queue", "stepDetail": "standard",
-        "showUsage": true, "colorScheme": "graphite", "accent": "auto", "uiFont": "", "codeFont": "", "inlineCompletion": false,
+        "showUsage": true, "liveDetails": true, "colorScheme": "graphite", "accent": "auto", "uiFont": "", "codeFont": "", "inlineCompletion": false,
         "completionModel": "", "autoKeepChanges": true, "rainEffects": true, "webSearch": true, "markdownFocus": false,
         "markdownTypewriter": false, "markdownImages": "assets", "contextStrategy": "recall", "notify": true, "optics": false
     }) else {
@@ -332,7 +332,7 @@ pub fn valid_pref(key: &str, value: &Value) -> bool {
         "colorScheme" => one_of(value, &SCHEMES),
         "accent" => one_of(value, &ACCENTS),
         "uiFont" | "codeFont" => value.as_str().is_some_and(|text| font_families(text).is_some()),
-        "showUsage" | "inlineCompletion" | "autoKeepChanges" | "rainEffects" | "webSearch" | "markdownFocus" | "markdownTypewriter" | "notify" | "optics" => value.is_boolean(),
+        "showUsage" | "liveDetails" | "inlineCompletion" | "autoKeepChanges" | "rainEffects" | "webSearch" | "markdownFocus" | "markdownTypewriter" | "notify" | "optics" => value.is_boolean(),
         "markdownImages" => one_of(value, &["assets", "named", "same"]),
         "contextStrategy" => one_of(value, &["recall", "summary", "auto"]),
         "completionModel" => value.as_str().is_some_and(|text| text.is_empty() || provider_id(text)),
