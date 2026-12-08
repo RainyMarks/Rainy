@@ -4,6 +4,11 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.12 · 2026-12-08
+
+- **Keep thinking and command output folded while they run**: a new switch, **Settings → General → Chat → Open while running**, is on by default as before. Turned off, thinking shows one "Thinking…" line and a running command one line with its description; click to see the details.
+- **Fold thinking while it runs**: live thinking used to stay open whatever you clicked. Now thinking and a running command's output can be folded or opened at any time, and a card you folded no longer opens again when the command starts printing.
+
 ## 5.0.11 · 2026-12-07
 
 - **Use Rainy from other agents**: Rainy works as an MCP server for Claude Code, Codex and Antigravity, without its window open. It offers four tools:
