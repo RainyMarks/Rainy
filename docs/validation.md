@@ -1,5 +1,27 @@
 # Rainy 验收记录
 
+## 5.0.12（2026-12-08）
+
+被测产物为 `Rainy-5.0.12-windows-x64-setup.exe`（16,768,220 字节，比 5.0.11 小 3,452 字节，SHA-256 `21b2bb76ad2101771d59d2d3fcd6d53bab735ba6359a32fbdb4bb7cfa546597c`），构建自提交 `1117c97c9f`（运行中折叠在 `bd752218d4`，接口地址修复在 `b152a1e139`，`ec23bd29f7` 和 `1117c97c9f` 是版本号和更新日志）。六个可选分片已上传到 `v5.0.12-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，其余五个压缩包与 5.0.11 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。
+
+本版有两处改动。一是“设置 → 通用设置 → 对话”新增“运行中自动展开”开关（默认开启）：关掉后，模型思考和命令运行时只显示一行标题；无论开关怎么设，运行中的思考和命令输出都可以随时收起或展开，用户的选择在这一项运行期间保持不变。二是接口地址：用户反馈接入中转服务失败（`400 prompt is empty`、`404 page not found`），原因是服务地址填成了完整接口地址（`…/v1/chat/completions`），Rainy 又在后面补了一段路径。现在模型表单、已保存的配置（启动时）和设置文件的容错读取都会把完整接口地址拆成基础地址，并按路径选好协议；选了 OpenAI Responses 而检查连接失败时，会再用 Chat Completions 试一次，能连通就提示换协议；Rainy 不认识的服务上推理选“关闭”时不再发送 `reasoning_effort: none`（step-5 收到它会答非所问）。
+
+### 检查
+
+- **测试**：Rust 测试 rainy 206 项、rainy-carrier 307 项、rainy-host 291 + 4 + 3 项、protocol 31 + 1 项通过，clippy 无警告。新增的测试覆盖运行中折叠状态的读写、完整接口地址的拆分（含大小写、末尾斜杠、带前缀路径的网关，以及只有路径没有前缀、`/v1/completions` 这类不该拆的地址）、旧配置读取时的修正，以及未知服务上“关闭”不发送推理参数（Chat Completions 和 Responses 两种协议）。
+- **调试版端到端**：假模型先流式输出约 30 秒思考，再运行一条每秒打印一行的命令。开关开启时思考和命令输出自动展开，思考中点击可收起并保持到结束；关闭后两者都只显示一行。用和用户截图相同的两份配置（blade：完整 Chat Completions 地址 + Responses 协议 + 思考关闭；step-5：完整 Chat Completions 地址），配无效密钥发请求，新版本分别收到服务端的 `401 invalid api key` 和 `401 Invalid API Key!`，说明请求到达了正确的接口；同样配置下 5.0.11 对 step-5 收到 `404 page not found`，blade 则是用户截图里的 `400 prompt is empty`。
+- **打包版**（`tmp/overlay-5.0.12`）：先解开 5.0.11 启动，再把 5.0.12 解到同一目录启动（像覆盖安装那样），界面日志先后写着 `Rainy 5.0.11 starting, with release keys` 和 `Rainy 5.0.12 starting, with release keys`。设置里有新开关；开启时思考和运行中的命令输出自动展开，关闭后（设置文件写入 `"liveDetails": false`）新对话里思考只显示“思考中…”，运行中的命令只显示说明，点一下能展开，展开时页面不被拉到底部，而是给出“查看最新输出”。用正式版 `RainyAgent.exe --rainy-mcp` 对上面两份完整地址配置调用子代理，同样收到两家服务端的 401。
+- **安装包 QA（QA 身份）**：46 项全部通过（`tmp/qa/installer/run-qa.ps1 -Build`），最后一项确认真实安装的 Rainy、它的注册表项、快捷方式和用户数据都没有变化。
+- **CI**：先把 `1117c97c9f` 推到 main。依赖检查 cargo-deny 报出当天公布的第三条 serde_json 公告 RUSTSEC-2026-0659（反序列化成以 `bool` 为键的 map 时，非 ASCII 的键会产生非 UTF-8 的错误信息），Rainy 和内置的 GPUI 都没有这种用法，`1bfe4fd75f` 在 `native/deny.toml` 里把它和前两条一起豁免到 12 月 21 日；前端检查发现 TypeScript 版 `UiPreferences` 少了 `liveDetails`（Rust 和 TypeScript 的字段对比测试），`1e0ceb5ed2` 补上类型定义和网页在后端回应前用的默认值。网页不读取这一项，两处改动都不影响安装包，安装包仍是 `1117c97c9f` 构建的。推送 `1e0ceb5ed2` 后四项检查（Ubuntu 和 Windows 的前端检查、Windows 和 Linux 的 Rust 测试与 clippy）都通过，依赖检查在 `1bfe4fd75f` 上通过。
+
+### 未验证
+
+- 没有用有效密钥连 blade 和 step-5 做真实对话：本机只有无效测试密钥，验证到请求到达正确接口并通过服务端的鉴权检查之前那一步。
+- 检查连接里“改用 Chat Completions”的提示只经代码审查，没有找到一个只支持 Chat Completions、又能用测试密钥连通的服务做端到端验证。
+- Antigravity 排查时发现，部分网络下直连新加坡的 step-5 服务会出现 TLS 握手中断；这是网络问题，Rainy 走“设置 → 模型 → 网络代理”的设置（默认跟随系统代理），本版没有改动网络相关代码。
+- Linux 版只经 CI 编译和测试。
+- serde_json 的两条公告（RUSTSEC-2026-0649、0650）仍按 5.0.11 的处理暂时豁免，12 月 21 日之后升级到 1.0.157；node-tar 和 DOMPurify 的依赖告警按 12 月 6 日的决定在 12 日之后一起升级。
+
 ## 5.0.11（2026-12-07）
 
 被测产物为 `Rainy-5.0.11-windows-x64-setup.exe`（16,771,672 字节，比 5.0.10 大 54,442 字节，SHA-256 `e498163263593ccf72b62830cc5e71debbfa74794c660d6060e292314d3f7f4b`），构建自提交 `096b72cb2d`（功能在 `11f1bb5811`，`096b72cb2d` 是版本号和更新日志）。六个可选分片已上传到 `v5.0.11-resources`，逐个核对过摘要；除每版都会变的 Linux 应用层外，其余五个压缩包与 5.0.10 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。
