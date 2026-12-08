@@ -60,6 +60,8 @@ export interface UiPreferences {
   stepDetail: 'compact' | 'standard' | 'detailed'
   /** Whether per-turn token usage is shown. */
   showUsage: boolean
+  /** Whether thinking and a running command's output open by themselves while they run. */
+  liveDetails: boolean
   /** Gray ramp of every surface and label. */
   colorScheme: ColorScheme
   /** Color of links, focus rings and switches; `auto` follows the color scheme. */
