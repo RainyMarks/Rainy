@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
+use rainy_carrier::mcp_relay::Mode;
 use rainy_carrier::{HostEvents, credential, proxy};
 
 use crate::boot;
 
 /// The switch that starts Rainy as an MCP server on stdio.
 pub const SWITCH: &str = "--rainy-mcp";
+/// The switch for one headless agent call: a JSON request on stdin, a JSON result line on stdout (`autosci`'s
+/// `rainy` backend; the protocol is in `autosci/docs/rainy-integration.md`).
+pub const RUN_SWITCH: &str = "--rainy-run";
 /// The name Rainy is added under.
 pub const SERVER_NAME: &str = "rainy";
 /// Codex stops waiting for a tool after 60 s by default; a sub-agent may take five minutes.
@@ -20,11 +24,19 @@ pub const CODEX_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Run as an MCP server when started with [`SWITCH`]: the exit code, or `None` for an ordinary start.
 pub fn serve_if_asked(args: &[OsString]) -> Option<i32> {
-    if !args.iter().skip(1).any(|arg| arg == SWITCH) {
+    let mode = if args.iter().skip(1).any(|arg| arg == RUN_SWITCH) {
+        Mode::Run
+    } else if args.iter().skip(1).any(|arg| arg == SWITCH) {
+        Mode::Mcp
+    } else {
         return None;
-    }
-    match serve() {
+    };
+    match serve(mode) {
         Ok(code) => Some(code),
+        Err(error) if mode == Mode::Run => {
+            eprintln!("Rainy could not start the run: {error:#}");
+            Some(1)
+        }
         Err(error) => {
             eprintln!("Rainy could not start as an MCP server: {error:#}");
             Some(1)
@@ -32,12 +44,13 @@ pub fn serve_if_asked(args: &[OsString]) -> Option<i32> {
     }
 }
 
-fn serve() -> Result<i32> {
+fn serve(mode: Mode) -> Result<i32> {
     let user_data = boot::user_data_dir()?;
     let paths = boot::Paths::discover(user_data.clone())?;
     let command = boot::windows_host(&paths)?;
     let events = Arc::new(RelayEvents { user_data: user_data.clone() });
-    rainy_carrier::mcp_relay::run(&command, events, &user_data.join("mcp.log"))
+    let log = user_data.join(if mode == Mode::Run { "rainy-run.log" } else { "mcp.log" });
+    rainy_carrier::mcp_relay::run_mode(&command, events, &log, mode)
 }
 
 /// The Host's requests answered as the window answers them, without its alerts.

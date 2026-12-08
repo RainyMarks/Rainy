@@ -164,7 +164,7 @@ pub(super) fn jitter() -> f64 {
 
 /// The tools a model works with: GPT models patch files (freeform on OpenAI's own Responses API) and the plan tool
 /// follows the family's own agent.
-pub(super) fn tool_style(model: &llm::Model) -> ToolStyle {
+pub(crate) fn tool_style(model: &llm::Model) -> ToolStyle {
     let profile = Profile::of(&model.id);
     let freeform = model.api == llm::Api::Responses && model.base_url.contains("api.openai.com");
     ToolStyle { patch: profile.patches().then_some(freeform), plan: profile.plan_style() }

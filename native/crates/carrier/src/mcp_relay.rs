@@ -2,6 +2,10 @@
 //! client speaks JSON-RPC over this process's stdio; the Windows Host does the work in server mode
 //! (`RAINY_MCP_SERVE=1`). This process passes lines between the two and answers the Host's own requests (credential
 //! key, system proxy) the way the window does, so Rainy's window does not have to be open.
+//!
+//! `RainyAgent.exe --rainy-run` uses the same relay for one headless agent call (`RAINY_RUN=1`): the caller writes one
+//! JSON request and may close stdin at once, the Host writes one JSON result line on stdout and its progress as
+//! `RAINY_PROGRESS` lines, which go to this process's stderr.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -19,6 +23,29 @@ use crate::process_win::{contain, hide};
 const LOG_LIMIT: u64 = 2 * 1024 * 1024;
 
 type Input = Arc<Mutex<Option<ChildStdin>>>;
+
+/// What the Host is started for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// An MCP server for as long as the client keeps stdin open.
+    Mcp,
+    /// One `--rainy-run` request, answered with one line.
+    Run,
+}
+
+/// Prefix of the Host's progress lines in [`Mode::Run`].
+pub const PROGRESS_PREFIX: &str = "RAINY_PROGRESS ";
+
+/// The request of a `--rainy-run` caller as one line, once `text` holds a whole JSON value; `None` while it may still
+/// grow. At the end of input (`done`) anything else becomes a request the Host refuses with a reason.
+pub fn run_request(text: &str, done: bool) -> Option<String> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(request)) => Some(Value::Object(request).to_string()),
+        Ok(_) => Some(json!({ "op": "invalid", "error": "The request must be one JSON object." }).to_string()),
+        Err(_) if done => Some(json!({ "op": "invalid", "error": if text.trim().is_empty() { "No request was given on stdin." } else { "The request on stdin is not valid JSON." } }).to_string()),
+        Err(_) => None,
+    }
+}
 
 fn write_line(input: &Input, line: &str) -> bool {
     match input.lock().unwrap().as_mut() {
@@ -77,6 +104,11 @@ fn exit_on_stop_event(_note: impl Fn(&str) + Send + 'static) {}
 
 /// Run the Host for one client until either side ends; the exit code for this process.
 pub fn run(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path) -> Result<i32> {
+    run_mode(command, events, log, Mode::Mcp)
+}
+
+/// Run the Host in `mode` until it ends; the exit code for this process.
+pub fn run_mode(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path, mode: Mode) -> Result<i32> {
     let mut process = Command::new(&command.program);
     process.args(&command.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if command.scrub_environment {
@@ -88,7 +120,7 @@ pub fn run(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path) -> Re
         }
     }
     process.envs(command.env.iter().map(|(name, value)| (name, value)));
-    process.env("RAINY_MCP_SERVE", "1");
+    process.env(if mode == Mode::Run { "RAINY_RUN" } else { "RAINY_MCP_SERVE" }, "1");
     if let Ok(cwd) = std::env::current_dir() {
         process.env("RAINY_MCP_CWD", cwd);
     }
@@ -131,6 +163,12 @@ pub fn run(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path) -> Re
         move || {
             let mut out = std::io::stdout();
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if mode == Mode::Run
+                    && let Some(progress) = line.strip_prefix(PROGRESS_PREFIX)
+                {
+                    let _ = writeln!(std::io::stderr(), "{progress}");
+                    continue;
+                }
                 let Some(body) = line.strip_prefix("RAINY_CONTROL ") else {
                     if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
                         break;
@@ -156,6 +194,24 @@ pub fn run(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path) -> Re
     thread::Builder::new().name("mcp-client-in".into()).spawn({
         let input = input.clone();
         move || {
+            if mode == Mode::Run {
+                // The Host still asks for the credential key and the proxy after the caller closed stdin, so its
+                // input stays open; it ends by itself once it has answered.
+                let mut text = String::new();
+                let mut sent = false;
+                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    text.push_str(&line);
+                    text.push('\n');
+                    if let Some(request) = run_request(&text, false) {
+                        sent = write_line(&input, &request);
+                        break;
+                    }
+                }
+                if !sent && let Some(request) = run_request(&text, true) {
+                    write_line(&input, &request);
+                }
+                return;
+            }
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 if line.trim().is_empty() {
                     continue;
@@ -187,6 +243,19 @@ mod tests {
         fn system_proxy(&self, url: &str) -> Option<String> {
             url.contains("proxied").then(|| "http://127.0.0.1:7890".to_owned())
         }
+    }
+
+    #[test]
+    fn a_run_request_is_passed_on_as_one_line_once_it_is_whole() {
+        assert_eq!(run_request("{\"op\": \"models\",
+", false), None);
+        assert_eq!(run_request("{\"op\": \"models\",
+\"version\": 1}
+", false).as_deref(), Some(r#"{"op":"models","version":1}"#));
+        let refused = |text: &str| serde_json::from_str::<Value>(&run_request(text, true).unwrap()).unwrap();
+        assert_eq!(refused("[1, 2]")["op"], "invalid");
+        assert_eq!(refused("{\"op\":")["error"], "The request on stdin is not valid JSON.");
+        assert_eq!(refused("  ")["error"], "No request was given on stdin.");
     }
 
     #[test]

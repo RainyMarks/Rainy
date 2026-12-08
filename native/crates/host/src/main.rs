@@ -14,6 +14,7 @@ mod env;
 mod error;
 mod experiments;
 mod git;
+mod headless;
 mod ide;
 mod locale;
 mod map;
@@ -111,6 +112,9 @@ async fn start() -> Result<()> {
     let (control, mut commands) = ControlInput::start();
     if std::env::var("RAINY_MCP_SERVE").as_deref() == Ok("1") {
         return serve_mcp(env, control, commands).await;
+    }
+    if std::env::var("RAINY_RUN").as_deref() == Ok("1") {
+        return serve_run(env, control, commands).await;
     }
     store::create_private_dir(&env.home).context("The Host home cannot be created")?;
     store::create_private_dir(&env.tmp).context("The Host's temporary folder cannot be created")?;
@@ -258,6 +262,23 @@ async fn serve_mcp(env: HostEnv, control: ControlInput, commands: tokio::sync::m
     serve::Serve::new(env.clone(), key, network, runtime).run(commands).await;
     let _ = std::fs::remove_dir_all(&env.tmp);
     Ok(())
+}
+
+/// One headless agent call for another program ([`headless`], `--rainy-run`): like [`serve_mcp`], nothing but the
+/// call's transcript is written to the Host home, and the temporary folder goes when the call is answered.
+async fn serve_run(env: HostEnv, control: ControlInput, commands: tokio::sync::mpsc::UnboundedReceiver<control::Command>) -> Result<()> {
+    store::create_private_dir(&env.tmp).context("The Host's temporary folder cannot be created")?;
+    let key = credential_key(&control).await?;
+    let network = Arc::new(Network::new(env.windows, system_proxy(&control)));
+    let projects = Arc::new(Projects::load(env.tmp.join("projects.json"))?);
+    let registry = Arc::new(Registry::new(env.tmp.join("carrier-state"), env.target_id.clone()));
+    let runtime = Runtime::new(env.clone(), projects, registry, Arc::new(Activity::default()))?;
+    log::info!("running one headless call");
+    headless::Headless::new(env.clone(), key, network, runtime).serve(commands).await;
+    let _ = std::fs::remove_dir_all(&env.tmp);
+    // The carrier keeps stdin open for the Host's own requests, and the runtime would wait for the blocked read of it
+    // when it shuts down; the answer is written, so the call ends here.
+    std::process::exit(0)
 }
 
 /// The carrier shows the agent's preview window when it says so; a page may take a while to load, so a command

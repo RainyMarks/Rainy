@@ -30,7 +30,8 @@ pub const READ_ONLY_REASON: &str = "This chat is in read-only mode: files cannot
 
 /// What the chat knows when a tool call is about to run.
 pub struct Input<'a> {
-    /// `read-only`, `ask` or `auto`.
+    /// `read-only`, `ask`, `auto`, or `workspace` (`--rainy-run`: like `auto`, but files change only inside `cwd`, reads
+    /// stay inside `roots`, and commands start inside `cwd`).
     pub mode: &'a str,
     pub tool: &'a str,
     pub args: &'a Value,
@@ -94,6 +95,28 @@ fn inside_roots(target: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| crate::paths::relative_to(root, target).is_some())
 }
 
+/// `workspace` mode, which nobody is asked in: what crosses its folders is refused with the reason. Commands are not
+/// confined beyond their starting folder; a command can still write elsewhere.
+fn workspace(input: &Input<'_>, targets: &[PathBuf]) -> Decision {
+    let cwd = canonical_path(input.cwd);
+    let writes = CHANGE_TOOLS.contains(&input.tool) || SHELL_TOOLS.contains(&input.tool);
+    let allowed = if writes {
+        vec![cwd.clone()]
+    } else if PATH_READ_TOOLS.contains(&input.tool) {
+        let mut roots = (input.roots)();
+        roots.push(cwd.clone());
+        roots.extend(input.spill_dir.map(canonical_path));
+        roots
+    } else {
+        return Decision::Allow;
+    };
+    match targets.iter().map(|target| canonical_path(target)).find(|target| !inside_roots(target, &allowed)) {
+        None => Decision::Allow,
+        Some(target) if writes => Decision::Deny(format!("`{}` was not run: {} is outside {}, the only folder this run may change or run commands in.", input.tool, target.display(), cwd.display())),
+        Some(target) => Decision::Deny(format!("`{}` was not run: {} is outside the folders this run may read.", input.tool, target.display())),
+    }
+}
+
 /// Decide one tool call.
 pub fn decide(input: &Input<'_>) -> Decision {
     // 1. Explicit deny rules have highest priority across every permission mode (including `auto` and `read-only`).
@@ -113,6 +136,10 @@ pub fn decide(input: &Input<'_>) -> Decision {
                 return Decision::Deny(format!("Access to `{}` is blocked by deny path rule `{rule}`.", target.display()));
             }
         }
+    }
+
+    if input.mode == "workspace" {
+        return workspace(input, &targets);
     }
 
     // 2. Path-based read tools check workspace boundaries in `ask` and `read-only` modes.
@@ -509,5 +536,34 @@ mod tests {
         assert_eq!(decide(&input("ask", "apply_patch", inside)), Decision::Allow);
         let outside = Box::leak(Box::new(json!({ "input": "*** Begin Patch\n*** Update File: /elsewhere/b.txt\n-x\n+y\n*** End Patch" })));
         assert!(matches!(decide(&input("ask", "apply_patch", outside)), Decision::Ask(approval) if approval["reason"] == "outside-write"));
+    }
+
+    #[test]
+    fn workspace_mode_changes_only_its_folder_and_reads_only_its_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = canonical_path(dir.path());
+        let (cwd, extra, spill) = (base.join("ws"), base.join("run"), base.join("spill"));
+        for folder in [&cwd, &extra, &spill] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let rules = PermissionRules { deny_paths: vec![".env".into()], ..PermissionRules::default() };
+        let none = HashSet::new();
+        let roots = || vec![extra.clone()];
+        let decide_on = |tool: &str, args: Value| {
+            decide(&Input { mode: "workspace", tool, args: &args, cwd: &cwd, roots: &roots, rules: &rules, read_only_tools: &none, can_remember: false, windows: false, spill_dir: Some(&spill) })
+        };
+        let path = |folder: &Path, name: &str| folder.join(name).to_string_lossy().into_owned();
+        assert_eq!(decide_on("write", json!({ "file_path": "a.py", "content": "" })), Decision::Allow);
+        assert!(matches!(decide_on("write", json!({ "file_path": path(&extra, "a.py"), "content": "" })), Decision::Deny(reason) if reason.contains("only folder")));
+        assert!(matches!(decide_on("edit", json!({ "file_path": "../run/a.py" })), Decision::Deny(_)));
+        assert_eq!(decide_on("read", json!({ "file_path": path(&extra, "paper.md") })), Decision::Allow);
+        assert_eq!(decide_on("read", json!({ "file_path": path(&spill, "out.txt") })), Decision::Allow);
+        assert!(matches!(decide_on("read", json!({ "file_path": path(&base, "secret.txt") })), Decision::Deny(reason) if reason.contains("may read")));
+        assert!(matches!(decide_on("grep", json!({ "pattern": "x", "path": path(&base, "") })), Decision::Deny(_)));
+        assert_eq!(decide_on("bash", json!({ "command": "python train.py" })), Decision::Allow);
+        assert!(matches!(decide_on("bash", json!({ "command": "ls", "workdir": path(&extra, "") })), Decision::Deny(_)));
+        assert_eq!(decide_on("web_fetch", json!({ "url": "https://arxiv.org" })), Decision::Allow);
+        // The user's deny rules still come first.
+        assert!(matches!(decide_on("read", json!({ "file_path": ".env" })), Decision::Deny(reason) if reason.contains("deny path")));
     }
 }
