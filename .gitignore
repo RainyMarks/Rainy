@@ -1,9 +1,7 @@
 node_modules/
 *.tsbuildinfo
-.env
 .DS_Store
 .idea
-.vscode/
 coverage/
 tmp/
 
@@ -34,3 +32,4 @@ tmp/
 /autosci/**/*.pyc
 /autosci/**/runs/
 /autosci/**/results/
+config.bat
