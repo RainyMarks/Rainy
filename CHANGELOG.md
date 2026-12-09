@@ -4,6 +4,19 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.13 · 2026-12-08
+
+- **Research pipeline**: a new panel, opened from the title bar's More menu or the command palette. Pick a task folder and Rainy drives the open-source orchestrator [autosci](autosci/README.md) with the models you configured: it reproduces the baseline, proposes and screens ideas, implements and runs the experiments and audits the results. In the panel you can:
+  - pick the task folder (the last 8 are remembered), and write a task template into a folder without `task.toml`;
+  - pick the run (a new one, or one to continue) and the model (the task file's, Rainy's default, or any model you configured);
+  - start, continue and pause (after the current step); **Check** runs autosci's self-test;
+  - see the stage, the spending and equivalent tokens, the main metric against the baseline, each idea's state and score, the run log and the final summary.
+
+  The orchestrator needs Python 3.11 or later on this PC (Rainy looks for its own Python, then python on PATH, then installations under `%LOCALAPPDATA%\Programs\Python`). Experiment commands run with the python on PATH, so the libraries a task needs go there. The coding agent can run any command; use a dedicated folder or an experiment machine.
+- **Research pipeline module**: autosci is a new optional module, downloaded in **Settings → Tools** or in the research pipeline panel (under 100 KB). Its version follows Rainy's, so it is downloaded again, automatically, after each update.
+- **One agent call for another program**: `RainyAgent.exe --rainy-run` reads one JSON request on stdin, makes one agent call with a model you configured in Rainy, and writes the result as one JSON line on stdout, with progress on stderr. A call can be read-only or change files and run commands in its working folder; with a JSON schema the model answers in that shape; steps, tokens, spending and minutes are limited. autosci's `rainy` backend calls models this way; the protocol is in [autosci/docs/rainy-integration.md](autosci/docs/rainy-integration.md).
+- **Updates do not cut a research call short**: while a `--rainy-run` call runs, **Restart and install** asks you to let the research pipeline's current step end first.
+
 ## 5.0.12 · 2026-12-08
 
 - **Paste a full endpoint as the base URL**: many apps take the whole address, such as `https://…/v1/chat/completions`, while Rainy took `https://…/v1` and appended the path itself, so a pasted endpoint became `…/chat/completions/responses` and relays answered "prompt is empty" or 404. Both forms work now: Rainy drops the path from a full endpoint and picks the API protocol it names, and profiles saved that way are fixed when Rainy starts.
