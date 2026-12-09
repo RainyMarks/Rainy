@@ -5,7 +5,8 @@
 //!
 //! A call never asks anyone: `read` runs the read-only tools, `auto` the chat's tools in the `workspace` permission
 //! mode. With a `schema`, the model hands its result to `submit_result`, whose parameters are that schema. The
-//! transcript is kept in the Host home's `runs/` folder rather than among the chats.
+//! transcript is kept in the Host home's `runs/` folder rather than among the chats. A request that failed for a
+//! passing reason (a dropped connection, a timeout, overload) is asked again after a wait, as a chat does.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -26,6 +27,7 @@ use crate::agent::instructions;
 use crate::agent::llm::{self, Llm, Message, reply_text};
 use crate::agent::models::{Models, Resolved};
 use crate::agent::permissions::{self, Decision, canonical_path};
+use crate::agent::retry::{self, AUTO_RETRIES, is_passing_failure};
 use crate::agent::run::{self, Blocked, Event, Hooks, State};
 use crate::agent::session::tool_style;
 use crate::agent::tools::web::{WebAccess, WebFetch, deepseek_key};
@@ -98,6 +100,20 @@ fn refusal(error: impl Into<String>) -> Value {
 
 fn cut(text: &str, chars: usize) -> String {
     if text.chars().count() <= chars { text.to_owned() } else { format!("{}…", text.chars().take(chars).collect::<String>()) }
+}
+
+/// Wait before automatic retry `attempt` (1 for the first) of a failed model request, as a chat retries one: dropped
+/// connections, timeouts, overload and rate limits wait 5, 10, 20 s or what the provider asks; quota, billing,
+/// authentication and malformed requests, a fourth failure in a row, or a provider asking too long end the call.
+fn retry_wait(reply: &AssistantMessage, attempt: u32, random: f64) -> Option<u64> {
+    if attempt > AUTO_RETRIES || !is_passing_failure(reply) {
+        return None;
+    }
+    retry::delay(attempt, reply.error_message.as_deref().unwrap_or_default(), random)
+}
+
+fn jitter() -> f64 {
+    (uuid::Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64
 }
 
 /// One progress line for the caller's stderr.
@@ -327,8 +343,9 @@ impl RunHooks {
         let said = reply_text(message);
         let (usage, steps) = {
             let mut track = self.track.lock().unwrap();
-            // A run stopped at a limit ends with an aborted reply that never reached the model; it is not a step.
-            if message.stop_reason != "aborted" || used.input + used.output > 0.0 {
+            // A run stopped at a limit ends with an aborted reply that never reached the model, and a failed request
+            // is retried or ends the call; neither is a step unless the model already worked on it.
+            if !matches!(message.stop_reason.as_str(), "aborted" | "error") || used.input + used.output > 0.0 {
                 track.steps += 1;
             }
             track.last_stop = message.stop_reason.clone();
@@ -628,8 +645,34 @@ impl Headless {
         };
         let mut prompts = vec![(Message::user(prompt), ())];
         let mut nudges = 0;
+        // Automatic retries in a row, and where the transcript stood when the last one started: a call that got further
+        // since then starts counting again.
+        let (mut retries, mut resumed_at) = (0, None::<usize>);
         loop {
-            run::run(&self.llm, &mut state, prompts, &hooks, &limit).await;
+            run::run(&self.llm, &mut state, std::mem::take(&mut prompts), &hooks, &limit).await;
+            if resumed_at.is_some_and(|at| state.messages.len() > at + 1) {
+                retries = 0;
+            }
+            let failed = match state.messages.last() {
+                Some(Message::Assistant(reply)) if reply.stop_reason == "error" && !limit.is_cancelled() && !hooks.submitted() => Some(reply.clone()),
+                _ => None,
+            };
+            if let Some(reply) = failed
+                && let Some(wait) = retry_wait(&reply, retries + 1, jitter())
+            {
+                retries += 1;
+                let reason = reply.error_message.unwrap_or_default();
+                hooks.record(json!({ "kind": "retry", "t": crate::text::now_ms(), "attempt": retries, "waitMs": wait, "error": reason }));
+                progress("retry", json!({ "attempt": retries, "max": AUTO_RETRIES, "waitMs": wait, "error": cut(&reason, PROGRESS_CHARS) }));
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+                    () = limit.cancelled() => break,
+                }
+                // Ask again from where the call stood, without the failed reply.
+                state.messages.pop();
+                resumed_at = Some(state.messages.len());
+                continue;
+            }
             let errored = matches!(hooks.track.lock().unwrap().last_stop.as_str(), "error" | "aborted");
             if request.schema.is_none() || hooks.submitted() || limit.is_cancelled() || errored || nudges >= NUDGES {
                 break;
@@ -740,6 +783,30 @@ mod tests {
         let accepted = tool.execute("2".into(), json!({ "scores": [3, 10] }), CancellationToken::new(), Arc::new(|_| {})).await.unwrap();
         assert!(accepted.terminate);
         assert_eq!(slot.lock().unwrap().clone(), Some(json!({ "scores": [3, 10] })));
+    }
+
+    #[test]
+    fn a_dropped_connection_waits_and_is_asked_again_three_times() {
+        let reply = |stop: &str, error: Option<&str>| AssistantMessage {
+            content: Vec::new(),
+            api: "openai-responses".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            usage: llm::usage(0, 0, 0, 0, None),
+            stop_reason: stop.into(),
+            error_message: error.map(Into::into),
+            timestamp: 0.0,
+            rest: Map::new(),
+        };
+        let failed = |text: &str| reply("error", Some(text));
+        let dropped = failed("Connection error: client error (Connect): tls handshake eof");
+        assert_eq!(retry_wait(&dropped, 1, 0.5), Some(5_000));
+        assert_eq!(retry_wait(&dropped, 3, 0.5), Some(20_000));
+        assert_eq!(retry_wait(&dropped, 4, 0.5), None);
+        assert_eq!(retry_wait(&failed("503 Service Unavailable"), 1, 0.5), Some(5_000));
+        assert_eq!(retry_wait(&failed("402 insufficient_quota: available balance is 0"), 1, 0.5), None);
+        assert_eq!(retry_wait(&failed("401 invalid api key"), 1, 0.5), None);
+        assert_eq!(retry_wait(&reply("stop", None), 1, 0.5), None);
     }
 
     #[test]
