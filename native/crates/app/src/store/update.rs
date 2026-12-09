@@ -318,9 +318,13 @@ impl Store {
 
     /// Startup, a component download or work in the Host keeps the update waiting (3.x `prepare`), and so does a Host
     /// that has ended: nothing stops what it started, which may run from the installation folder. A Host that never
-    /// started does not, so an installation whose Host cannot start can still update itself.
+    /// started does not, so an installation whose Host cannot start can still update itself. A `--rainy-run` call (a
+    /// research step) waits too: setup would end it halfway.
     fn install_gate(&self) -> Gate {
         if matches!(self.phase, Phase::Starting(..)) || self.modules.busy || self.modules.running() {
+            return Gate::Busy;
+        }
+        if rainy_carrier::mcp_relay::run_in_progress() {
             return Gate::Busy;
         }
         match &self.host {
@@ -424,7 +428,7 @@ async fn install(
     let version = prepared.version.clone();
     let host = match gate {
         Gate::Busy => {
-            log::info!("Update {version}: not installed while Rainy starts, a component downloads or the Host has ended");
+            log::info!("Update {version}: not installed while Rainy starts, a component downloads, a research call runs or the Host has ended");
             return Installed::Kept(Some(UpdateNotice::Busy));
         }
         Gate::Free => None,
@@ -568,13 +572,13 @@ mod tests {
         assert_eq!(zh("native.updateReady"), "更新已下载：");
         assert_eq!(zh("native.updateRestartDetail"), "重启前会保存草稿并关闭执行环境。选择“稍后”可继续工作，之后通过“检查更新”安装。");
         assert_eq!((zh("native.updateLater"), zh("native.updateInstall")), ("稍后", "重启并安装"));
-        assert_eq!(zh("native.updateBusy"), "请先结束运行中的任务、程序、调试、终端及环境准备，再安装更新。");
+        assert_eq!(zh("native.updateBusy"), "请先结束运行中的任务、程序、调试、终端及环境准备，并等科研流水线的当前步骤结束，再安装更新。");
         assert_eq!(zh("native.checkUpdates"), "检查更新…");
         assert_eq!(en("native.updateTitle"), "Rainy updates");
         assert_eq!(en("native.updateCurrent"), "You are up to date:");
         assert_eq!(en("native.updateReady"), "Update downloaded:");
         assert_eq!((en("native.updateLater"), en("native.updateInstall")), ("Later", "Restart and install"));
-        assert_eq!(en("native.updateBusy"), "Finish running tasks, programs, debugging, terminals, and environment setup before installing the update.");
+        assert_eq!(en("native.updateBusy"), "Finish running tasks, programs, debugging, terminals, and environment setup, and let the research pipeline's current step end, before installing the update.");
         assert_eq!(en("native.checkUpdates"), "Check for updates…");
     }
 

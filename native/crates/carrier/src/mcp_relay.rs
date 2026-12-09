@@ -102,6 +102,44 @@ fn exit_on_stop_event(note: impl Fn(&str) + Send + 'static) {
 #[cfg(not(windows))]
 fn exit_on_stop_event(_note: impl Fn(&str) + Send + 'static) {}
 
+/// Held by every `--rainy-run` call for as long as it runs; the mutex exists while any call holds it.
+pub const RUN_MUTEX: &str = "Local\\RainyAgentRun";
+
+/// Hold [`RUN_MUTEX`] for the life of this process, so Rainy's window does not install an update under the call (setup
+/// would end it through [`STOP_EVENT`]).
+#[cfg(windows)]
+fn hold_run_mutex() {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = RUN_MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: a valid name; the handle is never closed, so the mutex lives as long as this process.
+    unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+#[cfg(not(windows))]
+fn hold_run_mutex() {}
+
+/// Whether a `--rainy-run` call (an autosci step, say) is running in this Windows session.
+#[cfg(windows)]
+pub fn run_in_progress() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    /// SYNCHRONIZE: the least access that opens the mutex.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = RUN_MUTEX.encode_utf16().chain([0]).collect();
+    // SAFETY: a valid name; a handle that opened is closed at once.
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+#[cfg(not(windows))]
+pub fn run_in_progress() -> bool {
+    false
+}
+
 /// Run the Host for one client until either side ends; the exit code for this process.
 pub fn run(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path) -> Result<i32> {
     run_mode(command, events, log, Mode::Mcp)
@@ -149,6 +187,9 @@ pub fn run_mode(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path, 
     };
 
     exit_on_stop_event(note.clone());
+    if mode == Mode::Run {
+        hold_run_mutex();
+    }
     thread::Builder::new().name("mcp-stderr".into()).spawn({
         let note = note.clone();
         move || {
@@ -233,6 +274,14 @@ pub fn run_mode(command: &HostCommand, events: Arc<dyn HostEvents>, log: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_run_mutex_is_seen() {
+        // Only this way round: a real `--rainy-run` elsewhere in the session would make "not running" untrue.
+        hold_run_mutex();
+        assert!(run_in_progress());
+    }
 
     struct Events;
 
