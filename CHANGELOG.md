@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.14 · 2026-12-09
+
+- **Research mode**: the research pipeline no longer has a panel of its own. Type `/research` in the chat composer and the chat area turns into the research pipeline: pick the task folder, the run and the model, start, pause and check, and follow the stage, the spending, the ideas and the log as before; a project that is a research task itself (its folder has a `task.toml`) is picked for you. **Exit** at the top, or switching to another chat, returns to the chat while a running pipeline keeps going. The research pipeline entries in the More menu and the command palette are gone.
+- **Project map removed**: the project tour, the AI footprint and the structure graph are gone, with their entries in the More menu and the command palette. The IDE side pane's **File relations** stays and still lists what the current file imports, what imports it and the packages it uses; the agent's `module_deps` tool works as before.
+- **One-off calls wait out passing failures**: when a model request of `--rainy-run` fails on a dropped connection, a timeout, overload or a rate limit, the call waits about 5, 10 and 20 s (or what the provider asks) and asks again from where it stood, as a chat does, and ends only after three failures in a row; quota and authentication errors still end it at once. Before, the first failure ended the call, so a provider that now and then dropped a TLS handshake paused the research pipeline within seconds.
+
 ## 5.0.13 · 2026-12-08
 
 - **Research pipeline**: a new panel, opened from the title bar's More menu or the command palette. Pick a task folder and Rainy drives the open-source orchestrator [autosci](autosci/README.md) with the models you configured: it reproduces the baseline, proposes and screens ideas, implements and runs the experiments and audits the results. In the panel you can:
