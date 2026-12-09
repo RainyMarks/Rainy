@@ -44,8 +44,20 @@ pub fn serve_if_asked(args: &[OsString]) -> Option<i32> {
     }
 }
 
+/// Set by the research panel for autosci when this Rainy runs with `--user-data-dir`, so that the headless calls autosci
+/// makes use that profile too. Only a headless call reads it, and only without `--user-data-dir` of its own.
+pub const RUN_USER_DATA_ENV: &str = "RAINY_USER_DATA_DIR";
+
 fn serve(mode: Mode) -> Result<i32> {
-    let user_data = boot::user_data_dir()?;
+    let inherited = std::env::var_os(RUN_USER_DATA_ENV).map(PathBuf::from).filter(|path| path.is_absolute());
+    let explicit = rainy_carrier::launch::switch_value(&std::env::args_os().collect::<Vec<_>>(), "--user-data-dir").is_some();
+    let user_data = match inherited {
+        Some(path) if mode == Mode::Run && !explicit => {
+            std::fs::create_dir_all(&path)?;
+            path
+        }
+        _ => boot::user_data_dir()?,
+    };
     let paths = boot::Paths::discover(user_data.clone())?;
     let command = boot::windows_host(&paths)?;
     let events = Arc::new(RelayEvents { user_data: user_data.clone() });

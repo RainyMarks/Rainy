@@ -17,9 +17,10 @@ use crate::ui::motion::OnBounds as _;
 use crate::ui::workbench::WorkbenchHandle;
 use crate::ui::{tr, trf};
 
+pub mod research;
 pub mod swarm;
 
-actions!(rainy, [AgentMode, IdeMode, ToggleMode, ToggleSidebar]);
+actions!(rainy, [AgentMode, IdeMode, ToggleMode, ToggleSidebar, ShowResearch]);
 
 /// The window's layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub enum Tool {
     Changes,
     /// The board and members of the chat's swarm.
     Swarm,
+    /// autosci, the research pipeline: its runs and their progress.
+    Research,
 }
 
 /// The widest the conversation's text gets, in logical pixels; a wider window centres it.

@@ -9,6 +9,7 @@ mod i18n;
 mod launch;
 mod placement;
 mod release;
+mod research;
 mod store;
 mod theme;
 mod ui;

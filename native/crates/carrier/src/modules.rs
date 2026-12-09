@@ -25,7 +25,7 @@ use crate::text::{is_hex, uuid_v4_lossy};
 /// The descriptor, in the resources folder.
 pub const DESCRIPTOR_FILE: &str = "optional-modules.json";
 /// Every module a descriptor may pin.
-pub const IDS: [&str; 6] = ["ide-python", "ide-web", "php", "linux-runtime", "linux-app", "linux-dev-packages"];
+pub const IDS: [&str; 7] = ["ide-python", "ide-web", "php", "autosci", "linux-runtime", "linux-app", "linux-dev-packages"];
 const MARKER: &str = ".rainy-module.json";
 const DOWNLOADS: &str = ".downloads";
 /// JavaScript's `Number.MAX_SAFE_INTEGER`, the largest size the 3.x schema accepts.

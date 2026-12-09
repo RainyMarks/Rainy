@@ -9,8 +9,10 @@ use rainy_carrier::modules::{ModuleError, Modules, Phase, State, Status};
 use super::Store;
 
 /// The modules Settings offers.
-/// The editor's Python tools, its JavaScript and TypeScript tools, and PHP.
-pub const OFFERED: [&str; 3] = ["ide-python", "ide-web", "php"];
+/// The editor's Python tools, its JavaScript and TypeScript tools, PHP, and autosci (the research pipeline).
+pub const OFFERED: [&str; 4] = ["ide-python", "ide-web", "php", AUTOSCI];
+/// The research pipeline (`autosci/` in the repository), run by the research panel.
+pub const AUTOSCI: &str = "autosci";
 
 /// The modules as the settings page shows them.
 pub struct OptionalModules {

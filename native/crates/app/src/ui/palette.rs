@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::store::Store;
 use crate::store::ide::Ide;
-use crate::ui::agent::{AgentMode, IdeMode, Mode, ToggleSidebar};
+use crate::ui::agent::{AgentMode, IdeMode, Mode, ShowResearch, ToggleSidebar};
 use crate::ui::ide::{
     AttachFolder, CheckUpdates, CompareWithSaved, ExportHtml, ExportPdf, FindReferences, FocusEditor, FormatDocument, GitRefresh, GoToLine, MarkdownFocus,
     MarkdownSource, MarkdownTypewriter, RenameSymbol, SaveAll, SearchHistory, SendSelection, ShowOutline, ShowProblems, ToggleAgent, ToggleFiles,
@@ -189,6 +189,7 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         entry("catView", tr(cx, "ide.ideFocusEditor"), "", editing, action(FocusEditor)),
         entry("catView", tr(cx, "app.cmdProblems"), "", workspace, action(ShowProblems)),
         entry("catView", tr(cx, "app.cmdMap"), "", workspace, action(ShowMap)),
+        entry("catView", tr(cx, "research.title"), "", true, action(ShowResearch)),
         entry("catRun", tr(cx, "app.cmdRunFile"), "Ctrl+F5", editing, action(RunFile)),
         entry("catRun", tr(cx, "app.cmdDebugFile"), "F5", editing && !php, action(DebugFile)),
         entry("catRun", tr(cx, "ide.ideStop"), "Shift+F5", workspace, action(StopRun)),

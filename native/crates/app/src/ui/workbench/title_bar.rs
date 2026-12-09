@@ -8,7 +8,7 @@ use gpui_kit::*;
 use rainy_carrier::{ConnectionState, ExecutionTarget};
 
 use crate::store::{Phase, SshAutoReconnect};
-use crate::ui::agent::{self, Fit, IdeMode, Mode, ToggleSidebar, Tool};
+use crate::ui::agent::{self, Fit, IdeMode, Mode, ShowResearch, ToggleSidebar, Tool};
 use crate::ui::history::ChatActions;
 use crate::ui::ide::{NewChat, OpenSettings, ShowMap, quick_open};
 use crate::ui::settings::Section;
@@ -186,6 +186,7 @@ impl Workbench {
         let more = Button::new("agent-more").ghost().small().icon(IconName::Ellipsis).tooltip(tr(cx, "agent.more")).dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, cx| {
             menu.item(PopupMenuItem::new(tr(cx, "agent.openInIde")).on_click(|_, window, cx| window.dispatch_action(Box::new(IdeMode), cx)))
                 .item(PopupMenuItem::new(tr(cx, "native.projectMap")).on_click(|_, window, cx| window.dispatch_action(Box::new(ShowMap), cx)))
+                .item(PopupMenuItem::new(tr(cx, "research.title")).on_click(|_, window, cx| window.dispatch_action(Box::new(ShowResearch), cx)))
                 .separator()
                 .item(PopupMenuItem::new(tr(cx, "app.settings")).on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)))
         });

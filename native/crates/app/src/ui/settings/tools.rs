@@ -98,6 +98,7 @@ impl ToolsPage {
         let (name, hint) = match id {
             "ide-python" => ("settings.moduleIdePython", "settings.moduleIdePythonHint"),
             "ide-web" => ("settings.moduleIdeWeb", "settings.moduleIdeWebHint"),
+            "autosci" => ("settings.moduleAutosci", "settings.moduleAutosciHint"),
             _ => ("settings.modulePhp", "settings.modulePhpHint"),
         };
         let active = running && state.module.as_deref() == Some(status.id.as_str());

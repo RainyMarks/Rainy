@@ -56,9 +56,9 @@ try {
     $stageScript = Resolve-WslPath (Join-Path $PSScriptRoot 'stage-linux.py')
     $runtimeDir = Resolve-WslPath (Join-Path $rainyApp 'runtime')
     & wsl.exe -d $Distribution --exec python3 $stageScript --output $runtimeDir; Check-Exit
-    # The editor's Windows tools, PHP, the Linux runtime (base and application layer) and the offline Ubuntu packages ship as downloadable components; their pieces go to the resources release.
+    # The editor's Windows tools, PHP, autosci, the Linux runtime (base and application layer) and the offline Ubuntu packages ship as downloadable components; their pieces go to the resources release.
     $rainyPieces = Join-Path $rainyApp "release/resources-$rainyVersion"
-    foreach ($rainyModule in @('ide-python', 'ide-web', 'php', 'linux-runtime', 'linux-app', 'linux-dev-packages')) {
+    foreach ($rainyModule in @('ide-python', 'ide-web', 'php', 'autosci', 'linux-runtime', 'linux-app', 'linux-dev-packages')) {
         $moduleDir = Join-Path $rainyPieces $rainyModule
         if (Test-Path -LiteralPath $moduleDir) { Remove-Item -LiteralPath $moduleDir -Recurse -Force }
     }
