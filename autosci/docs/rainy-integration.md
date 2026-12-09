@@ -125,7 +125,7 @@ total_tokens = 2e8
 
 请求被拒（坏请求、未知模型、schema 不合格等）时只有前 10 个字段，`stopReason` 为 `error`，`warnings` 为空数组。
 
-退出码：只要写出了响应 JSON 就以 0 退出，失败原因看 `stopReason` 和 `error`；非 0 只表示连响应都没写出来。超时由 Rainy 按 `maxMinutes` 处理；Rainy 用作业对象保证退出时后台子进程一起结束。autosci 这边另设 `maxMinutes` 加 2 分钟的硬超时作兜底。
+退出码：只要写出了响应 JSON 就以 0 退出，失败原因看 `stopReason` 和 `error`；非 0 只表示连响应都没写出来。反过来不成立：安装程序结束正在跑的调用时，没有响应，退出码却是 0。所以 autosci 以有没有响应 JSON 为准，没有就算这次调用失败并重试。5.0.13 起，每个 `--rainy-run` 进程运行期间持有命名互斥量 `Local\RainyAgentRun`，有调用在跑时 Rainy 里的“重启并安装”会被拒绝；用户手动运行安装包时，正在跑的调用仍会被结束。超时由 Rainy 按 `maxMinutes` 处理；Rainy 用作业对象保证退出时后台子进程一起结束。autosci 这边另设 `maxMinutes` 加 2 分钟的硬超时作兜底。
 
 autosci 的判定：退出码非 0、没有响应 JSON、`error` 非空、`stopReason` 为 `error`/`timeout`/`budget`/`steps`/`cancelled`，或给了 schema 但 `result` 不是对象，都算这次调用失败；失败会按配置重试（默认 2 次），每次重试前先看有没有暂停请求，有就以 `paused_user` 结束；重试完仍失败则整次运行以 `paused_error` 暂停，重跑即续。`warnings` 不算失败：每次调用的提醒都记进 `ledger.jsonl` 和 `call_end` 事件，`run.log` 里同一条提醒只写第一次。
 

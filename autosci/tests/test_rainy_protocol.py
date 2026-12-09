@@ -104,6 +104,10 @@ class RainyProtocolTest(unittest.TestCase):
         self.assertTrue(res.is_error)
         self.assertIn("crash", res.text)
         self.assertEqual((res.session_id, res.transcript), ("s9", "C:/t/s9.jsonl"))   # 没有响应时从进度行找
+        with mock.patch.object(RainyRun, "_invoke", return_value=proc(None, code=0)):   # 被安装程序结束：退出码 0、没有结果行
+            res = r.run(call())
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.text, "Rainy 退出却没有写出结果（退出码 0）")
         refused = {"version": 1, "result": None, "text": "", "usage": {}, "costUsd": None, "sessionId": "",
                    "transcriptPath": None, "stopReason": "error", "error": "schema: /x: `anyOf` is not supported",
                    "warnings": []}

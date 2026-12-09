@@ -263,6 +263,10 @@ class RainyRun:
                   or (call.schema is not None and not isinstance(out, dict)))
         if data.get("error"):
             text = str(data["error"])
+        elif not data:
+            # 例如 Rainy 安装更新时结束了正在跑的调用：没有响应，退出码可能是 0。按失败重试
+            text = (f"Rainy 退出却没有写出结果（退出码 {proc.returncode}）"
+                    + (f"：{proc.stderr[-2000:]}" if proc.stderr.strip() else ""))
         elif is_err and stop:
             text = f"stopReason={stop}" + (f"：{data['text']}" if data.get("text") else "")
         else:
