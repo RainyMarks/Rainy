@@ -26,7 +26,7 @@ use crate::store::language::{LanguageServers, ServerPhase};
 use crate::store::update::UpdatePhase;
 use crate::store::{Phase, SshAutoReconnect, Store, StoreEvent};
 use crate::theme;
-use crate::ui::agent::{self, AgentMode, Fit, IdeMode, Mode, ShowResearch, ToggleMode, ToggleSidebar, Tool};
+use crate::ui::agent::{self, AgentMode, Fit, IdeMode, Mode, ToggleMode, ToggleSidebar, Tool};
 use crate::ui::chat::ChatPane;
 use crate::ui::history::HistoryPanel;
 use crate::ui::ide::cursor_status::CursorStatus;
@@ -41,7 +41,7 @@ use crate::ui::ide::terminal_panel::{BottomTab, TerminalPanel};
 use crate::ui::ide::{
     AttachFolder, CheckUpdates, CloseFile, CommandPalette, CompareWithSaved, DebugFile, ExportHtml, ExportPdf, FindInFiles, FindReferences, FocusEditor,
     FormatDocument, GitRefresh, GoToLine, MarkdownFocus, MarkdownSource, MarkdownTypewriter, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings,
-    QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer, ShowMap,
+    QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer,
     ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleFiles, ToggleTerminal,
     choose_folder, editor_commands, quick_open, run_dialog,
 };
@@ -161,7 +161,6 @@ pub struct Workbench {
     outline: Entity<OutlineView>,
     relations: Entity<RelationsView>,
     swarm: Entity<agent::swarm::SwarmView>,
-    research: Entity<agent::research::ResearchView>,
     metrics: Entity<MetricsView>,
     tunnels: Entity<TunnelsView>,
     /// The swarm of the selected chat at the last look, so a chat that just became a coordinator opens its board.
@@ -225,7 +224,6 @@ impl Workbench {
         let outline = cx.new(|cx| OutlineView::new(ide.clone(), editor.clone(), cx));
         let relations = cx.new(|cx| RelationsView::new(ide.clone(), cx));
         let swarm = cx.new(|cx| agent::swarm::SwarmView::new(store.clone(), cx));
-        let research = cx.new(|cx| agent::research::ResearchView::new(store.clone(), cx));
         let metrics = cx.new(|cx| MetricsView::new(store.clone(), ide.clone(), window, cx));
         let tunnels = cx.new(|cx| TunnelsView::new(store.clone(), window, cx));
 
@@ -456,7 +454,6 @@ impl Workbench {
             outline,
             relations,
             swarm,
-            research,
             metrics,
             tunnels,
             selected_swarm: None,
@@ -525,9 +522,6 @@ impl Workbench {
         let terminals_shown = (ide_mode && self.bottom_visible && self.ide.read(cx).workspace.is_some())
             || (!ide_mode && self.tool == Some(Tool::Terminal));
         self.terminals.update(cx, |terminals, cx| terminals.set_panel_visible(terminals_shown, cx));
-
-        let research_shown = !ide_mode && self.tool == Some(Tool::Research);
-        self.research.update(cx, |research, cx| research.set_visible(research_shown, cx));
 
         // Metrics live in IDE mode's status bar; pause 5s polling when Agent mode hides the status bar.
         self.metrics.update(cx, |metrics, cx| metrics.set_visible(ide_mode, cx));
@@ -813,12 +807,6 @@ impl Render for Workbench {
             .key_context("Workbench")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &AgentMode, window, cx| this.set_mode(Mode::Agent, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowResearch, window, cx| {
-                if !this.agent() {
-                    this.set_mode(Mode::Agent, window, cx);
-                }
-                this.show_tool(Tool::Research, cx);
-            }))
             .on_action(cx.listener(|this, _: &IdeMode, window, cx| this.set_mode(Mode::Ide, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleMode, window, cx| {
                 let next = if this.agent() { Mode::Ide } else { Mode::Agent };
@@ -858,10 +846,6 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(Section::General, window, cx)))
             .on_action(cx.listener(|this, _: &OpenRuntimeSettings, window, cx| this.open_settings(Section::Runtime, window, cx)))
             .on_action(|_: &CommandPalette, window, cx| crate::ui::palette::open(window, cx))
-            .on_action(cx.listener(|this, _: &ShowMap, window, cx| {
-                this.show_tool(Tool::Files, cx);
-                this.editor.update(cx, |editor, cx| editor.toggle_map(window, cx));
-            }))
             .on_action(cx.listener(|this, _: &ShowChat, window, cx| {
                 if this.agent() {
                     this.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
@@ -932,7 +916,6 @@ impl Render for Workbench {
                 this.agent_visible = false;
                 this.bottom_visible = false;
                 this.sync_panel_visibility(Some(window), cx);
-                this.editor.update(cx, |editor, cx| editor.hide_map(cx));
                 if let Some((_, editor)) = editor_commands::active_editor(cx) {
                     editor.update(cx, |state, cx| state.focus(window, cx));
                 }

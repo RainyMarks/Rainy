@@ -171,10 +171,6 @@ pub enum PageRequest {
     OpenUrl(String),
     OpenFile { path: String, root: Option<String>, line: Option<u64> },
     Call { id: u64, name: String, params: Value },
-    /// The project map opens a file by its editor key, at a 1-based line when it names one.
-    OpenKey { key: String, line: Option<u64> },
-    /// The project map asks the chat something.
-    Ask(String),
     /// The heading at the top of the rich editor, in outline order; -1 above the first.
     Outline(i64),
     /// Something to tell the user, such as where an export went.
@@ -208,8 +204,6 @@ pub fn parse_message(text: &str) -> Option<PageRequest> {
             line: value["line"].as_u64(),
         },
         "request" => PageRequest::Call { id: value["id"].as_u64()?, name: value["name"].as_str()?.to_owned(), params: value["params"].clone() },
-        "open-key" => PageRequest::OpenKey { key: value["key"].as_str()?.to_owned(), line: value["line"].as_u64().filter(|line| *line > 0) },
-        "ask" => PageRequest::Ask(value["text"].as_str()?.to_owned()),
         "outline" => PageRequest::Outline(value["index"].as_i64()?),
         "notice" => PageRequest::Notice { error: value["tone"] == "error", text: value["text"].as_str()?.to_owned() },
         "attach" => {
@@ -234,16 +228,6 @@ pub fn parse_message(text: &str) -> Option<PageRequest> {
 /// The script that hands the page the file's current text.
 pub fn set_text_script(text: &str, version: &str) -> String {
     format!("window.__rainyViewer && window.__rainyViewer.setText({}, {})", json!(text), json!(version))
-}
-
-/// The address of the project map page.
-pub fn map_url(launch: &str, workspace_id: &str) -> String {
-    format!("{launch}&next={}", encode(&format!("/?view=map&workspace={}", encode(workspace_id))))
-}
-
-/// The script that tells the map page which chat's changes to mark.
-pub fn set_session_script(session: Option<&str>) -> String {
-    format!("window.__rainyViewer && window.__rainyViewer.setSession({})", json!(session))
 }
 
 /// The script that scrolls the rich editor to a heading.

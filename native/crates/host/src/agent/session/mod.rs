@@ -88,7 +88,7 @@ pub struct Services {
     pub languages: Option<Arc<crate::ide::language::Languages>>,
     /// IDE formatter tools (used by `PostEdit` built-in `format` hooks).
     pub ide_tools: Option<crate::ide::tools::Tools>,
-    /// Shared ProjectMap index (used by `module_deps`).
+    /// Shared import index of the projects (used by `module_deps`).
     pub maps: Arc<crate::map::ProjectMaps>,
     /// External CLI agent harness (`codex app-server --stdio`, `agy acp`, custom ACP).
     pub external: Arc<ExternalManager>,
@@ -969,7 +969,7 @@ mod tests {
         let activity = Arc::new(Activity::default());
         let rpc = Arc::new(RpcHub::default());
         let runtime = Runtime::new(env.clone(), projects.clone(), registry.clone(), activity.clone()).unwrap();
-        let maps = Arc::new(crate::map::ProjectMaps::new(projects.clone(), root.join("maps")));
+        let maps = Arc::new(crate::map::ProjectMaps::new(projects.clone()));
         let memory = ProjectMemory::new(super::super::memory::Deps {
             root: root.join("memory"),
             target: "test".into(),

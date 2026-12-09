@@ -107,7 +107,7 @@ struct DepsParams {
     file_path: Option<String>,
 }
 
-/// Queries ProjectMap import dependencies for one file or directory prefix.
+/// Queries the project's import index for the dependencies for one file or directory prefix.
 pub struct ModuleDeps {
     context: ToolContext,
     maps: Arc<ProjectMaps>,
@@ -118,7 +118,7 @@ impl ModuleDeps {
     pub fn new(context: ToolContext, maps: Arc<ProjectMaps>) -> Self {
         let spec = spec(
             DEPS_NAME,
-            "Inspect module dependencies using the Host's ProjectMap index: what internal files a file or directory imports, what files import it, and which external packages it uses.",
+            "Inspect module dependencies using the Host's import index of the project: what internal files a file or directory imports, what files import it, and which external packages it uses.",
             json!({
                 "type": "object",
                 "properties": {
@@ -206,7 +206,7 @@ mod tests {
         assert!(text.contains("App") && text.contains("run"), "unexpected outline: {text}");
 
         let projects = Arc::new(crate::projects::Projects::load(dir.path().join(".proj.json")).unwrap());
-        let maps = Arc::new(ProjectMaps::new(projects, dir.path().join(".maps")));
+        let maps = Arc::new(ProjectMaps::new(projects));
         let deps = ModuleDeps::new(ctx, maps);
         let out = deps.execute("c2".into(), json!({ "path": "src/main.ts" }), CancellationToken::new(), super::super::no_updates()).await.unwrap();
         let [rainy_protocol::chat::ResultContent::Text { text }] = out.content.as_slice() else { panic!() };

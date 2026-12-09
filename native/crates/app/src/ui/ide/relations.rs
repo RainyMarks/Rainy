@@ -1,5 +1,5 @@
 //! The file relations in the side pane: for the file open in the editor, the project files it imports and that import
-//! it, the packages it uses, the AI's line on its part of the project and what the tour says about it (`map.relations`).
+//! it and the packages it uses (`map.relations`).
 //! Clicking a file opens it, and the pane follows to that file.
 
 use gpui_kit::component::button::Button;
@@ -21,19 +21,6 @@ struct Linked {
     lines: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-struct Area {
-    path: String,
-    text: String,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-struct Mention {
-    text: String,
-    #[serde(default)]
-    line: Option<u64>,
-}
-
 /// What the Host knows about one file.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -47,10 +34,6 @@ struct Relations {
     imported_by: Vec<Linked>,
     #[serde(default)]
     packages: Vec<String>,
-    #[serde(default)]
-    area: Option<Area>,
-    #[serde(default)]
-    mentions: Vec<Mention>,
 }
 
 enum State {
@@ -76,8 +59,8 @@ pub struct RelationsView {
 
 impl RelationsView {
     pub fn new(ide: Entity<Ide>, cx: &mut Context<Self>) -> Self {
-        // Read again whenever a tab is chosen or a file saved: the file may import others now, and a tour written
-        // meanwhile (often what sent the user to this file) says more about it. The Host reuses a recent scan.
+        // Read again whenever a tab is chosen or a file saved: the file may import others now. The Host reuses a recent
+        // scan.
         let subscriptions = vec![cx.subscribe(&ide, |this, _, event: &IdeEvent, cx| {
             if matches!(event, IdeEvent::ActiveChanged | IdeEvent::WorkspaceChanged | IdeEvent::Saved) {
                 this.subject = None;
@@ -123,11 +106,8 @@ impl RelationsView {
         .detach();
     }
 
-    fn open(&self, path: String, line: Option<u64>, window: &mut Window, cx: &mut App) {
-        self.ide.update(cx, |ide, cx| match line {
-            Some(line) => ide.reveal(path, (line as u32).saturating_sub(1), 0, window, cx),
-            None => ide.open(path, true, window, cx),
-        });
+    fn open(&self, path: String, window: &mut Window, cx: &mut App) {
+        self.ide.update(cx, |ide, cx| ide.open(path, true, window, cx));
     }
 
     fn file_list(&self, id: &'static str, files: &[Linked], cx: &mut Context<Self>) -> AnyElement {
@@ -155,7 +135,7 @@ impl RelationsView {
                     .child(div().flex_none().text_color(theme.link).child(name))
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(folder))
                     .when(file.lines > 0, |this| this.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(file.lines.to_string())))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(path.clone(), None, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(path.clone(), window, cx)))
             }))
             .into_any_element()
     }
@@ -187,7 +167,6 @@ impl Render for RelationsView {
             div().px_3().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child(tr(cx, key))
         };
         let ask_path = path.clone();
-        let no_tour = relations.area.is_none() && relations.mentions.is_empty();
         v_flex()
             .id("relations")
             .size_full()
@@ -205,38 +184,6 @@ impl Render for RelationsView {
                         trf(cx, "ide.ideRelationsLines", &[("lines", &relations.lines)])
                     ))),
             )
-            .when_some(relations.area.clone(), |this, area| {
-                this.child(
-                    v_flex()
-                        .mx_3()
-                        .mt_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .text_sm()
-                        .child(area.text.replace('`', ""))
-                        .when(area.path != path, |this| this.child(div().text_xs().text_color(theme.muted_foreground).child(format!("{}/", area.path)))),
-                )
-            })
-            .when(!relations.mentions.is_empty(), |this| {
-                let mentions = relations.mentions.clone();
-                this.child(heading("ide.ideRelationsMentions", cx)).children(mentions.into_iter().enumerate().map(|(index, mention)| {
-                    let (path, line) = (path.clone(), mention.line);
-                    div()
-                        .id(("mention", index))
-                        .px_3()
-                        .py_0p5()
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.list_hover))
-                        .child(match line {
-                            Some(line) => format!("{} · L{line}", mention.text.replace('`', "")),
-                            None => mention.text.replace('`', ""),
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| this.open(path.clone(), line, window, cx)))
-                }))
-            })
             .child(heading("ide.ideRelationsImports", cx))
             .child(self.file_list("import", &relations.imports, cx))
             .child(heading("ide.ideRelationsImportedBy", cx))
@@ -253,7 +200,6 @@ impl Render for RelationsView {
                     crate::ui::ask_ai(trf(cx, "ide.ideRelationsAskText", &[("path", &ask_path)]).to_string(), window, cx);
                 })),
             )
-            .when(no_tour, |this| this.child(div().px_3().pt_3().text_xs().text_color(theme.muted_foreground).child(tr(cx, "ide.ideRelationsNoTour"))))
             .into_any_element()
     }
 }

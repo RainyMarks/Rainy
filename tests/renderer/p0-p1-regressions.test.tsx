@@ -5,9 +5,6 @@ import { createRoot, type Root } from 'react-dom/client'
 import * as XLSX from 'xlsx'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectiveAccent, normalizeAccent, normalizeColorScheme } from '../../src/shared/appearance.ts'
-import type { IdeWorkspace, WorkspaceId } from '../../src/shared/ide-files-protocol.ts'
-import type { FootprintTurn } from '../../src/shared/map-protocol.ts'
-import type { HostMethod, SessionId } from '../../src/shared/rpc.ts'
 import { ByteSource } from '../../src/renderer/ide/viewers/byte-source.ts'
 import { sanitizeDocxDom, sanitizeDocxStyles } from '../../src/renderer/ide/viewers/docx-sanitize.ts'
 import { markdownImageTarget } from '../../src/renderer/ide/viewers/markdown-assets.ts'
@@ -19,8 +16,6 @@ import { expandRowSpanWindow } from '../../src/renderer/ide/viewers/SheetViewer.
 import { PdfViewer } from '../../src/renderer/ide/viewers/PdfViewer.tsx'
 import { remarkReferences } from '../../src/renderer/ide/viewers/rich-syntax.ts'
 import { MAX_SHEET_COLUMNS, MAX_SHEET_ROWS, parseWorkbookRaw } from '../../src/renderer/ide/viewers/sheet-format.ts'
-import { FootprintView } from '../../src/renderer/map/Footprint.tsx'
-import { mapMessages } from '../../src/renderer/map/messages.ts'
 import { resolveOfficePdfResponse } from '../../src/renderer/viewer/ViewerApp.tsx'
 import { host } from './ide-host-mock.ts'
 
@@ -272,7 +267,7 @@ describe('P0: Markdown export image MIME guard, deduplication, locale and local 
   })
 })
 
-describe('P1: appearance normalization, outline, assets, merge, references, ByteSource, PdfViewer, Footprint, OfficeLock', () => {
+describe('P1: appearance normalization, outline, assets, merge, references, ByteSource, PdfViewer, OfficeLock', () => {
   it('normalizes legacy "neutral" and unknown schemes/accents so data-accent is never undefined', () => {
     expect(normalizeColorScheme('neutral')).toBe('graphite')
     expect(normalizeColorScheme('unknown')).toBe('graphite')
@@ -345,29 +340,6 @@ describe('P1: appearance normalization, outline, assets, merge, references, Byte
     expect(getPage).not.toHaveBeenCalled()
     expect(container.querySelector('[data-page]')).toBeNull()
     expect(container.textContent).toContain('0 / 0')
-  })
-
-  it('filters deleted and outside-project paths from FootprintView changed-file buttons', async () => {
-    const workspace: IdeWorkspace = { workspaceId: 'w1' as WorkspaceId, path: 'C:\\repo', title: 'repo' }
-    const turns: FootprintTurn[] = [{
-      id: 'turn-1',
-      ts: 1000,
-      text: 'update files',
-      steps: [
-        { action: 'edit', path: 'C:\\repo\\src\\ok.ts', label: 'src/ok.ts', ok: true },
-        { action: 'delete', path: 'C:\\repo\\src\\gone.ts', label: 'src/gone.ts', ok: true },
-        { action: 'create', path: 'C:\\outside\\leak.txt', label: 'C:\\outside\\leak.txt', ok: true },
-      ],
-    }]
-    host.call.mockImplementation((method: HostMethod) => method === 'map.footprint' ? Promise.resolve({ turns }) : Promise.resolve([]))
-    const opened: string[] = []
-    const container = mount(
-      <FootprintView workspace={workspace} sessionId={'s1' as SessionId} onOpenFile={(key) => { opened.push(key) }} t={mapMessages.t} />,
-    )
-    await waitFor(() => container.querySelector('[data-map-footprint] article') !== null)
-    const changedSection = container.querySelector('article section:first-of-type')!
-    const buttons = [...changedSection.querySelectorAll('button')].map(btn => btn.textContent)
-    expect(buttons).toEqual(['src/ok.ts'])
   })
 
   it('displays load error in OfficeLockViewer when fetching lock file fails', async () => {

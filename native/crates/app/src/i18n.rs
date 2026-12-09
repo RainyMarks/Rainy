@@ -34,8 +34,6 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("native.hostStopped", "执行后端已停止", "The execution backend stopped."),
     ("native.switchTarget", "切换执行环境", "Switch execution environment"),
     ("native.aiEditReview", "新代码已放进编辑器（绿色底色）。可以接受、拒绝，或改写要求后按 Enter 重新生成。", "The new code is in the editor, tinted green. Accept it, reject it, or change the request and press Enter to generate again."),
-    ("native.closeMap", "关闭项目地图", "Close the project map"),
-    ("native.projectMap", "项目地图", "Project map"),
     ("native.noFormatter", "这个文件没有可用的格式化程序", "No formatter is available for this file"),
     ("native.noReferences", "没有找到引用", "No references found"),
     ("native.unsavedRoot", "先保存或关闭这个文件夹里有改动的文件，再把它移出项目", "Save or close the modified files in this folder before removing it from the project"),

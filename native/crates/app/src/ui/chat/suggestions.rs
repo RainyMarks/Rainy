@@ -217,7 +217,7 @@ impl ChatPane {
         }
     }
 
-    /// `/compact` and `/new`; `/swarm` alone asks for its goal.
+    /// `/compact`, `/new` and `/research` (research mode); `/swarm` alone asks for its goal.
     pub(super) fn run_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if crate::ui::composer::takes_text(name) {
             let text = format!("/{name} ");
@@ -240,6 +240,7 @@ impl ChatPane {
                     report_outcome(self.store.read(cx).call("chat.compact", json!({ "sessionId": session })), window, cx);
                 }
             }
+            "research" => self.set_research(true, cx),
             _ => self.store.update(cx, |store, cx| store.select(None, cx)),
         }
         cx.notify();

@@ -21,7 +21,6 @@
    "cmdGitCommit": "提交更改",
    "cmdGitRefresh": "刷新 Git 状态",
    "cmdProblems": "显示问题",
-   "cmdMap": "打开项目地图",
    "cmdNewChat": "新对话",
    "cmdHistory": "对话历史",
    "cmdToggleSuggest": "开启或关闭 AI 补全",
@@ -63,7 +62,6 @@
    "cmdGitCommit": "Commit changes",
    "cmdGitRefresh": "Refresh Git status",
    "cmdProblems": "Show problems",
-   "cmdMap": "Open project map",
    "cmdNewChat": "New chat",
    "cmdHistory": "Chat history",
    "cmdToggleSuggest": "Turn AI suggestions on or off",
@@ -268,6 +266,7 @@
    "showDetails": "详情",
    "clipboardImage": "剪贴板中的图片",
    "commandSwarm": "组建 Swarm：协调者拆分大任务，交给多个成员并行完成",
+   "commandResearch": "科研模式：用 autosci 在任务文件夹上跑全自动科研流水线",
    "new": "新",
    "orchestrate": "编排模式",
    "orchestrateOff": "关",
@@ -472,6 +471,7 @@
    "showDetails": "Details",
    "clipboardImage": "Pasted image",
    "commandSwarm": "Start a swarm: a coordinator splits a large task among parallel workers",
+   "commandResearch": "Research mode: run the autosci research pipeline on a task folder",
    "new": "New",
    "orchestrate": "Orchestrator",
    "orchestrateOff": "Off",
@@ -726,9 +726,7 @@
    "ideRelationsImports": "它引用了",
    "ideRelationsImportedBy": "引用它的",
    "ideRelationsPackages": "外部依赖包",
-   "ideRelationsMentions": "导览里提到",
    "ideRelationsNone": "无",
-   "ideRelationsNoTour": "在项目地图里生成导览后，这里还会显示 AI 对这部分的说明。",
    "ideRelationsAsk": "让 AI 讲解这个文件",
    "ideRelationsAskText": "请讲解 `{path}`：它负责什么、主要的函数或类、谁调用它、它又依赖谁，以及改它时要注意什么。"
   },
@@ -884,9 +882,7 @@
    "ideRelationsImports": "Imports",
    "ideRelationsImportedBy": "Imported by",
    "ideRelationsPackages": "Packages",
-   "ideRelationsMentions": "In the tour",
    "ideRelationsNone": "None",
-   "ideRelationsNoTour": "Write the tour in the project map to also see what the AI says about this part here.",
    "ideRelationsAsk": "Ask the AI about this file",
    "ideRelationsAskText": "Explain `{path}`: what it is responsible for, its main functions or classes, who calls it, what it depends on, and what to watch for when changing it."
   }
@@ -2552,6 +2548,9 @@
  "research": {
   "zh": {
    "title": "科研流水线",
+   "mode": "科研模式",
+   "exit": "退出",
+   "exitHint": "退出科研模式，回到对话；运行中的科研流程不受影响",
    "lead": "全自动科研（autosci）：给它一个科学问题和现有最好方法的代码，它复现基线、提出并验证新想法、做消融、写论文、模拟审稿，用的是你在 Rainy 里配好的模型。下载后在这里选任务文件夹、开始和暂停，进度随时可看；关掉 Rainy 研究也会继续。",
    "notOffered": "这个版本不提供全自动科研组件。",
    "noTask": "选择任务文件夹",
@@ -2609,6 +2608,9 @@
   },
   "en": {
    "title": "Research pipeline",
+   "mode": "Research mode",
+   "exit": "Exit",
+   "exitHint": "Leave research mode and return to the chat; a running pipeline keeps going",
    "lead": "autosci, automated research: give it a scientific question and the code of the best current method, and it reproduces the baseline, proposes and tests new ideas, runs ablations, writes the paper and simulates peer review, with the models you set up in Rainy. Once downloaded, pick a task folder here, start and pause runs and follow their progress; research keeps going when Rainy closes.",
    "notOffered": "This version does not offer the research pipeline.",
    "noTask": "Choose a task folder",

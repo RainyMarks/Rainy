@@ -529,7 +529,6 @@ impl Workbench {
             Tool::Terminal => (Icon::new(IconName::SquareTerminal), "agent.toolTerminal"),
             Tool::Changes => (Icon::new(gpui_kit::assets::IconName::GitCompare), "agent.toolChanges"),
             Tool::Swarm => (Icon::new(gpui_kit::assets::IconName::Users), "agent.toolSwarm"),
-            Tool::Research => (Icon::new(gpui_kit::assets::IconName::BookOpen), "research.title"),
         };
         let left = self.layout.panel_left;
         let ide = self.ide.read(cx);
@@ -579,7 +578,6 @@ impl Workbench {
             Tool::Terminal => self.terminals.clone().into_any_element(),
             Tool::Changes => self.chat.read(cx).changes().into_any_element(),
             Tool::Swarm => self.swarm.clone().into_any_element(),
-            Tool::Research => self.research.clone().into_any_element(),
         };
         v_flex()
             .size_full()

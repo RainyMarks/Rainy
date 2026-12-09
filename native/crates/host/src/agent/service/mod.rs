@@ -36,7 +36,6 @@ use crate::Host;
 use crate::error::{HostError, HostResult};
 use crate::git::Git;
 use crate::locale::l;
-use crate::map::ProjectMaps;
 use crate::network::{PASSWORD_MASK, proxy_url};
 use crate::rpc;
 use crate::settings::{McpServerConfig, ProxySettings};
@@ -76,7 +75,6 @@ pub struct Agent {
     pub(super) opening: tokio::sync::Mutex<()>,
     pub(super) inline: InlineAssist,
     pub(super) git: Git,
-    pub(super) maps: Arc<ProjectMaps>,
     /// The folder Settings → Skills last showed, for the status sent when an MCP server changes.
     pub(super) extensions_cwd: Mutex<Option<String>>,
     /// What swarms act on chats through; the hub holds it weakly.
@@ -142,7 +140,6 @@ impl Agent {
         let agent = Arc::new(Agent {
             inline: InlineAssist::new(models.clone(), host.settings.clone(), move |request_id, text| rpc.emit("inline.progress", json!({ "requestId": request_id, "text": text }))),
             git: Git::new(host.projects.clone(), host.runtime.clone()),
-            maps: host.maps.clone(),
             services,
             sessions: Arc::default(),
             opening: tokio::sync::Mutex::new(()),

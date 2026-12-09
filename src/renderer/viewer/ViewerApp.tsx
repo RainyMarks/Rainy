@@ -25,7 +25,6 @@ const OfficeViewer = lazy(async () => ({ default: (await import('../ide/viewers/
 const ShortcutViewer = lazy(async () => ({ default: (await import('../ide/viewers/OfficeViewers.tsx')).ShortcutViewer }))
 const OfficeLockPane = lazy(async () => ({ default: (await import('./OfficeLockPane.tsx')).OfficeLockPane }))
 const MarkdownPane = lazy(async () => ({ default: (await import('./MarkdownPane.tsx')).MarkdownPane }))
-const MapPane = lazy(async () => ({ default: (await import('./MapPane.tsx')).MapPane }))
 
 /** What the page tells the workbench. */
 type Message =
@@ -35,8 +34,6 @@ type Message =
   | { type: 'open-url'; url: string }
   | { type: 'open-file'; path: string; rootId?: string | undefined; line?: number | undefined }
   | { type: 'request'; id: number; name: string; params: unknown }
-  | { type: 'open-key'; key: string; line?: number | undefined }
-  | { type: 'ask'; text: string }
   | { type: 'outline'; index: number }
   | { type: 'notice'; tone: 'success' | 'error'; text: string }
   | ({ type: 'attach' } & ImageAttachment)
@@ -57,8 +54,6 @@ declare global {
     __rainyViewer?: {
       setText(text: string, version: string | null): void
       resolve(id: number, result: unknown): void
-      /** The chat shown beside the project map, whose changes the map marks. */
-      setSession(sessionId: string | null): void
       /** Scroll the rich editor to a heading, in the order the outline lists them. */
       revealHeading(index: number): void
       /** Save the Markdown document as a PDF or a self-contained HTML page. */
@@ -105,8 +100,6 @@ function request(name: string, params: unknown): Promise<unknown> {
 
 let receiveText: ((text: string, version: string | null) => void) | undefined
 let latestText: { text: string; version: string | null } | undefined
-let receiveSession: ((sessionId: string | null) => void) | undefined
-let latestSession: string | null = null
 /** Prevents React StrictMode double-mount from posting duplicate `ready` signals for the same view. */
 let readyPostedKey: string | undefined
 /** The Markdown document this page shows, for exporting it. */
@@ -121,10 +114,6 @@ function postReadyOnce(key: string): void {
 }
 
 window.__rainyViewer = {
-  setSession(sessionId) {
-    latestSession = sessionId
-    receiveSession?.(sessionId)
-  },
   setText(text, version) {
     latestText = { text, version }
     receiveText?.(text, version)
@@ -328,21 +317,6 @@ function SvgView({ url, name, bytes }: { url: string; name: string; bytes: numbe
   </Suspense>
 }
 
-/** The project map of a workspace, as the 3.x workbench shows it in its center. */
-function MapView({ workspaceId }: { workspaceId: WorkspaceId }): JSX.Element {
-  const [sessionId, setSessionId] = useState(latestSession)
-  useEffect(() => {
-    receiveSession = setSessionId
-    if (latestSession !== null) setSessionId(latestSession)
-    return () => { receiveSession = undefined }
-  }, [])
-  return <Suspense fallback={null}>
-    <MapPane workspaceId={workspaceId} sessionId={sessionId}
-      openFile={(key, line) => { post({ type: 'open-key', key, line }) }}
-      ask={(text) => { post({ type: 'ask', text }) }} />
-  </Suspense>
-}
-
 /** @returns The viewer the address names. */
 export function ViewerApp(): JSX.Element {
   const params = new URLSearchParams(window.location.search)
@@ -391,7 +365,6 @@ export function ViewerApp(): JSX.Element {
     case 'markdown': case 'markdown-rich':
       content = <MarkdownView rich={view === 'markdown-rich'} workspaceId={workspaceId} rootId={rootId} path={path} hostPath={hostPath} />
       break
-    case 'map': content = <MapView workspaceId={workspaceId} />; break
     default: content = null
   }
   return <div data-rainy-viewer={view} style={{ position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', background: 'var(--rainy-alias-bg-base)' }}>

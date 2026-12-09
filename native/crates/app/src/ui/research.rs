@@ -1,7 +1,7 @@
-//! The research panel of Agent mode: autosci, the research pipeline (`crate::research`). It picks a task folder,
-//! starts, pauses and continues its runs (processes of their own that keep going when Rainy quits) and shows what a
-//! run writes into its folder: the stage, the ideas and their scores, the cost and the latest log lines. Until the
-//! optional module is downloaded it offers the download.
+//! Research mode of the chat pane (`/research`): autosci, the research pipeline (`crate::research`). It picks a task
+//! folder, starts, pauses and continues its runs (processes of their own that keep going when Rainy quits) and shows
+//! what a run writes into its folder: the stage, the ideas and their scores, the cost and the latest log lines. Until
+//! the optional module is downloaded it offers the download.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use crate::store::modules::AUTOSCI;
 use crate::ui::format_bytes_short as file_size_text;
 use crate::ui::{motion, tr, trf};
 
-/// How often an open panel reads the run folder.
+/// How often the shown view reads the run folder.
 const POLL: Duration = Duration::from_secs(2);
 
 /// A command the panel waits for.
@@ -86,7 +86,7 @@ impl ResearchView {
         }
     }
 
-    /// The panel was shown or hidden: an open panel reads the run folder every two seconds.
+    /// The view was shown or hidden: a shown view reads the run folder every two seconds.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -111,6 +111,13 @@ impl ResearchView {
                 }
             });
         }));
+    }
+
+    /// The project folder research mode was opened on: a task folder (it has `task.toml`) becomes the task.
+    pub fn adopt(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if self.saved.task.as_deref().map(Path::new) != Some(folder) && research::is_task(folder) {
+            self.choose_task(folder.display().to_string(), cx);
+        }
     }
 
     fn task(&self) -> Option<PathBuf> {

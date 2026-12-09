@@ -141,7 +141,7 @@ async fn start() -> Result<()> {
         let settings_for_trust = settings.clone();
         runtime.set_trust_check(move |workspace_id, path| settings_for_trust.is_workspace_trusted(workspace_id, path));
     }
-    let maps = Arc::new(map::ProjectMaps::new(projects.clone(), env.home.join("maps")));
+    let maps = Arc::new(map::ProjectMaps::new(projects.clone()));
     let sysinfo = Arc::new(sysinfo::SysInfo::new());
     let experiments = Arc::new(experiments::Experiments::open(&env.home));
     let host = Arc::new(Host { env: env.clone(), settings, network, projects, registry, activity, rpc, server, runtime, control, ide: std::sync::OnceLock::new(), maps, sysinfo, experiments });
@@ -386,14 +386,6 @@ fn register(host: &Arc<Host>) {
         });
     }
     {
-        let maps = host.maps.clone();
-        rpc.register("map.get", move |params| {
-            let maps = maps.clone();
-            async move {
-                let workspace_id = params["workspaceId"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| HostError::invalid("workspaceId is required"))?.to_owned();
-                maps.get(&workspace_id, params["refresh"] == true).await
-            }
-        });
         let maps = host.maps.clone();
         rpc.register("map.relations", move |params| {
             let maps = maps.clone();

@@ -1,10 +1,10 @@
-//! Project map, Git and inline editor assist RPC handlers.
+//! Git and inline editor assist RPC handlers.
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::params::{GitRequest, RequestRef, SessionRef, WorkspaceRef};
+use super::params::{GitRequest, RequestRef};
 use super::{Agent, GIT_MESSAGE_TIMEOUT, no_model};
 use crate::agent::inline::{EditRequest, SuggestRequest};
 use crate::agent::llm::{Level, reply_text};
@@ -16,20 +16,6 @@ use crate::rpc;
 
 impl Agent {
     pub(super) fn register_tools(self: &Arc<Self>) {
-        self.on("map.explain", |agent, params: WorkspaceRef| async move {
-            agent.maps.explain(&params.workspace_id, &agent.services.models, &agent.services.settings.locale()).await
-        });
-        self.on("map.footprint", |agent, params: SessionRef| async move {
-            // Avoid permanently pinning an offline chat in `Agent.sessions` just to compute its footprint.
-            let turns = if let Some(live) = agent.live(&params.session_id) {
-                let snapshot = live.snapshot(None);
-                crate::map::footprint::footprint(&snapshot.entries, snapshot.streaming.as_ref(), &snapshot.summary.cwd)
-            } else {
-                let file = agent.services.store.read(&params.session_id).await?;
-                crate::map::footprint::footprint(&file.entries, None, &file.chat.cwd)
-            };
-            Ok(json!({ "turns": turns }))
-        });
         for method in ["git.status", "git.stage", "git.unstage", "git.discard", "git.commit", "git.init", "git.message"] {
             let agent = self.clone();
             self.services.rpc.register(method, move |params| {

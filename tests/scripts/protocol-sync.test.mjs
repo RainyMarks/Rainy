@@ -1,5 +1,5 @@
 /** Static single-source-of-truth check comparing `native/crates/protocol/src/*.rs` against `src/shared/*.ts`
- *  so shared preferences, RPC models, IDE/execution structs and map structures cannot drift silently. */
+ *  so shared preferences, RPC models and IDE/execution structs cannot drift silently. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
@@ -209,7 +209,7 @@ async function readRepo(relPath) {
 }
 
 test('Rust protocol structs and TypeScript shared interfaces stay in sync', async () => {
-  const [prefsRs, chatRs, modelsRs, metricsRs, experimentsRs, ideRs, framesRs, streamRs, mapRs] = await Promise.all([
+  const [prefsRs, chatRs, modelsRs, metricsRs, experimentsRs, ideRs, framesRs, streamRs] = await Promise.all([
     readRepo('native/crates/protocol/src/prefs.rs'),
     readRepo('native/crates/protocol/src/chat.rs'),
     readRepo('native/crates/protocol/src/models.rs'),
@@ -218,12 +218,10 @@ test('Rust protocol structs and TypeScript shared interfaces stay in sync', asyn
     readRepo('native/crates/protocol/src/ide.rs'),
     readRepo('native/crates/protocol/src/frames.rs'),
     readRepo('native/crates/protocol/src/stream.rs'),
-    readRepo('native/crates/protocol/src/map.rs'),
   ])
-  const [rpcTs, ideFilesTs, mapTs, streamPatchTs] = await Promise.all([
+  const [rpcTs, ideFilesTs, streamPatchTs] = await Promise.all([
     readRepo('src/shared/rpc.ts'),
     readRepo('src/shared/ide-files-protocol.ts'),
-    readRepo('src/shared/map-protocol.ts'),
     readRepo('src/shared/stream-patch.ts'),
   ])
 
@@ -236,12 +234,10 @@ test('Rust protocol structs and TypeScript shared interfaces stay in sync', asyn
     ide: parseRustStructs(ideRs),
     frames: parseRustStructs(framesRs),
     stream: parseRustStructs(streamRs),
-    map: parseRustStructs(mapRs),
   }
   const ts = {
     rpc: parseTsInterfaces(rpcTs),
     ideFiles: parseTsInterfaces(ideFilesTs),
-    map: parseTsInterfaces(mapTs),
     streamPatch: parseTsInterfaces(streamPatchTs),
   }
 
@@ -340,17 +336,6 @@ test('Rust protocol structs and TypeScript shared interfaces stay in sync', asyn
   expectExact('ExecutionPoll', rust.ide, 'ExecutionPoll', ts.rpc, 'ExecutionPoll')
   assert.ok(ts.rpc.get('ExecutionPoll').includes('truncated'), 'ExecutionPoll must include truncated')
 
-  // Project map shared structures
-  expectExact('MapFile', rust.map, 'MapFile', ts.map, 'MapFile')
-  expectExact('MapPackage', rust.map, 'MapPackage', ts.map, 'MapPackage')
-  expectExact('StackItem', rust.map, 'StackItem', ts.map, 'MapStackItem')
-  expectExact('MapPlace', rust.map, 'MapPlace', ts.map, 'TourPlace')
-  expectExact('MapFlow', rust.map, 'MapFlow', ts.map, 'TourFlow')
-  expectExact('MapTask', rust.map, 'MapTask', ts.map, 'TourTask')
-  expectExact('MapExplanation', rust.map, 'MapExplanation', ts.map, 'MapExplanation')
-  expectExact('ProjectMap', rust.map, 'ProjectMap', ts.map, 'ProjectMap')
-  expectExact('FootprintStep', rust.map, 'FootprintStep', ts.map, 'FootprintStep')
-  expectExact('FootprintTurn', rust.map, 'FootprintTurn', ts.map, 'FootprintTurn')
 
   // AssistantBlock enum tags match TypeScript content block union
   const rustBlocks = parseRustTaggedEnumVariants(chatRs, 'AssistantBlock')

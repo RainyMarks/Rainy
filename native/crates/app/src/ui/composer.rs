@@ -18,7 +18,8 @@ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const REENCODE_BYTES: usize = 3_500_000;
 
 /// Commands typed after `/`.
-pub const COMMANDS: [(&str, &str); 3] = [("compact", "chat.commandCompact"), ("new", "chat.commandNew"), ("swarm", "chat.commandSwarm")];
+pub const COMMANDS: [(&str, &str); 4] =
+    [("compact", "chat.commandCompact"), ("new", "chat.commandNew"), ("swarm", "chat.commandSwarm"), ("research", "chat.commandResearch")];
 
 /// A command followed by text that goes to the chat (`/swarm <goal>`), rather than one that runs at once.
 pub fn takes_text(name: &str) -> bool {

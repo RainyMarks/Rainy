@@ -1,10 +1,9 @@
 //! The editor area (`IdeEditor.tsx` and the tab strip of `Workbench.tsx`): open files as tabs, the active one in an
-//! editor or a viewer, project map, diff review, oversized file live-tail, and the empty/welcome states.
+//! editor or a viewer, diff review, oversized file live-tail, and the empty/welcome states.
 
 mod diff_view;
 mod export_office;
 mod file_tail;
-mod map;
 mod viewer_host;
 
 use std::collections::HashMap;
@@ -25,7 +24,6 @@ use crate::ui::ide::ai_edit::{self, AiEdit, AiEditEvent};
 use crate::ui::ide::viewers;
 use crate::ui::ide::{AiEditSelection, MarkdownPreview, MarkdownSplit, choose_folder, editor_commands, file_icon};
 use crate::ui::{motion, tr};
-use crate::web::WebPane;
 
 use file_tail::FileTail;
 use viewer_host::{Picture, SavedScroll, Viewer, image_format};
@@ -55,11 +53,6 @@ pub struct EditorArea {
     scroll_retries: u8,
     /// Ctrl+K on a file's editor.
     ai_edit: Option<Entity<AiEdit>>,
-    /// The project map, shown in place of the open files, for the project it was opened for.
-    map: Option<(String, Entity<WebPane>)>,
-    map_shown: bool,
-    /// The chat the map page was told about last, so it follows the chat selected now.
-    map_session: Option<Option<String>>,
     /// The heading at the top of each rich editor, by file key.
     outline: HashMap<String, i64>,
     /// An export to start once the file's page is ready.
@@ -80,30 +73,17 @@ impl EditorArea {
                 this.follow_editors(cx);
                 cx.notify();
             }),
-            // The map lists the footprint and marks the changes of the chat selected now.
-            cx.observe(&store, |this, _, cx| {
-                if this.map_session.is_some() {
-                    this.send_session(false, cx);
-                }
-            }),
             // Recreate all WebView2 panes and images against the new Host origin & session cookie after reconnect/swap.
             cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::HostReconnected(_)) {
                     this.viewers.clear();
                     this.pictures.clear();
-                    this.map = None;
-                    this.map_shown = false;
-                    this.map_session = None;
                     this.file_tail = None;
                     cx.notify();
                 }
             }),
-            // Choosing a tab or opening a file brings the files back in place of the map.
             cx.subscribe(&ide, |this, ide, event: &IdeEvent, cx| {
                 if *event == IdeEvent::ActiveChanged {
-                    if this.map_shown {
-                        this.map_shown = false;
-                    }
                     let active = ide.read(cx).active.as_deref();
                     if this.file_tail.as_ref().is_some_and(|tail| Some(tail.key.as_str()) != active) {
                         this.file_tail = None;
@@ -116,9 +96,6 @@ impl EditorArea {
                     this.saved_scroll.clear();
                     this.pictures.clear();
                     this.outline.clear();
-                    this.map = None;
-                    this.map_shown = false;
-                    this.map_session = None;
                     this.file_tail = None;
                     cx.notify();
                 }
@@ -134,9 +111,6 @@ impl EditorArea {
             scrolled_to: None,
             scroll_retries: 0,
             ai_edit: None,
-            map: None,
-            map_shown: false,
-            map_session: None,
             outline: HashMap::new(),
             pending_export: None,
             diff_hunk_mode: true,
@@ -650,10 +624,7 @@ impl Render for EditorArea {
                 window.request_animation_frame();
             }
         }
-        let map = self.render_map(cx);
-        let body = if let Some(map) = map {
-            map
-        } else if self.ide.read(cx).workspace.is_none() {
+        let body = if self.ide.read(cx).workspace.is_none() {
             self.render_welcome(cx)
         } else if self.ide.read(cx).tabs.is_empty() {
             let loading = self.ide.read(cx).loading;

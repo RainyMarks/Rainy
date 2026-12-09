@@ -388,7 +388,7 @@ impl EditorArea {
                         self.run_page_action(action, window, cx);
                     }
                 }
-                Some(PageRequest::OpenKey { .. } | PageRequest::Ask(_)) | None => {}
+                None => {}
             },
             PaneEvent::Shortcut(shortcut) => {
                 if let Some(action) = viewers::shortcut_action(*shortcut, self.viewers.get(key).map_or("", |viewer| viewer.kind)) {

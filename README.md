@@ -130,7 +130,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - **Use Rainy from other agents**: in **Settings → Models → Use from other agents**, add Rainy as an MCP server to **Claude Code**, **Codex** or **Antigravity** with one click, and they can use Rainy's web search, page reading and read-only sub-agents on your own models (`web_search`, `web_fetch`, `list_models`, `subagent`). Rainy does not need to be open. You can also copy the command, such as `claude mcp add --scope user rainy -- "<Rainy folder>\RainyAgent.exe" --rainy-mcp`.
 - **Orchestrator**: pick "A plans · B executes" in the model menu. The current model reads the code and writes a plan, then hands it to a faster or cheaper model that edits files and runs the tests; when the executor keeps failing or finds the plan wrong, it hands the turn back for a revised plan. Both share the same conversation.
 - **Swarm**: type `/swarm <task>` and the chat becomes a coordinator. It splits a large task among named workers (`@parser`, `@tests`, …), each a chat of its own working in parallel, optionally in its own worktree; everyone talks over one board with @mentions, and a worker's finished turn is reported to the coordinator on its own. The coordinator edits nothing itself: it splits, checks and reports. The **Swarm** panel shows the board and the members' state; click a member to open its chat, and **Stop all** stops every member at once.
-- **Research pipeline**: open it from the More menu or the command palette. Pick a task folder (`baseline/` holds the best existing method's code, `task.toml` names the evaluation command and the metric; the panel can write a template) and the models you configured in Rainy reproduce the baseline, propose and screen ideas, implement and run the experiments and audit the results; the panel shows the stage, the spending, each idea's score and the log, and you can pause at any time and continue, with another model if you like. The orchestrator, [autosci](autosci/README.md), is downloaded in **Settings → Tools** (under 100 KB) and needs Python 3.11 or later on this PC.
+- **Research mode**: type `/research` and the chat area turns into the research pipeline, without a window of its own. Pick a task folder (`baseline/` holds the best existing method's code, `task.toml` names the evaluation command and the metric; a template can be written here too, and a project that is a task itself is picked for you) and the models you configured in Rainy reproduce the baseline, propose and screen ideas, implement and run the experiments and audit the results; it shows the stage, the spending, each idea's score and the log, and you can pause at any time and continue, with another model if you like. **Exit** returns to the chat while the pipeline keeps running. The orchestrator, [autosci](autosci/README.md), is downloaded in **Settings → Tools** (under 100 KB) and needs Python 3.11 or later on this PC.
 - **Long chats keep every detail**: click the context meter for a per-segment **context breakdown** (system, instructions, MCP, tools, history, recall); when the context fills up, older tool outputs leave it first, then an earlier span is folded into an index that `recall` reads back verbatim.
 - **Customizable prompts & extensions**: **Settings → Prompts** customizes the built-in prompts per model family, global prompt and `AGENTS.md`/`CLAUDE.md` files; add skills in `.rainy/skills`, MCP servers in Settings, or one-click computer use via [Windows-MCP](https://github.com/CursorTouch/Windows-MCP).
 
@@ -180,21 +180,13 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 </tr>
 </table>
 
-### Project map: a tour of an unfamiliar project
-
-- **Tour**: the AI reads the project once (its README, contributor notes, build files and the declarations of its central files) and writes how to run it, which files to read first, how its key features flow through the code step by step, and where to make common changes. Every file and line in it opens with a click, and the tour says when files were added or removed since it was written.
-- **File relations** in the side pane: for the file open in the editor, which project files it imports and which import it, the packages it uses, and what the tour says about it. Click a file to go there; the pane follows.
-- **AI footprint**: turn by turn, which files the chat's agent read and changed, what it searched for and which commands it ran.
-- **Structure**: the parts of the project and their imports as a graph, or every file as blocks.
-
-![The tour of Rainy's own source, with the file relations of the file open in the editor](assets/map.png)
-
 ### And more
 
 | Feature | What it does |
 |---|---|
 | **Explorer integration** | Optional, off until you turn it on: right-click a file or folder for "Open with Rainy"; Rainy is listed under "Open with" for .md, code and other text files and can be their default app. |
 | **Three execution environments** | Native Windows by default; switch to WSL2 or an SSH server when a project needs Linux. |
+| **File relations** | The IDE side pane lists which project files the file open in the editor imports, which import it and the packages it uses; click a file to go there. |
 | **Project memory** | When turned on, collects a project's key facts while idle and brings them into new chats. |
 | **Context management** | Shows how full the context is; before it runs out, older tool outputs leave it and an index lets the model read the record back. Claude on Anthropic's API uploads only what is new (message threads), and its prompt cache lasts an hour. |
 | **Fonts** | Change the interface and code fonts: Windows' Segoe UI, Microsoft YaHei, DengXian, Consolas and Cascadia Code, and open-source fonts downloaded when chosen: Inter, Geist, Noto Sans SC, LXGW WenKai, JetBrains Mono, Fira Code, Geist Mono and LXGW WenKai Mono. |
@@ -232,7 +224,7 @@ Rainy downloads stable updates in the background and then offers **Later** or **
 | JavaScript / TypeScript tools | about 11 MB | **Settings → Tools**: TypeScript 7 and js-debug |
 | Ubuntu development packages | about 165 MB | When you install the development tools; deleted once installed |
 | PHP | about 38 MB | **Settings → Tools** |
-| Research pipeline (autosci) | under 100 KB | **Settings → Tools** or the research pipeline panel; once installed, updated automatically with each version |
+| Research pipeline (autosci) | under 100 KB | **Settings → Tools** or research mode (`/research`); once installed, updated automatically with each version |
 
 <a id="connect-a-model"></a>
 ## Connect a model

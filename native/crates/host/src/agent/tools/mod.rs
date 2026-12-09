@@ -150,7 +150,7 @@ pub struct ToolContext {
     pub jobs: Option<Arc<jobs::Jobs>>,
     /// Shared Host LSP diagnostics pool; absent in headless unit tests.
     pub languages: Option<Arc<crate::ide::language::Languages>>,
-    /// Shared Host ProjectMap index; absent in headless unit tests.
+    /// Shared import index of the projects; absent in headless unit tests.
     pub maps: Option<Arc<crate::map::ProjectMaps>>,
     /// Predicate returning true when a path is blocked by explicit `deny_paths` rules (for `grep`/`glob` walks).
     pub deny_paths: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,

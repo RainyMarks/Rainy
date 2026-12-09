@@ -10,7 +10,6 @@
 import type { StreamPatch } from './stream-patch.ts'
 import type { Accent, ColorScheme } from './appearance.ts'
 import type { FileTailResult, FileUploadResult, IdeFilesRequest, IdeFilesResults, OfficePdfRegistration, WorkspaceId } from './ide-files-protocol.ts'
-import type { FootprintTurn, MapExplanation, ProjectMap } from './map-protocol.ts'
 
 export type { FileTailResult, FileUploadResult, OfficePdfRegistration, WorkspaceId }
 
@@ -536,12 +535,6 @@ export interface HostMethods {
   'experiments.remove': [{ id: string }, { id: string; removed: boolean }]
   /** Read an incremental log tail slice for one detached experiment. */
   'experiments.tail': [{ id: string; offset?: number | undefined; maxBytes?: number | undefined }, ExperimentTailResult]
-  /** The project map; a recent one is reused unless `refresh` is set. */
-  'map.get': [{ workspaceId: WorkspaceId; refresh?: boolean | undefined }, ProjectMap]
-  /** Ask the chat model to describe the project's parts; the answer is kept with the project. */
-  'map.explain': [{ workspaceId: WorkspaceId }, MapExplanation]
-  /** What the chat's agent did in each of its recent turns, newest last. */
-  'map.footprint': [{ sessionId: SessionId }, { turns: FootprintTurn[] }]
   /** Register a converted temporary Office PDF for one-shot streaming consumption. */
   'ide.registerOfficePdf': [{ path: string; deleteAfterRead?: boolean | undefined }, OfficePdfRegistration]
   'ide': [IdeRequest, IdeResponse]

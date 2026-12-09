@@ -19,6 +19,7 @@ pub mod optics;
 pub mod palette;
 pub mod prompt;
 pub mod quota;
+pub mod research;
 pub mod ide;
 pub mod save_dialog;
 pub mod settings;

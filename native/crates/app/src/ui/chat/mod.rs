@@ -220,6 +220,10 @@ pub struct ChatPane {
     pub(super) suppress_typing_notify: bool,
     /// Cached active workspace `(id, title)` so greeting & worktree picker update on rename/switch without noisy editor redraws.
     workspace_sig: Option<(String, String)>,
+    /// Research mode (`/research`): the research pipeline takes the place of the transcript and the composer until
+    /// it is left or a chat is chosen. The view is kept for the next time.
+    research: Option<Entity<crate::ui::research::ResearchView>>,
+    research_on: bool,
     _subscriptions: Vec<Subscription>,
     chat_subscription: Option<Subscription>,
 }
@@ -270,7 +274,13 @@ impl ChatPane {
                 let _ = pane.update(cx, |this, cx| this.intercept(&event.keystroke, window, cx));
             }),
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
-                StoreEvent::SelectionChanged => this.follow_selected(window, cx),
+                StoreEvent::SelectionChanged => {
+                    // Choosing a chat, also the new chat shown already, leaves research mode.
+                    if this.research_on {
+                        this.set_research(false, cx);
+                    }
+                    this.follow_selected(window, cx);
+                }
                 StoreEvent::PrefsChanged => {
                     let placeholder = tr(cx, "chat.placeholder");
                     this.composer.update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
@@ -368,6 +378,8 @@ impl ChatPane {
             pet_state: None,
             suppress_typing_notify: false,
             workspace_sig: initial_workspace_sig,
+            research: None,
+            research_on: false,
             _subscriptions: subscriptions,
             chat_subscription: None,
         };
@@ -419,6 +431,58 @@ impl ChatPane {
         self.list.max_offset_for_scrollbar().y > px(0.)
             && !self.list.is_following_tail()
             && !self.list.is_scrolled_to_end().unwrap_or(false)
+    }
+
+    /// Enter or leave research mode. Entering on a project whose folder is a research task makes it the task; leaving
+    /// keeps a running pipeline going.
+    pub fn set_research(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            let store = self.store.clone();
+            let view = self.research.get_or_insert_with(|| cx.new(|cx| crate::ui::research::ResearchView::new(store, cx))).clone();
+            let folder = Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| std::path::PathBuf::from(&workspace.path));
+            view.update(cx, |view, cx| {
+                if let Some(folder) = folder {
+                    view.adopt(&folder, cx);
+                }
+                view.set_visible(true, cx);
+            });
+        } else if let Some(view) = &self.research {
+            view.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+        self.research_on = on;
+        cx.notify();
+    }
+
+    /// Research mode: a bar that leaves it, above the research view in the transcript's column.
+    fn render_research(&self, view: Entity<crate::ui::research::ResearchView>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let wide = self.wide;
+        let column = |this: Div| if wide { this.w_full().max_w(px(crate::ui::agent::COLUMN)) } else { this.w_full() };
+        let bar = column(h_flex())
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(Icon::new(gpui_kit::assets::IconName::BookOpen).small().text_color(theme.muted_foreground))
+            .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(tr(cx, "research.mode")))
+            .child(
+                Button::new("research-exit")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .label(tr(cx, "research.exit"))
+                    .tooltip(tr(cx, "research.exitHint"))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_research(false, cx))),
+            );
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .when(!wide, |this| this.child(self.render_header(cx)))
+            .child(h_flex().w_full().flex_shrink_0().justify_center().child(bar))
+            .child(h_flex().flex_1().min_h_0().w_full().justify_center().child(column(div()).h_full().child(view)))
+            .into_any_element()
     }
 
     /// Show the chat the store has selected, with the composer's text and images for it.
@@ -738,6 +802,11 @@ impl ChatPane {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.research_on
+            && let Some(view) = self.research.clone()
+        {
+            return self.render_research(view, cx);
+        }
         let locale = self.store.read(cx).locale();
         let show_usage = self.store.read(cx).prefs.show_usage;
         let failed = self.chat.as_ref().and_then(|chat| chat.read(cx).error.clone());
@@ -936,6 +1005,7 @@ impl Render for ChatPane {
             .when(!wide, |this| this.child(self.render_header(cx)))
             .child(body)
             .when_some(below, |this, below| this.child(h_flex().w_full().flex_shrink_0().justify_center().child(below)))
+            .into_any_element()
     }
 }
 
