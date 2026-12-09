@@ -162,6 +162,33 @@ def model_for(cfg: dict, agent_name: str, role: str) -> str:
     return cfg["agent_models"].get(agent_name) or cfg["models"][role]
 
 
+def model_overrides(model: str | None) -> dict:
+    """命令行的 --model：三个角色都用它，agent_models 的单独指定仍然生效。"""
+    return {"models": {"text": model, "review": model, "code": model}} if model else {}
+
+
+def use_rainy_default(cfg: dict, info: dict) -> list:
+    """rainy 后端：模型名不是 provider/model 写法、Rainy 里也没有这个名字时（比如默认配置的 sonnet、opus），
+    换成 Rainy 里设为默认的模型，什么都没配的任务也能跑。直接改 cfg 的 models 和 agent_models，返回说明行。
+    要换却没有默认模型时抛 ValueError。info 是 op=models 的结果。"""
+    models = [m for m in info.get("models") or [] if isinstance(m, dict) and m.get("model")]
+    known = {str(m["model"]) for m in models}
+    default = next((str(m["model"]) for m in models if m.get("default")), "")
+    changed = []
+    for table in ("models", "agent_models"):
+        for k, name in list(cfg[table].items()):
+            if "/" in str(name) or str(name) in known:
+                continue
+            if not default:
+                raise ValueError(f"{table}.{k} = {name!r} 不是 Rainy 的 provider/model 写法，Rainy 里也没有设为默认的模型；"
+                                 f"在任务配置的 [models] 里写 provider/model，或在 Rainy 里选一个模型")
+            cfg[table][k] = default
+            changed.append(f"{table}.{k} = {name!r}")
+    if not changed:
+        return []
+    return [f"模型：{'、'.join(changed)} 不是 Rainy 的 provider/model 写法，改用 Rainy 里设为默认的模型 {default}"]
+
+
 TASK_TEMPLATE = '''# 全自动科研任务配置。没写的项用默认值（见 autosci/config.py）。
 
 [task]

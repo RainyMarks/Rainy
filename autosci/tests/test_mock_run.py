@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from autosci.config import load_config  # noqa: E402
-from autosci.llm import MockBackend  # noqa: E402
+from autosci.llm import AgentResult, MockBackend  # noqa: E402
 from autosci.pipeline import Pipeline  # noqa: E402
 
 TOY = ROOT / "examples" / "toy_noisy_labels"
@@ -109,6 +109,60 @@ class MockRunTest(unittest.TestCase):
         (run_dir / "control.json").write_text(json.dumps({"pause": False}), encoding="utf-8")
         r2 = Pipeline(self.cfg(), run_dir).run()
         self.assertEqual(r2["status"], "done")
+
+    def test_pause_during_retries(self):
+        """调用失败后面板请求暂停：不再重试，以 paused_user 结束，这一步不记成完成。"""
+        run_dir = self.task / "runs" / "t6"
+        tries = []
+
+        class NoSubmit(MockBackend):
+            def run(self, call):
+                if call.name != "baseline_coder":
+                    return super().run(call)
+                tries.append(call.name)
+                (run_dir / "control.json").write_text(json.dumps({"pause": True}), encoding="utf-8")
+                return AgentResult(None, "模型没有交结果", None, 0.0, is_error=True, stop_reason="error")
+
+        cfg = self.cfg()
+        r = Pipeline(cfg, run_dir, backend=NoSubmit(cfg)).run()
+        self.assertEqual(r["status"], "paused_user", r)
+        self.assertEqual(len(tries), 1)
+        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertFalse(any("baseline" in k for k in state["steps"]), list(state["steps"]))
+        self.assertEqual(self.ledger_lines(run_dir), 1)        # 已发生的那次调用照样记账
+
+    def test_rainy_default_model(self):
+        """rainy 后端、任务没写 provider/model：改用 Rainy 的默认模型，run.log 里说明；续跑时清掉上次的结束状态。"""
+        seen = []
+
+        class FakeRainy(MockBackend):
+            fail = False
+
+            def models(self):
+                if self.fail:
+                    raise RuntimeError("Rainy 没有返回结果")
+                return {"models": [{"model": "p/other"}, {"model": "p/def", "default": True}], "webSearch": True}
+
+            def run(self, call):
+                seen.append(call.model)
+                return super().run(call)
+
+        run_dir = self.task / "runs" / "t5"
+        cfg = self.cfg({"backend": {"kind": "rainy"}, "budget": {"total_tokens": 5000}})
+        r = Pipeline(cfg, run_dir, backend=FakeRainy(cfg)).run()
+        self.assertEqual(r["status"], "paused_budget", r)
+        self.assertTrue(seen and set(seen) == {"p/def"}, seen)
+        log = (run_dir / "run.log").read_text(encoding="utf-8")
+        self.assertIn("改用 Rainy 里设为默认的模型 p/def", log)
+        # 续跑一开始，state.json 里不再有上次的结束状态
+        cfg = self.cfg({"backend": {"kind": "rainy"}})
+        backend = FakeRainy(cfg)
+        backend.fail = True
+        p = Pipeline(cfg, run_dir, backend=backend)
+        self.assertNotIn("result", json.loads((run_dir / "state.json").read_text(encoding="utf-8")))
+        r = p.run()
+        self.assertEqual(r["status"], "paused_error", r)
+        self.assertIn("取 Rainy 的模型列表失败", r["reason"])
 
     def test_token_budget(self):
         run_dir = self.task / "runs" / "t4"

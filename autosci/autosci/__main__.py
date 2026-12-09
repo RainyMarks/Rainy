@@ -1,7 +1,8 @@
 """命令行入口。
 
   python -m autosci init   <任务目录>                       生成 task.toml、problem.md 模板
-  python -m autosci run    <任务目录> [--run 名字] [...]      运行；中断后重跑同一命令从断点继续
+  python -m autosci run    <任务目录> [--run 名字] [--model M] [...]
+                                                           运行；中断后重跑同一命令从断点继续
   python -m autosci status <运行目录>                        查看进度、想法表和花费
   python -m autosci pause  <运行目录>                        请求暂停（在下一次智能体调用前停下）
   python -m autosci doctor [--backend claude|rainy] [--task 任务目录]
@@ -16,7 +17,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import TASK_TEMPLATE, available, base_config, deep_merge, load_config, model_for, user_config_path
+from .config import (TASK_TEMPLATE, available, base_config, deep_merge, load_config, model_for, model_overrides,
+                     use_rainy_default, user_config_path)
 
 
 def cmd_init(args) -> int:
@@ -38,7 +40,7 @@ def cmd_init(args) -> int:
 
 
 def _overrides(args) -> dict:
-    o: dict = {}
+    o: dict = model_overrides(args.model)
     if args.backend:
         o.setdefault("backend", {})["kind"] = args.backend
     if args.budget_usd is not None:
@@ -57,7 +59,7 @@ def cmd_run(args) -> int:
     cfg = load_config(args.task_dir, _overrides(args))
     run_dir = Path(args.task_dir).resolve() / "runs" / (args.run or "main")
     print(f"autosci {__version__}｜任务 {cfg['task']['name']}｜后端 {cfg['backend']['kind']}｜"
-          f"执行 {cfg['compute']['runner']}｜预算 {cfg['budget']['total_usd']} 美元｜运行目录 {run_dir}")
+          + (f"模型 {args.model}｜" if args.model else "") + f"执行 {cfg['compute']['runner']}｜预算 {cfg['budget']['total_usd']} 美元｜运行目录 {run_dir}")
     ctl = run_dir / "control.json"
     if ctl.exists():
         try:
@@ -154,7 +156,7 @@ def rainy_model_report(info: dict, cfg: dict, task: bool) -> tuple:
 def cmd_doctor(args) -> int:
     from .llm import AgentCall, make_backend
     from .runner import find_git_bash
-    over = {"backend": {"kind": args.backend}}
+    over = deep_merge({"backend": {"kind": args.backend}}, model_overrides(args.model))
     cfg = load_config(args.task, over) if args.task else deep_merge(base_config(), over)
     print(f"Python {sys.version.split()[0]}；Git Bash：{find_git_bash() or '没找到（会用 cmd）'}")
     uc = user_config_path()
@@ -169,7 +171,6 @@ def cmd_doctor(args) -> int:
     print(f"  OpenAlex 密钥（环境变量 OPENALEX_API_KEY）：{'已设置' if os.environ.get('OPENALEX_API_KEY') else '未设置，用按出口 IP 共享的免费额度，可能用完'}")
     backend = make_backend(cfg)
     role = "code" if args.code else "text"
-    model = args.model or model_for(cfg, "doctor", role)
     if args.backend == "rainy":
         print(f"Rainy：{backend.exe or '没找到（填 backend.rainy_cmd 或设 RAINY_AGENT_EXE）'}")
         if not backend.exe:
@@ -179,13 +180,16 @@ def cmd_doctor(args) -> int:
         except Exception as e:    # noqa: BLE001
             print(f"列出 Rainy 模型失败：{e}")
             return 1
+        try:
+            fallback = use_rainy_default(cfg, info)      # 和 run 用同样的规则
+        except ValueError as e:
+            print(e)
+            return 1
         ok, lines = rainy_model_report(info, cfg, bool(args.task))
-        print("\n".join(lines))
+        print("\n".join(lines[:1] + fallback + lines[1:]))
         if not ok:
             return 1
-        if not args.model and not args.task:
-            # 默认配置里的模型名是 claude 后端的写法，没给任务时改用 Rainy 里设为默认的模型
-            model = next((m["model"] for m in info["models"] if isinstance(m, dict) and m.get("default")), model)
+    model = model_for(cfg, "doctor", role)
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}, "echo": {"type": "string"}},
               "required": ["ok", "echo"]}
     import tempfile
@@ -228,6 +232,8 @@ def main(argv=None) -> int:
     p.add_argument("task_dir")
     p.add_argument("--run", help="运行名（默认 main），同名即续跑")
     p.add_argument("--backend", choices=["claude", "rainy", "mock"])
+    p.add_argument("--model", help="三个角色（text / review / code）都用这个模型，agent_models 的单独指定仍然生效；"
+                                   "rainy 后端写 provider/model")
     p.add_argument("--budget-usd", type=float)
     p.add_argument("--budget-tokens", type=float)
     p.add_argument("--runner", choices=["local", "serverhub"])
@@ -241,7 +247,7 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_pause)
     p = sub.add_parser("doctor")
     p.add_argument("--backend", default="claude", choices=["claude", "rainy", "mock"])
-    p.add_argument("--model")
+    p.add_argument("--model", help="同 run 的 --model")
     p.add_argument("--task", help="任务目录：按该任务的配置检查（rainy 后端会核对模型名）")
     p.add_argument("--code", action="store_true", help="同时测试 code 模式（在临时目录写文件并运行）")
     p.set_defaults(fn=cmd_doctor)

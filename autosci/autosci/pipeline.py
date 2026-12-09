@@ -13,7 +13,7 @@ from pathlib import Path
 from string import Template
 
 from .agents import AGENTS
-from .config import available, model_for
+from .config import available, model_for, use_rainy_default
 from .integrity import (BASE_TAG, check_protected, clone_workspace, commit, diff_vs_baseline,
                         init_workspace, restore_protected, snapshot, tag, verify_references)
 from .llm import AgentCall, AgentFailed, BudgetExceeded, make_backend
@@ -58,6 +58,8 @@ class Pipeline:
         self.seq = len(list(self.calls_dir.glob("*.prompt.md")))
         self.warned: set = set()
         self.state.info.setdefault("task", cfg["task"]["name"])
+        # 续跑时去掉上次的结束状态，面板才不会把正在跑的运行显示成已暂停
+        self.state.data.pop("result", None)
         self.state.save()
 
     # ================= 基础工具 =================
@@ -179,6 +181,9 @@ class Pipeline:
         last = ""
         res = None
         for attempt in range(int(self.cfg["backend"]["retries"]) + 1):
+            if attempt:
+                # 重试前也看暂停请求：暂停时这一步没有记成完成，续跑会从头重做这次调用，不算失败
+                self.state.check_control()
             self.state.log(f"→ {agent}（{key}）" + (f" 第 {attempt} 次重试" if attempt else ""))
             res = self.backend.run(call)
             self.state.record_call({"key": key, "agent": agent, "model": call.model, "cost_usd": res.cost_usd,
@@ -860,9 +865,23 @@ class Pipeline:
         return "\n".join(lines) + "\n"
 
     # ================= 总流程 =================
+    def check_rainy_models(self) -> None:
+        if self.cfg["backend"]["kind"] != "rainy":
+            return
+        try:
+            info = self.backend.models()
+        except Exception as e:    # noqa: BLE001
+            raise AgentFailed(f"取 Rainy 的模型列表失败：{e}") from e
+        try:
+            for line in use_rainy_default(self.cfg, info):
+                self.state.log(line)
+        except ValueError as e:
+            raise AgentFailed(str(e)) from e
+
     def run(self) -> dict:
         pdir = None
         try:
+            self.check_rainy_models()
             self.prepare()
             self.reproduce_baseline()
             self.diagnose()

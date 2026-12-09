@@ -1,6 +1,6 @@
 # autosci 接入 Rainy：接口说明
 
-版本 1（2026-12-08；同日按 Rainy 会话对照 Rainy 源码提的 12 条意见修订，又按 Rainy 的实现（main 分支提交 b1dc136556）核对了第 3 节）。本文是 autosci（全自动科研流水线）和 Rainy 之间的约定，双方按这里的字段实现；有改动直接改本文并注明。
+版本 1（2026-12-08；同日按 Rainy 会话对照 Rainy 源码提的 12 条意见修订，又按 Rainy 的实现（main 分支提交 b1dc136556）核对了第 3 节；之后为科研流水线面板加了 `run --model` 和 rainy 后端的默认模型规则，第 2 节按面板的启动方式改写）。本文是 autosci（全自动科研流水线）和 Rainy 之间的约定，双方按这里的字段实现；有改动直接改本文并注明。
 
 ## 1. 分工
 
@@ -14,28 +14,45 @@
 
 ## 2. Rainy 怎么调起 autosci
 
-模块位置：Rainy 仓库顶层 `autosci/`，下载后是可选模块目录。运行前把这个目录加进 `PYTHONPATH`（或以它为工作目录），再执行 `python -m autosci`。
+模块位置：Rainy 仓库顶层 `autosci/`。可选模块的压缩包里放 `autosci/`（Python 包）、`examples/`、`docs/`、`README.md`、`README.zh.md`，不放 `tests/`；打包时把 `autosci/__init__.py` 里的 `__version__` 写成 Rainy 版本。
 
 两个解释器分开：
-- **编排程序**用 Rainy 选定的解释器（基础环境组件里的托管 CPython 3.12，或“运行环境”里用户选的），只需标准库。
-- **实验代码**跑在用户项目自己的环境里（torch 等）。本机执行时由任务配置 `compute.env_prefix` 进入该环境，例如 `source .venv/Scripts/activate &&`；服务器执行时用服务器上配好的环境。
+- **编排程序**只需标准库。Rainy 先用基础环境组件里的托管 CPython 3.12，没有就用 PATH 上的 `python`（跳过 WindowsApps 里的商店占位程序），启动前检查版本不低于 3.11（要用 `tomllib`）。
+- **实验代码**跑在用户项目自己的环境里（torch 等）。本机执行时，评测命令经 Git 自带的 bash 运行，`python` 取 PATH 上的那个，不是编排程序的托管 CPython；要用别的环境就写任务配置的 `compute.env_prefix`，例如 `source .venv/Scripts/activate &&`。服务器执行时用服务器上配好的环境。玩具任务的实验要 numpy。
 
-命令（工作目录任意，环境变量加 `PYTHONUTF8=1`）：
+命令：
 
 ```
 <python> -X utf8 -m autosci init   <任务目录>
-<python> -X utf8 -m autosci run    <任务目录> --run <运行名> --backend rainy [--budget-usd X] [--budget-tokens N] [--runner local|serverhub] [--server S]
+<python> -X utf8 -m autosci run    <任务目录> --run <运行名> --backend rainy [--model provider/model] [--budget-usd X] [--budget-tokens N] [--runner local|serverhub] [--server S]
 <python> -X utf8 -m autosci status <运行目录>
 <python> -X utf8 -m autosci pause  <运行目录>
 <python> -X utf8 -m autosci doctor --backend rainy [--task <任务目录>] [--model provider/model] [--code]
 ```
 
-Rainy 启动编排程序时设环境变量 `RAINY_AGENT_EXE=<RainyAgent.exe 的绝对路径>`；任务配置里 `backend.rainy_cmd` 留空时 autosci 用它，再找不到才查 PATH。`doctor --task` 会用 `op: "models"`（3.4 节）核对任务里写的模型名在 Rainy 里是否存在、有没有存密钥、价格是否已知。
+面板启动 `run` 的方式（Rainy 只在 Windows 上启动 autosci）：
+- 作为脱离 Rainy 的后台进程，关掉 Rainy 研究也继续。进程的 stdout 和 stderr 追加写进 `<运行目录>/console.log`，程序崩溃时的 traceback 在这里。
+- 工作目录是任务目录。
+- 环境变量：
+  - `PYTHONPATH=<模块目录>`，放在已有值前面；
+  - `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`；
+  - `PYTHONDONTWRITEBYTECODE=1`，让模块目录保持干净；
+  - `RAINY_AGENT_EXE=<当前 RainyAgent.exe 的绝对路径>`。任务配置里 `backend.rainy_cmd` 留空时 autosci 用它，再找不到才查 PATH；
+  - Rainy 以 `--user-data-dir` 启动时，另设 `RAINY_USER_DATA_DIR`，让 `--rainy-run` 用同一份配置。autosci 调 `--rainy-run` 时把环境变量原样传下去。
 
-- 运行目录固定为 `<任务目录>/runs/<运行名>`。同名再跑一次就是从断点继续。
+  这些环境变量也会传给实验命令，`PYTHONPATH` 里多出的模块目录只带来一个叫 `autosci` 的包。
+
+运行的状态：
+- 运行目录固定为 `<任务目录>/runs/<运行名>`。同名再跑一次就是从断点继续，面板的“继续”就是重新执行同一条 `run` 命令。`run` 启动时如果 `control.json` 里是 `{"pause": true}`，会先清掉再继续。
+- 面板的“暂停”写 `control.json`（第 4 节）。
 - `run` 的退出码：0 表示完成（`result.status == "done"`），2 表示按规则停止或暂停（看 `state.json` 的 `result`），1 表示程序异常。
-- `run` 启动时如果 `control.json` 里是 `{"pause": true}`，会先清掉再继续，所以面板的“继续”就是重新执行同一条 `run` 命令。
-- 用 rainy 后端时，任务配置里的模型名写 Rainy 的 `provider/model`：
+- 进程是否在跑看 `state.json`：`run` 一启动就把 `pid` 换成自己的进程号，并去掉上次留下的 `result`，结束时再写入 `result`。所以 `pid` 对应的进程还在、又没有 `result`，就是在跑；进程不在了也没有 `result`，就是异常退出，看 `console.log`。Windows 会复用进程号，建议同时核对这个进程是 python。
+
+模型：
+- `run --model <provider/model>` 把 text、review、code 三个角色都设成它，任务配置 `agent_models` 里给单个智能体的指定仍然生效。面板的“模型”下拉框列出 Rainy 里配好的模型，选了就带这个参数，选“按 task.toml”就不带。
+- 用 rainy 后端时，如果某个角色（或 `agent_models` 里某个智能体）的模型名不是 `provider/model` 写法、Rainy 里也没有这个名字（比如没写 `[models]` 时的默认值 sonnet、opus），就改用 Rainy 里设为默认的模型（`op: "models"` 里 `default` 为 true 的那个），并在 `run.log` 里写一行说明。所以用户什么都不配，也能从面板跑起来。要换却没有默认模型，或者取模型列表失败，运行以 `paused_error` 停下，`result.reason` 写明原因。
+- `doctor` 按同样的规则取模型，再用 `op: "models"`（3.4 节）核对：在不在、有没有存密钥、价格是否已知、推理档位支不支持。
+- 任务配置里写模型的示例：
 
 ```toml
 [backend]
@@ -110,7 +127,7 @@ total_tokens = 2e8
 
 退出码：只要写出了响应 JSON 就以 0 退出，失败原因看 `stopReason` 和 `error`；非 0 只表示连响应都没写出来。超时由 Rainy 按 `maxMinutes` 处理；Rainy 用作业对象保证退出时后台子进程一起结束。autosci 这边另设 `maxMinutes` 加 2 分钟的硬超时作兜底。
 
-autosci 的判定：退出码非 0、没有响应 JSON、`error` 非空、`stopReason` 为 `error`/`timeout`/`budget`/`steps`/`cancelled`，或给了 schema 但 `result` 不是对象，都算这次调用失败；失败会按配置重试（默认 2 次），仍失败则整次运行以 `paused_error` 暂停，重跑即续。`warnings` 不算失败：每次调用的提醒都记进 `ledger.jsonl` 和 `call_end` 事件，`run.log` 里同一条提醒只写第一次。
+autosci 的判定：退出码非 0、没有响应 JSON、`error` 非空、`stopReason` 为 `error`/`timeout`/`budget`/`steps`/`cancelled`，或给了 schema 但 `result` 不是对象，都算这次调用失败；失败会按配置重试（默认 2 次），每次重试前先看有没有暂停请求，有就以 `paused_user` 结束；重试完仍失败则整次运行以 `paused_error` 暂停，重跑即续。`warnings` 不算失败：每次调用的提醒都记进 `ledger.jsonl` 和 `call_end` 事件，`run.log` 里同一条提醒只写第一次。
 
 ### 3.4 `op: "models"`
 
@@ -133,9 +150,12 @@ autosci 的判定：退出码非 0、没有响应 JSON、`error` 非空、`stopR
 
 顶层的 `webSearch` 表示 `web: true` 时有没有联网工具（Rainy 里有没有存了密钥的 DeepSeek 模型）。
 
-`autosci doctor --backend rainy` 用它做检查：
+`autosci doctor --backend rainy` 用它做检查，先按第 2 节的规则替换不是 `provider/model` 写法的模型名：
 - 给了 `--task` 时，逐个核对任务要用的模型：在不在、能不能调用、价格是否已知，配置的推理档位这个模型支不支持；查新要联网而 `webSearch` 为 false 时也会提示。
-- 没给 `--task` 时，列出所有模型，用 `default` 为 true 的那个做试调用。
+- 没给 `--task` 时，列出所有模型。
+- 最后用 text 角色的模型（带 `--code` 时用 code 角色的）试调用一次。没写 `[models]` 也没给 `--model` 时，就是 `default` 为 true 的那个。
+
+`run` 用 rainy 后端时，启动时也调一次 `op: "models"`，用来替换模型名。
 
 ### 3.5 JSON Schema 子集
 
@@ -171,7 +191,7 @@ autosci 目前串行调用，同一时间只有一个 `--rainy-run` 进程。以
 | `run.log` | 人读的进度日志，一行一条，`[月-日 时:分:秒] 内容` |
 | `events.jsonl` | 结构化事件流，见 4.2，只追加 |
 | `ledger.jsonl` | 每次智能体调用一行，见 4.3，只追加 |
-| `control.json` | 面板写 `{"pause": true}` 请求暂停。编排程序在每次智能体调用和每次评测之前检查，看到后以 `paused_user` 结束进程。继续：重新执行同一条 `run` 命令 |
+| `control.json` | 面板写 `{"pause": true}` 请求暂停。编排程序在每次智能体调用（包括失败后的每次重试）和每次评测之前检查，看到后以 `paused_user` 结束进程；正在进行的调用或评测会先做完。重试中途暂停不算这次调用失败，续跑时从头重做这次调用。继续：重新执行同一条 `run` 命令 |
 | `calls/NNNN_<智能体>.prompt.md` / `.json` | 每次调用的完整提示词和输出，`NNNN` 与事件里的 `stem` 对应 |
 | `artifacts/` | 中间产物：`problem.md`、`paper.md`、`diagnosis.md`、`limitations.json`、`traces.json`、`ablation_*.json`、`reviews_v*.json`、`audit_report.json`、`eval_logs/`、`diffs/` |
 | `ws/` | 各想法的代码工作区（每个都是本地 git 仓库，基线打了 `autosci-baseline` 标签） |
@@ -186,7 +206,7 @@ autosci 目前串行调用，同一时间只有一个 `--rainy-run` 进程。以
   "stage": "想法实验与进化",            // 当前阶段的中文名
   "pid": 12345,                          // 编排程序进程号
   "created": 1796700000.0, "updated": 1796700100.0,
-  "result": {"status": "done", "reason": ""},   // 运行结束后才有。status：done / stopped / paused_budget / paused_error / paused_user
+  "result": {"status": "done", "reason": ""},   // 运行结束后才有，续跑开始时去掉。status：done / stopped / paused_budget / paused_error / paused_user
   "info": {
     "task": "toy-noisy-labels",
     "contract": {                        // 评测约定

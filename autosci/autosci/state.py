@@ -5,7 +5,7 @@
 - run.log       人读的进度日志
 - events.jsonl  结构化事件流（阶段切换、智能体调用、评测、想法状态变化）
 - ledger.jsonl  每次智能体调用的花费和 token
-- control.json  界面写入 {"pause": true} 请求暂停；编排程序在两次调用之间检查
+- control.json  界面写入 {"pause": true} 请求暂停；编排程序在每次智能体调用（含重试）和评测之前检查
 """
 from __future__ import annotations
 

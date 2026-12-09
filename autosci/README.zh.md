@@ -49,6 +49,8 @@ python -X utf8 -m autosci run examples/toy_noisy_labels --run try1
 python -X utf8 -m autosci status examples/toy_noisy_labels/runs/try1
 ```
 
+用 Rainy 后端时加 `--backend rainy`。`--model <provider/model>` 让 text、review、code 三个角色都用这个模型（`agent_models` 里单独指定的智能体除外）；不加时，任务配置里没写成 Rainy 模型名的（比如默认的 sonnet、opus）改用 Rainy 里设为默认的模型，`run.log` 里会写明。
+
 ## 用在自己的课题上
 
 ```powershell

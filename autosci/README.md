@@ -49,6 +49,8 @@ python -X utf8 -m autosci run examples/toy_noisy_labels --run try1
 python -X utf8 -m autosci status examples/toy_noisy_labels/runs/try1
 ```
 
+For the Rainy backend, add `--backend rainy`. `--model <provider/model>` sets the model of all three roles (text, review, code); agents given their own model in `agent_models` keep it. Without it, model names in the task configuration that are not Rainy model names (such as the defaults sonnet and opus) are replaced by the model selected as default in Rainy, and `run.log` says so.
+
 ## Your own research task
 
 ```powershell

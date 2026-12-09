@@ -1,4 +1,5 @@
 """Rainy 后端（--rainy-run）的请求字段和响应判定。不启动真的 Rainy：替换掉进程调用，喂假的 stdout。"""
+import argparse
 import json
 import os
 import subprocess
@@ -11,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from autosci.agents import AGENTS  # noqa: E402
-from autosci.config import DEFAULTS, deep_merge  # noqa: E402
-from autosci.__main__ import rainy_model_report  # noqa: E402
+from autosci.config import DEFAULTS, deep_merge, model_for, model_overrides, use_rainy_default  # noqa: E402
+from autosci.__main__ import _overrides, rainy_model_report  # noqa: E402
 from autosci.llm import AgentCall, RainyRun, resolve_rainy  # noqa: E402
 
 SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
@@ -157,6 +158,30 @@ class RainyProtocolTest(unittest.TestCase):
         ok, lines = rainy_model_report(info, c, task=False)   # 没给任务：只列出模型
         self.assertTrue(ok)
         self.assertEqual(len(lines), 4)
+
+    def test_rainy_default_model(self):
+        info = {"models": [{"model": "p/a"}, {"model": "p/def", "default": True}, {"model": "local-x"}]}
+        # 默认配置的 sonnet / opus 换成 Rainy 的默认模型；provider/model 写法和 Rainy 里有的名字不动
+        c = deep_merge(cfg(), {"models": {"code": "local-x"},
+                               "agent_models": {"reviewer": "opus", "selector": "p/a"}})
+        lines = use_rainy_default(c, info)
+        self.assertEqual(c["models"], {"text": "p/def", "review": "p/def", "code": "local-x"})
+        self.assertEqual(c["agent_models"], {"reviewer": "p/def", "selector": "p/a"})
+        self.assertEqual(len(lines), 1)
+        self.assertIn("models.text = 'sonnet'", lines[0])
+        self.assertIn("agent_models.reviewer = 'opus'", lines[0])
+        self.assertIn("p/def", lines[0])
+        self.assertEqual(use_rainy_default(c, info), [])       # 都已是可用写法：不改、不说明
+        with self.assertRaises(ValueError):                     # 要换却没有默认模型
+            use_rainy_default(cfg(), {"models": [{"model": "p/a"}]})
+        # --model：三个角色都用它，agent_models 的单独指定仍然生效
+        args = argparse.Namespace(model="p/x", backend="rainy", budget_usd=None, budget_tokens=None,
+                                  runner=None, server=None)
+        c = deep_merge(deep_merge(cfg(), {"agent_models": {"reviewer": "p/r"}}), _overrides(args))
+        self.assertEqual({model_for(c, a, s["role"]) for a, s in AGENTS.items()}, {"p/x", "p/r"})
+        self.assertEqual(model_for(c, "reviewer", "review"), "p/r")
+        self.assertEqual(use_rainy_default(c, info), [])
+        self.assertEqual(model_overrides(None), {})
 
 
 if __name__ == "__main__":
