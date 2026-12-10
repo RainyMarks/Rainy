@@ -16,8 +16,8 @@ use crate::ui::markdown::{prepare_markdown, prepare_typed_html};
 use crate::ui::tool_title::{is_command, patch_files, relative_to, tool_title_in};
 
 use super::model::{
-    Block, DIFF_CONTEXT, DIFF_TIMEOUT, Diff, Exit, Footer, LINE_CHARS, LineKind, OUTPUT_LINES, Refusal, ResultView, RowSource, SubagentView, ToolRow,
-    ToolState, TurnRow,
+    Block, DIFF_CONTEXT, DIFF_TIMEOUT, Diff, Exit, Footer, LINE_CHARS, LineKind, OUTPUT_LINES, Refusal, ResultView, RowSource, SubagentView, SwarmRun,
+    ToolRow, ToolState, TurnRow,
 };
 
 fn result_text(content: &[ResultContent]) -> String {
@@ -290,7 +290,13 @@ impl<'a> Reuse<'a> {
         if let (Some((text, _)), Some(html)) = (&row.user, &row.user_html) {
             reuse.user = Some((text, html));
         }
-        for block in row.blocks.iter() {
+        reuse.take(&row.blocks);
+        reuse
+    }
+
+    fn take(&mut self, blocks: &'a [Block]) {
+        let reuse = self;
+        for block in blocks {
             match block {
                 Block::Thinking { key, live: false, .. } | Block::Text { key, .. } => {
                     if key.starts_with("stream:") {
@@ -307,10 +313,69 @@ impl<'a> Reuse<'a> {
                         reuse.tools.insert(tool.call_id.as_ref(), tool);
                     }
                 }
+                Block::Swarm(run) => reuse.take(&run.blocks),
                 _ => {}
             }
         }
-        reuse
+    }
+}
+
+/// A finished call of the swarm tools, which folds with its neighbours.
+fn swarm_call(block: &Block) -> Option<&ToolRow> {
+    match block {
+        Block::Tool(tool) if tool.name.starts_with("swarm_") && matches!(tool.state, ToolState::Done | ToolState::Failed) => Some(tool),
+        _ => None,
+    }
+}
+
+/// Fold each run of two or more finished swarm calls, with the finished thinking before and between them, into one
+/// [`Block::Swarm`]: a coordinator adds members, posts and waits many times a turn, one row each said little.
+fn fold_swarm(blocks: Vec<Block>) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut at = 0;
+    while at < blocks.len() {
+        let mut end = at;
+        let mut last = None;
+        while end < blocks.len() && (swarm_call(&blocks[end]).is_some() || matches!(blocks[end], Block::Thinking { live: false, .. })) {
+            if swarm_call(&blocks[end]).is_some() {
+                last = Some(end);
+            }
+            end += 1;
+        }
+        let calls: Vec<&ToolRow> = blocks[at..end].iter().filter_map(swarm_call).collect();
+        let Some(last) = last.filter(|_| calls.len() >= 2) else {
+            out.push(blocks[at].clone());
+            at += 1;
+            continue;
+        };
+        let count = |name: &str| calls.iter().filter(|tool| tool.name.as_ref() == name).count();
+        let (added, posted, waited) = (count("swarm_add"), count("swarm_post"), count("swarm_wait"));
+        out.push(Block::Swarm(SwarmRun {
+            key: format!("swarm:{}", calls[0].call_id).into(),
+            blocks: blocks[at..=last].to_vec().into(),
+            added,
+            posted,
+            waited,
+            other: calls.len() - added - posted - waited,
+            failed: calls.iter().any(|tool| tool.state == ToolState::Failed),
+        }));
+        at = last + 1;
+    }
+    out
+}
+
+/// Whether a block of an earlier build comes out the same: no call in it runs, waits, or was undone since.
+fn settled(block: &Block, ctx: &BuildContext<'_>) -> bool {
+    match block {
+        Block::Tool(tool) => {
+            let id = tool.call_id.as_ref();
+            !matches!(tool.state, ToolState::Running | ToolState::Waiting)
+                && !ctx.running.contains_key(id)
+                && !ctx.waiting.contains(id)
+                && tool.reverted == reverted(ctx, id, tool.result.as_deref())
+        }
+        Block::Swarm(run) => run.blocks.iter().all(|block| settled(block, ctx)),
+        _ => true,
     }
 }
 
@@ -515,16 +580,7 @@ fn unchanged(row: &TurnRow, entries: &[TranscriptEntry], range: &TurnRange, ctx:
     !row.source.live
         && ids.len() == usize::from(user.is_some()) + items.len()
         && user.into_iter().chain(items.iter()).zip(ids.iter()).all(|(entry, id)| entry.id() == id.as_ref())
-        && row.blocks.iter().all(|block| match block {
-            Block::Tool(tool) => {
-                let id = tool.call_id.as_ref();
-                !matches!(tool.state, ToolState::Running | ToolState::Waiting)
-                    && !ctx.running.contains_key(id)
-                    && !ctx.waiting.contains(id)
-                    && tool.reverted == reverted(ctx, id, tool.result.as_deref())
-            }
-            _ => true,
-        })
+        && row.blocks.iter().all(|block| settled(block, ctx))
 }
 
 struct TurnBuildInput<'a> {
@@ -667,7 +723,11 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
         }
         _ => (None, None),
     };
-    let mut answer_from = answer_from.unwrap_or(blocks.len());
+    // The work before the answer, its swarm calls folded.
+    let answer = blocks.split_off(answer_from.unwrap_or(blocks.len()));
+    let mut blocks = fold_swarm(blocks);
+    let mut answer_from = blocks.len();
+    blocks.extend(answer);
     if let Some(stream) = stream {
         assistant_blocks(
             AssistantBlocksInput { ctx, results: &results, reuse, key: "stream", message: stream, live: true, pending: true, thinking_ms: None },
@@ -811,6 +871,46 @@ mod tests {
 
     fn tools(row: &TurnRow) -> Vec<&ToolRow> {
         row.blocks.iter().filter_map(|block| if let Block::Tool(tool) = block { Some(tool) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_coordinators_swarm_calls_fold_into_one_line() {
+        let user = json!({"id": "u1", "kind": "user", "ts": 1, "text": "分头找"});
+        let think = |text: &str| json!({"type": "thinking", "thinking": text});
+        let ok = |id: &str, call: &str, name: &str| result(id, call, name, json!([{"type": "text", "text": "ok"}]), false, Value::Null);
+        let entries = json!([
+            user,
+            assistant("a1", json!([think("plan"), call("c1", "swarm_add", json!({"name": "scan"})), call("c2", "swarm_add", json!({"name": "read"}))]), "toolUse"),
+            ok("r1", "c1", "swarm_add"),
+            ok("r2", "c2", "swarm_add"),
+            assistant("a2", json!([think("tell"), call("c3", "swarm_post", json!({"to": ["@scan"], "text": "go"}))]), "toolUse"),
+            ok("r3", "c3", "swarm_post"),
+            assistant("a3", json!([think("wait"), call("c4", "swarm_wait", json!({}))]), "toolUse"),
+            ok("r4", "c4", "swarm_wait"),
+            assistant("a4", json!([call("c5", "read", json!({"file_path": "/p/a.txt"}))]), "toolUse"),
+            ok("r5", "c5", "read"),
+            assistant("a5", json!([{"type": "text", "text": "好了"}]), "stop"),
+        ]);
+        let rows = build_rows(&view(entries.clone(), Value::Null, "idle"), Locale::Zh);
+        let row = &rows[0];
+        let Block::Swarm(run) = &row.blocks[0] else { panic!("a swarm run first: {:?}", row.blocks[0]) };
+        assert_eq!((run.added, run.posted, run.waited, run.other, run.failed), (2, 1, 1, 0, false));
+        assert_eq!(run.blocks.len(), 7, "three thinking blocks and four calls");
+        assert!(matches!(&row.blocks[1], Block::Tool(tool) if tool.name == "read"));
+        assert_eq!(row.answer_from, 2);
+        assert!(matches!(&row.blocks[2], Block::Text { text, .. } if text == "好了"));
+        // A post to `@scan` names it once.
+        let Block::Tool(post) = &run.blocks[4] else { panic!("post") };
+        assert_eq!(post.title, "发到看板 → @scan");
+        // While the wait still runs it stays on its own line, after the calls already done.
+        let mut live = view(json!(entries.as_array().unwrap()[..7]), Value::Null, "running");
+        live.tools.insert("c4".into(), RunningTool::default());
+        let rows = build_rows(&live, Locale::Zh);
+        assert!(matches!(&rows[0].blocks[0], Block::Swarm(run) if run.blocks.len() == 5));
+        assert!(matches!(rows[0].blocks.last(), Some(Block::Tool(tool)) if tool.name == "swarm_wait" && tool.state == ToolState::Running));
+        // A lone swarm call is not folded.
+        let one = json!([{"id": "u1", "kind": "user", "ts": 1, "text": "x"}, assistant("a1", json!([call("c1", "swarm_wait", json!({}))]), "toolUse"), ok("r1", "c1", "swarm_wait")]);
+        assert!(matches!(&build_rows(&view(one, Value::Null, "idle"), Locale::Zh)[0].blocks[0], Block::Tool(_)));
     }
 
     #[test]

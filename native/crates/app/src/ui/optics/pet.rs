@@ -300,6 +300,69 @@ pub struct Pose {
     /// Calm amber mark while a tool waits for approval.
     pub exclaim: bool,
     pub asleep: bool,
+    /// Girl or kitten: on the new chat page she turns into her cat form now and then.
+    pub form: Form,
+    /// The sparkles of her turning into a kitten or back, 0 to 1.
+    pub puff: Option<f32>,
+}
+
+/// Her two forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Girl,
+    Kitten,
+}
+
+/// What she does in one round of [`ROUND`] seconds on the new chat page; the rounds take turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Routine {
+    /// She strolls along the composer and back.
+    Stroll,
+    /// She turns into a kitten that trots off, sits a while and trots back.
+    KittenWalk,
+    /// She turns into a kitten that naps in her place.
+    KittenNap,
+}
+
+/// The length of one round of her routine, in seconds.
+const ROUND: f32 = 30.0;
+/// When in a round a kitten routine turns her into the kitten and back, and how long the sparkles take.
+const KITTEN_FROM: f32 = 10.0;
+const KITTEN_UNTIL: f32 = 22.0;
+const PUFF: f32 = 0.8;
+
+/// Where her routines start: a different one each time the app starts, the stroll first in tests.
+fn variety() -> i64 {
+    static SEED: OnceLock<i64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::from(since.subsec_nanos() % 3))
+    })
+}
+
+/// The routine of the round `clock` falls in.
+fn routine_at(clock: f32) -> Routine {
+    match ((clock / ROUND).floor() as i64 + variety()).rem_euclid(3) {
+        0 => Routine::Stroll,
+        1 => Routine::KittenWalk,
+        _ => Routine::KittenNap,
+    }
+}
+
+/// Her form at `clock` when nothing holds her attention, and the sparkles of a change near it.
+fn form_at(clock: f32) -> (Form, Option<f32>) {
+    if routine_at(clock) == Routine::Stroll {
+        return (Form::Girl, None);
+    }
+    let t = clock.rem_euclid(ROUND);
+    let form = if (KITTEN_FROM..KITTEN_UNTIL).contains(&t) { Form::Kitten } else { Form::Girl };
+    let puff = [KITTEN_FROM, KITTEN_UNTIL].into_iter().find_map(|at| {
+        let since = t - (at - PUFF / 2.0);
+        (0.0..PUFF).contains(&since).then_some(since / PUFF)
+    });
+    (form, puff)
 }
 
 /// All dynamic inputs that determine a [`Pose`].
@@ -324,13 +387,23 @@ fn stroll_at(clock: f32, compact: bool, hold_still: bool) -> (f32, Option<i32>) 
     if compact {
         return (0.0, None);
     }
-    let t = clock.rem_euclid(30.0);
-    let (stroll, walking) = match t {
-        t if t < 10.0 => (0.0, None),
-        t if t < 13.0 => ((t - 10.0) / 3.0 * STROLL, Some(-1)),
-        t if t < 20.0 => (STROLL, None),
-        t if t < 23.0 => ((23.0 - t) / 3.0 * STROLL, Some(1)),
-        _ => (0.0, None),
+    let t = clock.rem_euclid(ROUND);
+    let (stroll, walking) = match routine_at(clock) {
+        Routine::Stroll => match t {
+            t if t < 10.0 => (0.0, None),
+            t if t < 13.0 => ((t - 10.0) / 3.0 * STROLL, Some(-1)),
+            t if t < 20.0 => (STROLL, None),
+            t if t < 23.0 => ((23.0 - t) / 3.0 * STROLL, Some(1)),
+            _ => (0.0, None),
+        },
+        // The kitten trots off right after the sparkles, sits, and is back before it turns into her again.
+        Routine::KittenWalk => match t {
+            t if (10.4..12.9).contains(&t) => ((t - 10.4) / 2.5 * STROLL, Some(-1)),
+            t if (12.9..19.1).contains(&t) => (STROLL, None),
+            t if (19.1..21.6).contains(&t) => ((21.6 - t) / 2.5 * STROLL, Some(1)),
+            _ => (0.0, None),
+        },
+        Routine::KittenNap => (0.0, None),
     };
     if hold_still { (stroll, None) } else { (stroll, walking) }
 }
@@ -358,11 +431,17 @@ pub fn pose_with(ctx: PetContext) -> Pose {
             note: None,
             exclaim: false,
             asleep: true,
+            form: Form::Girl,
+            puff: None,
         };
     }
+    // Typing, a reply, a pat or a cheer keep her a girl; so does the small companion of a chat.
+    let (form, puff) = if ctx.compact || holding { (Form::Girl, None) } else { form_at(ctx.clock) };
+    let napping = form == Form::Kitten && routine_at(ctx.clock) == Routine::KittenNap;
 
-    let t = ctx.clock.rem_euclid(30.0);
-    let step = (t * 4.0) as i32 % 2 == 0;
+    let t = ctx.clock.rem_euclid(ROUND);
+    // A kitten takes quicker steps.
+    let step = (t * if form == Form::Kitten { 7.0 } else { 4.0 }) as i32 % 2 == 0;
     let (legs, mut lift) = match walking {
         Some(_) if step => (Legs::Left, 1.0),
         Some(_) => (Legs::Right, 0.0),
@@ -410,7 +489,9 @@ pub fn pose_with(ctx: PetContext) -> Pose {
     let thinking_sparkle = thinking_or_responding.then(|| (ctx.clock * 0.55).rem_euclid(1.0));
 
     let blinking = (ctx.clock + 0.7).rem_euclid(3.7) < 0.15;
-    let eyes = if excited_rise.is_some() || celebrate_rise.is_some() {
+    let eyes = if napping {
+        Eyes::Closed
+    } else if excited_rise.is_some() || celebrate_rise.is_some() {
         Eyes::Cheer
     } else if poke_happy || pat_rise.is_some() {
         Eyes::Happy
@@ -452,7 +533,9 @@ pub fn pose_with(ctx: PetContext) -> Pose {
         sparkle,
         note,
         exclaim: waiting_approval,
-        asleep: false,
+        asleep: napping,
+        form,
+        puff,
     }
 }
 
@@ -561,26 +644,16 @@ fn paint_pose(window: &mut Window, pose: &Pose, left: f32, top: f32, unit: f32) 
         size(px((WIDTH as f32 + 2.0) * unit), px((HEIGHT as f32 + 22.0) * unit)),
     );
     window.paint_layer(reach, |window| {
-        // Horizontal RLE reduces quad count by ~3x while drawing identical pixels.
-        for y in 0..HEIGHT {
-            let mut x = 0;
-            while x < WIDTH {
-                let here = mark(pose, x, y);
-                let mut end = x + 1;
-                while end < WIDTH && mark(pose, end, y) == here {
-                    end += 1;
-                }
-                if let Some(shade) = color(here) {
-                    let run = Bounds::new(
-                        point(px(left + x as f32 * unit), px(top + y as f32 * unit)),
-                        size(px((end - x) as f32 * unit), px(unit)),
-                    );
-                    window.paint_quad(fill(run, shade));
-                }
-                x = end;
+        // Where the overlays go: above her head, or above the kitten's, which stands in the middle of her place.
+        let (dx, dy) = match pose.form {
+            Form::Girl => {
+                // Horizontal RLE reduces quad count by ~3x while drawing identical pixels.
+                paint_marks(window, WIDTH, HEIGHT, (left, top), unit, 1.0, |x, y| mark(pose, x, y), color);
+                (0.0, 0.0)
             }
-        }
-        let origin = (left, top);
+            Form::Kitten => paint_kitten(window, pose, left, top, unit),
+        };
+        let origin = (left + dx * unit, top + dy * unit);
         if let Some(rise) = pose.heart {
             paint_sprite_rle(window, &HEART, origin, (30.0, -9.0 - rise * 6.0), unit, 1.0 - rise * rise);
         }
@@ -597,7 +670,34 @@ fn paint_pose(window: &mut Window, pose: &Pose, left: f32, top: f32, unit: f32) 
         if pose.asleep {
             paint_sprite_rle(window, &ZED, origin, (36.0, -6.0), unit, 1.0);
         }
+        if let Some(progress) = pose.puff {
+            // Three sparkles bloom where she changes, rising a little as they fade.
+            let alpha = (progress * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+            for (x, y) in [(4.0, 26.0), (19.0, 14.0), (32.0, 30.0)] {
+                paint_sprite_rle(window, &SPARKLE, (left, top), (x, y - progress * 4.0), unit, alpha);
+            }
+        }
     });
+}
+
+/// Paints the kitten in her place: sitting when she stands, else walking the way she looks. Returns how far its head
+/// is from hers, in pixels of the art, for the overlays.
+fn paint_kitten(window: &mut Window, pose: &Pose, left: f32, top: f32, unit: f32) -> (f32, f32) {
+    let x0 = (WIDTH - KITTEN_WIDTH) / 2;
+    if pose.legs == Legs::Stand {
+        let y0 = HEIGHT - KITTEN_HEIGHT;
+        let origin = (left + x0 as f32 * unit, top + y0 as f32 * unit);
+        paint_marks(window, KITTEN_WIDTH, KITTEN_HEIGHT, origin, unit, 1.0, |x, y| kitten_mark(pose.eyes, x, y), color);
+        (-6.0, y0 as f32 - 2.0)
+    } else {
+        let y0 = HEIGHT - KITTEN_WALK_HEIGHT;
+        let step = usize::from(pose.legs == Legs::Right);
+        let leftwards = pose.glance < 0;
+        let origin = (left + x0 as f32 * unit, top + y0 as f32 * unit);
+        let at = |x: usize, y: usize| kitten_walk_mark(step, if leftwards { KITTEN_WALK_WIDTH - 1 - x } else { x }, y);
+        paint_marks(window, KITTEN_WALK_WIDTH, KITTEN_WALK_HEIGHT, origin, unit, 1.0, at, color);
+        (if leftwards { -14.0 } else { 0.0 }, y0 as f32 - 2.0)
+    }
 }
 
 /// The pet, standing with her feet on the bottom of her box.
@@ -675,6 +775,283 @@ pub fn render(backdrop: &Entity<Backdrop>, window: &Window, cx: &App) -> impl In
         )
         .size_full(),
     )
+}
+
+// ── the cat form and swarm portraits ──
+//
+// She can also be a small white kitten with her pink ears, her leaf clip and a collar with a bell. In a swarm she is
+// the coordinator and her kittens are its members, each with a collar of its own colour, their eyes telling their
+// state. Portraits are still pictures (no ticker), so a swarm pane costs nothing at rest.
+
+/// The kitten sitting, facing us: `E` marks where its eyes go.
+const KITTEN_WIDTH: usize = 30;
+const KITTEN_HEIGHT: usize = 26;
+const KITTEN: [&str; KITTEN_HEIGHT] = [
+    "..............................",
+    "...o..............o...........",
+    "..owo............owo..........",
+    "..owpo..........opwo..........",
+    "..owppo.oooooo.oppwo..........",
+    "..owpppowwwwwwoppgGo..........",
+    "..owwwwwwwwwwwwwwggo..........",
+    ".owwwwwwwwwwwwwwwwgwo.........",
+    ".owwwwwwwwwwwwwwwwwwo.........",
+    ".owwwwwwwwwwwwwwwwwwo.........",
+    ".owwwEEEwwwwwwEEEwwwo.........",
+    ".owwwEEEwwwwwwEEEwwwo.........",
+    ".owbbwwwwwwwwwwwwbbwo.........",
+    ".oswwwwwwwwwwwwwwwwso.........",
+    "..osswwwwwwwwwwwwsso..........",
+    "...occcccccccccccco...........",
+    "...oCCCCCCyyyCCCCCo.......ooo.",
+    "..owwwwwwwyhywwwwwwo.....owwso",
+    "..owwwwwwwwywwwwwwso.....owso.",
+    "..owwwwwwwwwwwwwwwso....owwso.",
+    "..owwwwwwwwwwwwwwwso...owwso..",
+    "..owwwwwwwwwwwwwwwsooooowso...",
+    "..owwwwwwwwwwwwwwwswwwwwso....",
+    "..owwwwwwwwwwwwwwwsssssso.....",
+    "..owwwoowwwwwwoowwwso.........",
+    "...oooooooooooooooooo.........",
+];
+/// The kitten's eyes: 3 x 2 blocks on rows 10 and 11 from columns 5 and 14.
+const KITTEN_EYE_ROW: usize = 10;
+const KITTEN_EYES_AT: [usize; 2] = [5, 14];
+fn kitten_eyes(eyes: Eyes) -> [&'static str; 2] {
+    match eyes {
+        Eyes::Open => ["wew", "wew"],
+        Eyes::Focused => ["wew", "weh"],
+        Eyes::Closed => ["www", "eee"],
+        Eyes::Happy | Eyes::Cheer => ["wew", "ewe"],
+    }
+}
+
+/// The kitten walking to the right (body, then one of two steps of legs); `E` marks its eyes.
+const KITTEN_WALK_WIDTH: usize = 30;
+const KITTEN_WALK: [&str; 16] = [
+    "..............................",
+    "..................o......o....",
+    ".................owo....owo...",
+    ".................opwooooowpo..",
+    "................oppwwwwwwgGo..",
+    "................owwwwwwwwwgo..",
+    "................owwwwwwwwwwwo.",
+    "..oo............owwwwwEwwwEwo.",
+    ".owso...........owwwwwEwwwEwo.",
+    "..owso..........owwwbbwwwbbwo.",
+    "...owsooooooooooosswwwwwwwsso.",
+    "...owwwwwwwwwwwwwocccccccccco.",
+    "....owwwwwwwwwwwwoCCCyyyCCCo..",
+    "....owwwwwwwwwwwwwwwwyhywwwo..",
+    "....osswwwwwwwwwwwwwwwywwsso..",
+    ".....osssssssssssssssssssso...",
+];
+const KITTEN_STEPS: [[&str; 3]; 2] = [
+    [
+        ".....owwo.owwo....owwo.owwo...",
+        ".....owwo.owwo....owwo.owwo...",
+        ".....oooo.oooo....oooo.oooo...",
+    ],
+    [
+        "....owwo...owwo..owwo...owwo..",
+        "...owwo.....owwoowwo.....owwo.",
+        "...oooo.....oooooooo.....oooo.",
+    ],
+];
+/// Rows of the walking kitten.
+const KITTEN_WALK_HEIGHT: usize = KITTEN_WALK.len() + 3;
+
+/// Rows and columns of the girl a head portrait shows: the head down to the collar, without the tail.
+const HEAD_ROWS: usize = 44;
+const HEAD_COLUMNS: std::ops::Range<usize> = 5..39;
+
+/// Who a portrait shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// She herself, the swarm's coordinator.
+    Lead,
+    /// One of her kittens, by its place in the swarm (the collar colours repeat after [`MEMBER_LOOKS`]).
+    Member(usize),
+}
+
+/// How many kitten collars there are before they repeat.
+pub const MEMBER_LOOKS: usize = 6;
+
+/// What a member is doing, as its eyes show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mood {
+    Working,
+    /// Asleep until it is mentioned, or waiting for the others.
+    Waiting,
+    Idle,
+    Done,
+    /// A tool of it waits for the user's approval: an amber mark beside it.
+    Approval,
+    Error,
+    /// Removed from the swarm or killed: drawn faded.
+    Retired,
+}
+
+/// A kitten's collar and its lower band (`c`, `C`): pink, mint, violet, peach, teal, then her own blue.
+fn collar(index: usize) -> Option<[(u8, u8, u8); 2]> {
+    const COLLARS: [Option<[(u8, u8, u8); 2]>; MEMBER_LOOKS] = [
+        Some([(246, 186, 206), (226, 140, 172)]),
+        Some([(166, 222, 190), (112, 186, 146)]),
+        Some([(204, 190, 246), (160, 140, 226)]),
+        Some([(250, 204, 166), (230, 162, 116)]),
+        Some([(156, 216, 224), (100, 178, 192)]),
+        None,
+    ];
+    COLLARS[index % MEMBER_LOOKS]
+}
+
+/// The colour of a mark for `look`: a kitten's collar is its own, everything else the pet's.
+fn look_color(look: Look, mark: char) -> Option<Hsla> {
+    let slot = match (look, mark) {
+        (Look::Member(_), 'c') => 0,
+        (Look::Member(_), 'C') => 1,
+        _ => return color(mark),
+    };
+    let Look::Member(index) = look else { return color(mark) };
+    match collar(index) {
+        Some(shades) => {
+            let (r, g, b) = shades[slot];
+            Some(Hsla::from(Rgba { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: 1.0 }))
+        }
+        None => color(mark),
+    }
+}
+
+/// The colour of `look` for the tile under its portrait and the lines to it: a kitten's collar, the pet's blue.
+pub fn look_tint(look: Look) -> Hsla {
+    let mark = match look {
+        Look::Lead => 'C',
+        Look::Member(_) => 'c',
+    };
+    look_color(look, mark).unwrap_or_else(|| Hsla::from(Rgba { r: 0.55, g: 0.7, b: 0.9, a: 1.0 }))
+}
+
+/// The eyes of `mood`.
+fn mood_eyes(mood: Mood) -> Eyes {
+    match mood {
+        Mood::Working => Eyes::Focused,
+        Mood::Waiting | Mood::Error | Mood::Retired => Eyes::Closed,
+        Mood::Idle | Mood::Approval => Eyes::Open,
+        Mood::Done => Eyes::Happy,
+    }
+}
+
+/// The girl standing still with `eyes`.
+fn still_pose(eyes: Eyes) -> Pose {
+    Pose {
+        stroll: 0.0,
+        lift: 0.0,
+        eyes,
+        glance: 0,
+        legs: Legs::Stand,
+        flick: false,
+        tail_wag: false,
+        heart: None,
+        sparkle: None,
+        note: None,
+        exclaim: false,
+        asleep: false,
+        form: Form::Girl,
+        puff: None,
+    }
+}
+
+/// The sitting kitten's mark at column `x`, row `y` with `eyes`.
+fn kitten_mark(eyes: Eyes, x: usize, y: usize) -> char {
+    let here = KITTEN[y].as_bytes()[x] as char;
+    if here != 'E' {
+        return here;
+    }
+    let at = if x >= KITTEN_EYES_AT[1] { KITTEN_EYES_AT[1] } else { KITTEN_EYES_AT[0] };
+    kitten_eyes(eyes)[y - KITTEN_EYE_ROW].as_bytes()[x - at] as char
+}
+
+/// The walking kitten's mark at column `x`, row `y` in `step` (0 or 1).
+fn kitten_walk_mark(step: usize, x: usize, y: usize) -> char {
+    let here = if y < KITTEN_WALK.len() { KITTEN_WALK[y].as_bytes()[x] } else { KITTEN_STEPS[step % 2][y - KITTEN_WALK.len()].as_bytes()[x] };
+    if here == b'E' { 'e' } else { here as char }
+}
+
+/// The columns and rows a portrait of `look` shows; `full` shows all of the girl rather than her head.
+fn portrait_grid(look: Look, full: bool) -> (usize, usize) {
+    match look {
+        Look::Member(_) => (KITTEN_WIDTH, KITTEN_HEIGHT),
+        Look::Lead if full => (WIDTH, HEIGHT),
+        Look::Lead => (HEAD_COLUMNS.len(), HEAD_ROWS),
+    }
+}
+
+/// The aspect of a portrait: its width over its height.
+pub fn portrait_aspect(look: Look, full: bool) -> f32 {
+    let (columns, rows) = portrait_grid(look, full);
+    columns as f32 / rows as f32
+}
+
+/// The size of one pixel of art filling `bounds` with a `columns` x `rows` picture, in whole screen pixels.
+fn fit_unit(bounds: Bounds<Pixels>, columns: usize, rows: usize, scale: f32) -> f32 {
+    let fit = (f32::from(bounds.size.height) / rows as f32).min(f32::from(bounds.size.width) / columns as f32);
+    (fit * scale).floor().max(1.0) / scale
+}
+
+/// Paints rows of marks, `mark(x, y)` for `columns` x `rows`, from `(left, top)` with `unit`, merging runs.
+fn paint_marks(window: &mut Window, columns: usize, rows: usize, (left, top): (f32, f32), unit: f32, alpha: f32, mark: impl Fn(usize, usize) -> char, shade: impl Fn(char) -> Option<Hsla>) {
+    for y in 0..rows {
+        let mut x = 0;
+        while x < columns {
+            let here = mark(x, y);
+            let mut end = x + 1;
+            while end < columns && mark(end, y) == here {
+                end += 1;
+            }
+            if let Some(shade) = shade(here) {
+                let run = Bounds::new(point(px(left + x as f32 * unit), px(top + y as f32 * unit)), size(px((end - x) as f32 * unit), px(unit)));
+                window.paint_quad(fill(run, shade.opacity(alpha)));
+            }
+            x = end;
+        }
+    }
+}
+
+/// Paints a portrait as large as fits `bounds` in whole screen pixels, centred on it and standing on its bottom.
+pub fn paint_portrait(window: &mut Window, bounds: Bounds<Pixels>, look: Look, mood: Mood, full: bool) {
+    let (columns, rows) = portrait_grid(look, full);
+    let scale = window.scale_factor();
+    let unit = fit_unit(bounds, columns, rows, scale);
+    let snap = |value: f32| (value * scale).round() / scale;
+    let left = snap(f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - columns as f32 * unit) / 2.0);
+    let top = snap(f32::from(bounds.origin.y) + f32::from(bounds.size.height) - rows as f32 * unit);
+    let alpha = if mood == Mood::Retired { 0.4 } else { 1.0 };
+    let eyes = mood_eyes(mood);
+    match look {
+        Look::Member(_) => paint_marks(window, columns, rows, (left, top), unit, alpha, |x, y| kitten_mark(eyes, x, y), |mark| look_color(look, mark)),
+        Look::Lead => {
+            let pose = still_pose(eyes);
+            let first = if full { 0 } else { HEAD_COLUMNS.start };
+            paint_marks(window, columns, rows, (left, top), unit, alpha, |x, y| mark(&pose, first + x, y), color);
+        }
+    }
+    if mood == Mood::Approval {
+        let column = match look {
+            Look::Member(_) => 21.0,
+            Look::Lead if full => 37.0,
+            Look::Lead => 30.0,
+        };
+        paint_sprite_rle(window, &EXCLAIM, (left, top), (column, 1.0), unit, 1.0);
+    }
+}
+
+/// A portrait `height` tall as an element; its width follows the picture.
+pub fn portrait(look: Look, mood: Mood, height: Pixels, full: bool) -> Div {
+    div()
+        .flex_none()
+        .w(height * portrait_aspect(look, full))
+        .h(height)
+        .child(canvas(|_, _, _| {}, move |bounds, _, window, _| paint_portrait(window, bounds, look, mood, full)).size_full())
 }
 
 /// Stop the mini companion's ticker if it has not been painted for this long (e.g. hidden behind settings or optics off).
@@ -921,10 +1298,92 @@ impl Render for MiniPet {
     }
 }
 
+// The kitten fits the girl's box, whichever she turns into.
+const _: () = assert!(KITTEN_WIDTH <= WIDTH && KITTEN_WALK_WIDTH <= WIDTH && KITTEN_HEIGHT <= HEIGHT && KITTEN_WALK_HEIGHT <= HEIGHT);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn the_kitten_is_whole_and_its_eyes_are_where_they_go() {
+        assert!(KITTEN.iter().all(|row| row.len() == KITTEN_WIDTH));
+        assert!(KITTEN_WALK.iter().chain(KITTEN_STEPS.iter().flatten()).all(|row| row.len() == KITTEN_WALK_WIDTH));
+        for eyes in [Eyes::Open, Eyes::Closed, Eyes::Happy, Eyes::Focused, Eyes::Cheer] {
+            for y in 0..KITTEN_HEIGHT {
+                for x in 0..KITTEN_WIDTH {
+                    let mark = kitten_mark(eyes, x, y);
+                    assert!(mark == '.' || color(mark).is_some(), "{eyes:?} {x},{y}");
+                }
+            }
+            for step in 0..2 {
+                for y in 0..KITTEN_WALK_HEIGHT {
+                    for x in 0..KITTEN_WALK_WIDTH {
+                        let mark = kitten_walk_mark(step, x, y);
+                        assert!(mark == '.' || color(mark).is_some(), "walk {step} {x},{y}");
+                    }
+                }
+            }
+        }
+        // Exactly the two 3 x 2 eye blocks are marked.
+        let marked: Vec<(usize, usize)> = (0..KITTEN_HEIGHT).flat_map(|y| (0..KITTEN_WIDTH).map(move |x| (x, y))).filter(|&(x, y)| KITTEN[y].as_bytes()[x] == b'E').collect();
+        let expected: Vec<(usize, usize)> =
+            (KITTEN_EYE_ROW..KITTEN_EYE_ROW + 2).flat_map(|y| KITTEN_EYES_AT.into_iter().flat_map(move |at| (at..at + 3).map(move |x| (x, y)))).collect();
+        let (mut marked, mut expected) = (marked, expected);
+        marked.sort();
+        expected.sort();
+        assert_eq!(marked, expected);
+        // Every collar is its own, the last one hers.
+        let collars: Vec<_> = (0..MEMBER_LOOKS).map(|index| look_color(Look::Member(index), 'c')).collect();
+        assert!((0..MEMBER_LOOKS).all(|a| (a + 1..MEMBER_LOOKS).all(|b| collars[a] != collars[b])));
+        assert_eq!(look_color(Look::Member(MEMBER_LOOKS - 1), 'c'), color('c'));
+        assert_eq!(look_color(Look::Member(7), 'c'), look_color(Look::Member(1), 'c'));
+        assert_eq!(look_color(Look::Lead, 'c'), color('c'));
+    }
+
+    #[test]
+    fn her_rounds_take_turns_between_her_stroll_and_the_kitten() {
+        let at = |clock: f32| pose_with(PetContext { clock, ..PetContext::default() });
+        // The first round is her stroll; she never turns into the kitten in it.
+        assert!((0..300).all(|tenth| at(tenth as f32 / 10.0).form == Form::Girl));
+        // The second: sparkles at 10 s, a kitten trotting off, sitting, back, and her again at 22 s.
+        assert!(at(ROUND + KITTEN_FROM).puff.is_some() && at(ROUND + 9.0).puff.is_none());
+        assert_eq!(at(ROUND + 9.0).form, Form::Girl);
+        let trotting = at(ROUND + 11.5);
+        assert_eq!((trotting.form, trotting.glance), (Form::Kitten, -1));
+        assert_ne!(trotting.legs, Legs::Stand);
+        let sitting = at(ROUND + 15.0);
+        assert_eq!((sitting.form, sitting.legs, sitting.stroll), (Form::Kitten, Legs::Stand, STROLL));
+        assert_eq!(at(ROUND + 20.0).glance, 1);
+        assert_eq!((at(ROUND + 23.0).form, at(ROUND + 23.0).stroll), (Form::Girl, 0.0));
+        // The third: a kitten napping in her place.
+        let napping = at(2.0 * ROUND + 15.0);
+        assert_eq!((napping.form, napping.eyes, napping.asleep, napping.stroll), (Form::Kitten, Eyes::Closed, true, 0.0));
+        // Then her stroll again.
+        assert_eq!(routine_at(3.0 * ROUND + 1.0), Routine::Stroll);
+        // Typing or a reply keep her a girl, and so does the small companion of a chat.
+        let typing = pose_with(PetContext { clock: ROUND + 15.0, typing_age: Some(0.3), ..PetContext::default() });
+        assert_eq!((typing.form, typing.puff), (Form::Girl, None));
+        let replying = pose_with(PetContext { clock: 2.0 * ROUND + 15.0, activity: PetActivity::Thinking, ..PetContext::default() });
+        assert_eq!(replying.form, Form::Girl);
+        let compact = pose_with(PetContext { clock: ROUND + 15.0, compact: true, ..PetContext::default() });
+        assert_eq!(compact.form, Form::Girl);
+    }
+
+    #[test]
+    fn portraits_keep_the_shape_of_their_picture() {
+        assert_eq!(portrait_aspect(Look::Member(0), false), KITTEN_WIDTH as f32 / KITTEN_HEIGHT as f32);
+        assert_eq!(portrait_aspect(Look::Lead, true), WIDTH as f32 / HEIGHT as f32);
+        assert_eq!(portrait_aspect(Look::Lead, false), HEAD_COLUMNS.len() as f32 / HEAD_ROWS as f32);
+        assert_eq!(mood_eyes(Mood::Working), Eyes::Focused);
+        assert_eq!(mood_eyes(Mood::Done), Eyes::Happy);
+        assert_eq!(mood_eyes(Mood::Waiting), Eyes::Closed);
+        // At 225 % a pixel of art is a whole number of screen pixels.
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(40.), px(40.)));
+        let unit = fit_unit(bounds, KITTEN_WIDTH, KITTEN_HEIGHT, 2.25);
+        assert!(((unit * 2.25) - (unit * 2.25).round()).abs() < 1e-4 && unit * KITTEN_WIDTH as f32 <= 40.0);
+    }
 
     #[test]
     fn the_art_is_whole_and_every_mark_has_a_color() {

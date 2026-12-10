@@ -26,7 +26,7 @@ use crate::store::language::{LanguageServers, ServerPhase};
 use crate::store::update::UpdatePhase;
 use crate::store::{Phase, SshAutoReconnect, Store, StoreEvent};
 use crate::theme;
-use crate::ui::agent::{self, AgentMode, Fit, IdeMode, Mode, ToggleMode, ToggleSidebar, Tool};
+use crate::ui::agent::{self, AgentMode, Fit, IdeMode, Mode, ShowSwarm, ToggleMode, ToggleSidebar, Tool};
 use crate::ui::chat::ChatPane;
 use crate::ui::history::HistoryPanel;
 use crate::ui::ide::cursor_status::CursorStatus;
@@ -223,7 +223,7 @@ impl Workbench {
         let marks = cx.new(DebugMarks::new);
         let outline = cx.new(|cx| OutlineView::new(ide.clone(), editor.clone(), cx));
         let relations = cx.new(|cx| RelationsView::new(ide.clone(), cx));
-        let swarm = cx.new(|cx| agent::swarm::SwarmView::new(store.clone(), cx));
+        let swarm = cx.new(|cx| agent::swarm::SwarmView::new(store.clone(), window, cx));
         let metrics = cx.new(|cx| MetricsView::new(store.clone(), ide.clone(), window, cx));
         let tunnels = cx.new(|cx| TunnelsView::new(store.clone(), window, cx));
 
@@ -813,6 +813,13 @@ impl Render for Workbench {
                 this.set_mode(next, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSwarm, window, cx| {
+                if this.agent() {
+                    this.show_tool(Tool::Swarm, cx);
+                } else {
+                    this.show_side(Side::Swarm, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.ide.update(cx, |ide, cx| ide.save(None, false, window, cx));
             }))

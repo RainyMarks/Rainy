@@ -19,7 +19,7 @@ use crate::ui::{tr, trf};
 
 pub mod swarm;
 
-actions!(rainy, [AgentMode, IdeMode, ToggleMode, ToggleSidebar]);
+actions!(rainy, [AgentMode, IdeMode, ToggleMode, ToggleSidebar, ShowSwarm]);
 
 /// The window's layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

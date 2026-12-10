@@ -144,6 +144,21 @@ pub enum Block {
     Notice { level: SharedString, text: SharedString },
     Muted { text: SharedString },
     Error { text: SharedString },
+    /// Two or more finished swarm calls in a row (`swarm_add`, `swarm_post`, `swarm_wait`…) with the thinking between
+    /// them, on one line that opens to show them.
+    Swarm(SwarmRun),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwarmRun {
+    /// `swarm:` and the first call's id.
+    pub key: SharedString,
+    pub blocks: Arc<[Block]>,
+    pub added: usize,
+    pub posted: usize,
+    pub waited: usize,
+    pub other: usize,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

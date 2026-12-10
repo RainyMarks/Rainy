@@ -19,7 +19,7 @@ use crate::ui::{format_duration, format_tokens, motion};
 pub use builder::{build_rows, rebuild_rows};
 #[allow(unused_imports)]
 pub use model::{
-    Block, Diff, Exit, Expanded, Footer, Fork, LineKind, Refusal, ResultView, RowSource, SubagentView, Toggle, ToolRow, ToolState, TurnRow, TurnStyle,
+    Block, Diff, Exit, Expanded, Footer, Fork, LineKind, Refusal, ResultView, RowSource, SubagentView, SwarmRun, Toggle, ToolRow, ToolState, TurnRow, TurnStyle,
 };
 use model::{live_click, live_open};
 use tool_card::{render_tool, tool_key};
@@ -154,6 +154,133 @@ pub struct TurnRender<'a> {
     pub style: &'a TurnStyle,
 }
 
+/// Draw one block of a turn; `live_fade` fades in the newest text of a live turn.
+fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let TurnRender { expanded, toggle, style, .. } = *ctx;
+    let locale = style.locale;
+    let (radius, muted_foreground, danger) = {
+        let theme = cx.theme();
+        (theme.radius, theme.muted_foreground, theme.danger)
+    };
+    let detailed = style.step_detail == "detailed";
+    match block {
+        Block::Thinking { key, prepared, redacted, live, duration_ms, started_at, .. } => {
+            // Live thinking opens by itself unless the person turned that off; a click folds it either way.
+            let live_key = format!("live:{key}");
+            let open = if *live { live_open(expanded, &live_key, style.live_details) } else { expanded.contains(key) };
+            let fold = if *live { live_click(&live_key, open) } else { key.clone() };
+            render_thinking(
+                ThinkingRender {
+                    key,
+                    prepared,
+                    redacted: *redacted,
+                    live: *live,
+                    duration_ms: *duration_ms,
+                    started_at: *started_at,
+                    open,
+                    fold,
+                    row: index,
+                    toggle,
+                    locale,
+                },
+                window,
+                cx,
+            )
+        }
+        Block::Text { key, prepared, .. } => {
+            crate::ui::markdown::markdown_prepared(ElementId::Name(format!("md-{key}").into()), prepared, live_fade).into_any_element()
+        }
+        Block::Tool(tool) => {
+            let key = tool_key(tool);
+            // The detailed style opens cards; a click toggles away from the default either way.
+            // Plan cards, working sub-agents, and streaming tool output open by default, yet remain foldable on click.
+            let plan = tool.result.as_ref().is_some_and(|result| result.plan.is_some());
+            let working_agent = tool.subagent.is_some() && tool.state == ToolState::Running;
+            let streams = tool.subagent.is_none() && tool.state == ToolState::Running && tool.output.is_some();
+            let open = if tool.state == ToolState::Running {
+                live_open(expanded, &key, detailed || plan || (style.live_details && (working_agent || streams)))
+            } else {
+                expanded.contains(&key) != (detailed || plan)
+            };
+            render_tool(tool, open, index, toggle, style, window, cx)
+        }
+        Block::Notice { level, text } => {
+            let color = match level.as_ref() {
+                "error" => danger,
+                "warning" => crate::theme::warning_text(cx),
+                _ => muted_foreground,
+            };
+            div().text_sm().text_color(color).child(text.clone()).into_any_element()
+        }
+        Block::Muted { text } => div().text_xs().text_color(muted_foreground).child(text.clone()).into_any_element(),
+        Block::Error { text } => v_flex()
+            .gap_1()
+            .p_3()
+            .rounded(radius)
+            .border_1()
+            .border_color(danger)
+            .text_sm()
+            .child(div().font_semibold().text_color(danger).child(i18n::text(locale, "chat.errorTitle")))
+            .child(div().child(text.clone()))
+            .into_any_element(),
+        Block::Swarm(run) => render_swarm(run, index, ctx, window, cx),
+    }
+}
+
+/// A coordinator's run of swarm calls on one line: her face, what the calls did, a link to the swarm pane; a click
+/// opens the calls themselves.
+fn render_swarm(run: &SwarmRun, index: usize, ctx: &TurnRender<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+    use crate::ui::optics::pet::{self, Look, Mood};
+    let TurnRender { expanded, toggle, style, .. } = *ctx;
+    let locale = style.locale;
+    let (muted_foreground, foreground, link, border) = {
+        let theme = cx.theme();
+        (theme.muted_foreground, theme.foreground, theme.link, theme.border)
+    };
+    let open = expanded.contains(&run.key);
+    let parts: Vec<String> = [("chat.swarmRunAdded", run.added), ("chat.swarmRunPosted", run.posted), ("chat.swarmRunWaited", run.waited), ("chat.swarmRunOther", run.other)]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(key, count)| i18n::format(locale, key, &[("count", &count)]))
+        .collect();
+    let chevron = animated_chevron(SharedString::from(format!("swarm-chev-{}", run.key)), open, window, cx);
+    let reveal = reveal_progress(SharedString::from(format!("swarm-reveal-{}", run.key)), open, window, cx);
+    let key = run.key.clone();
+    let toggle_run = toggle.clone();
+    let header = h_flex()
+        .id(ElementId::Name(format!("swarm-run-{}", run.key).into()))
+        .gap_2()
+        .items_center()
+        .text_sm()
+        .text_color(muted_foreground)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(foreground))
+        .on_click(move |_, window, cx| toggle_run(key.clone(), index, window, cx))
+        .child(div().flex_none().child(pet::portrait(Look::Lead, if run.failed { Mood::Error } else { Mood::Idle }, px(18.), false)))
+        .child(div().flex_none().font_medium().text_color(foreground).child(i18n::text(locale, "chat.swarmRun").to_owned()))
+        .child(div().min_w_0().truncate().text_xs().child(parts.join(" · ")))
+        .child(chevron)
+        .child(
+            div()
+                .id(ElementId::Name(format!("swarm-open-{}", run.key).into()))
+                .flex_none()
+                .text_xs()
+                .text_color(link)
+                .hover(|style| style.underline())
+                .child(i18n::text(locale, "agent.swarmOpen").to_owned())
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(crate::ui::agent::ShowSwarm), cx);
+                }),
+        );
+    if !open {
+        return header.into_any_element();
+    }
+    let inner: Vec<AnyElement> = run.blocks.iter().map(|block| render_block(block, false, index, ctx, window, cx)).collect();
+    let body = v_flex().ml(px(8.)).pl_3().gap_3().border_l_1().border_color(border).children(inner);
+    v_flex().gap_2().child(header).child(apply_reveal(reveal, body, cx)).into_any_element()
+}
+
 /// Draw one turn.
 pub fn render_turn(
     row: &TurnRow,
@@ -164,9 +291,9 @@ pub fn render_turn(
 ) -> AnyElement {
     let TurnRender { expanded, toggle, fork, style } = *ctx;
     let (locale, show_usage) = (style.locale, style.show_usage);
-    let (radius_lg, radius, muted, muted_foreground, foreground, danger) = {
+    let (radius_lg, muted, muted_foreground, foreground) = {
         let theme = cx.theme();
-        (theme.radius_lg, theme.radius, theme.muted, theme.muted_foreground, theme.foreground, theme.danger)
+        (theme.radius_lg, theme.muted, theme.muted_foreground, theme.foreground)
     };
     let mut column = v_flex().w_full().gap_3().px_4().py_2();
     if let Some((text, images)) = &row.user {
@@ -216,7 +343,6 @@ pub fn render_turn(
                 .child(chevron),
         );
     }
-    let detailed = style.step_detail == "detailed";
     let last_text_pos = row.live.then(|| {
         row.blocks.iter().rposition(|block| matches!(block, Block::Text { .. }))
     }).flatten();
@@ -224,68 +350,8 @@ pub fn render_turn(
         if position < row.answer_from && !steps_open {
             continue;
         }
-        let element = match block {
-            Block::Thinking { key, prepared, redacted, live, duration_ms, started_at, .. } => {
-                // Live thinking opens by itself unless the person turned that off; a click folds it either way.
-                let live_key = format!("live:{key}");
-                let open = if *live { live_open(expanded, &live_key, style.live_details) } else { expanded.contains(key) };
-                let fold = if *live { live_click(&live_key, open) } else { key.clone() };
-                render_thinking(
-                    ThinkingRender {
-                        key,
-                        prepared,
-                        redacted: *redacted,
-                        live: *live,
-                        duration_ms: *duration_ms,
-                        started_at: *started_at,
-                        open,
-                        fold,
-                        row: index,
-                        toggle,
-                        locale,
-                    },
-                    window,
-                    cx,
-                )
-            }
-            Block::Text { key, prepared, .. } => {
-                let live_fade = last_text_pos == Some(position);
-                crate::ui::markdown::markdown_prepared(ElementId::Name(format!("md-{key}").into()), prepared, live_fade).into_any_element()
-            }
-            Block::Tool(tool) => {
-                let key = tool_key(tool);
-                // The detailed style opens cards; a click toggles away from the default either way.
-                // Plan cards, working sub-agents, and streaming tool output open by default, yet remain foldable on click.
-                let plan = tool.result.as_ref().is_some_and(|result| result.plan.is_some());
-                let working_agent = tool.subagent.is_some() && tool.state == ToolState::Running;
-                let streams = tool.subagent.is_none() && tool.state == ToolState::Running && tool.output.is_some();
-                let open = if tool.state == ToolState::Running {
-                    live_open(expanded, &key, detailed || plan || (style.live_details && (working_agent || streams)))
-                } else {
-                    expanded.contains(&key) != (detailed || plan)
-                };
-                render_tool(tool, open, index, toggle, style, window, cx)
-            }
-            Block::Notice { level, text } => {
-                let color = match level.as_ref() {
-                    "error" => danger,
-                    "warning" => crate::theme::warning_text(cx),
-                    _ => muted_foreground,
-                };
-                div().text_sm().text_color(color).child(text.clone()).into_any_element()
-            }
-            Block::Muted { text } => div().text_xs().text_color(muted_foreground).child(text.clone()).into_any_element(),
-            Block::Error { text } => v_flex()
-                .gap_1()
-                .p_3()
-                .rounded(radius)
-                .border_1()
-                .border_color(danger)
-                .text_sm()
-                .child(div().font_semibold().text_color(danger).child(i18n::text(locale, "chat.errorTitle")))
-                .child(div().child(text.clone()))
-                .into_any_element(),
-        };
+        let live_fade = last_text_pos == Some(position);
+        let element = render_block(block, live_fade, index, ctx, window, cx);
         column = column.child(element);
     }
     if let Some(ms) = row.waiting_since.map(|since| since.elapsed().as_secs_f64() * 1000.).or(row.waiting) {

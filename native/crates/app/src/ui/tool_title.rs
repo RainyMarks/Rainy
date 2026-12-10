@@ -123,7 +123,7 @@ pub fn tool_title_in(locale: Locale, name: &str, args: &Map<String, Value>, cwd:
         "replan" => t("toolReplan", &[]),
         "swarm_add" => t("toolSwarmAdd", &[("name", &string(args, "name").unwrap_or_default())]),
         "swarm_post" => {
-            let to: Vec<String> = args.get("to").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|to| format!("@{to}")).collect();
+            let to: Vec<String> = args.get("to").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|to| format!("@{}", to.trim_start_matches('@'))).collect();
             t("toolSwarmPost", &[("to", &to.join(" "))])
         }
         "swarm_wait" => t("toolSwarmWait", &[]),
