@@ -4,6 +4,13 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.15 · 2026-12-10
+
+- **Swarm pane redone**: the pane has four pages: **Overview**, **Board**, **Members** and **Graph**. The overview shows the pet as the coordinator and every member as a kitten with a collar of its own colour, with how the work goes, the latest posts and what each member does; the board can be searched and folds long posts to four lines until you open them; the member list is grouped into working, waiting, done and stopped, with a search; the graph lays the parts of the work out as a hive around her, each cell with its kittens and how many are done. An external agent's team (Antigravity, Codex) is shown on the same pages. A member that reported and was given nothing new counts as done.
+- **A quieter chat**: a coordinator's run of adding members, posting and waiting (with the thinking between) folds into one line, such as "Swarm · added 2 · 1 posts · waited 2 times", which opens to show each step; **Open the swarm pane** beside it opens the pane. The step under way still shows on its own.
+- **The pet's cat form**: on the greeting page the pet now and then turns into a kitten that walks off to sit for a while or naps on the composer, so the page looks different from visit to visit. The companion beside a chat stays as she was.
+- **Fixed**: a post's recipients were shown as `@@name`.
+
 ## 5.0.14 · 2026-12-09
 
 - **Research mode**: the research pipeline no longer has a panel of its own. Type `/research` in the chat composer and the chat area turns into the research pipeline: pick the task folder, the run and the model, start, pause and check, and follow the stage, the spending, the ideas and the log as before; a project that is a research task itself (its folder has a `task.toml`) is picked for you. **Exit** at the top, or switching to another chat, returns to the chat while a running pipeline keeps going. The research pipeline entries in the More menu and the command palette are gone.
