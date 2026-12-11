@@ -375,25 +375,26 @@ impl Hub {
     }
 
     /// A turn of a swarm chat ended: a worker's reply goes to the coordinator; a coordinator gets what came meanwhile.
+    /// Every turn's usage counts toward the swarm's budget, the coordinator's own and stopped or removed workers'
+    /// included. A worker's turn counts as a worker turn whether it finished or was stopped; only a finished one is
+    /// reported.
     pub async fn turn_ended(&self, chat: &StoredChat, aborted: bool, usage: Option<&UsageSummary>) {
         let Some(link) = &chat.swarm else { return };
         self.clear_starting(&chat.id);
-        if link.coordinator == chat.id {
-            self.hand_over(&chat.id).await;
-            return;
-        }
-        if aborted || chat.archived {
-            return;
-        }
+        let coordinator = link.coordinator == chat.id;
         let trip = {
             let mut guards = self.guards.lock().unwrap();
             let guard = guards.entry(link.coordinator.clone()).or_default();
-            if guard.tripped.is_none() { guard.record_turn(usage) } else { None }
+            if coordinator { guard.record_usage(usage) } else { guard.record_turn(usage) }
         };
-        let reply = self.chats().ok().and_then(|chats| chats.last_reply(&chat.id)).unwrap_or_default();
-        let text = if reply.trim().is_empty() { l("（这一轮结束了，没有回复）", "(finished its turn without a reply)") } else { excerpt(reply.trim(), REPORT_CHARS) };
-        if let Err(error) = self.post(&link.coordinator, &link.name, &[COORDINATOR.to_owned()], &text, true).await {
-            log::warn!("[swarm {}] reporting @{} failed: {}", link.coordinator, link.name, error.message);
+        if coordinator {
+            self.hand_over(&chat.id).await;
+        } else if !aborted && !chat.archived {
+            let reply = self.chats().ok().and_then(|chats| chats.last_reply(&chat.id)).unwrap_or_default();
+            let text = if reply.trim().is_empty() { l("（这一轮结束了，没有回复）", "(finished its turn without a reply)") } else { excerpt(reply.trim(), REPORT_CHARS) };
+            if let Err(error) = self.post(&link.coordinator, &link.name, &[COORDINATOR.to_owned()], &text, true).await {
+                log::warn!("[swarm {}] reporting @{} failed: {}", link.coordinator, link.name, error.message);
+            }
         }
         if let Some(reason) = trip {
             log::warn!("[swarm {}] {reason}", link.coordinator);
@@ -515,5 +516,67 @@ impl Hub {
     /// The coordinator a chat belongs to.
     pub fn coordinator_of(&self, chat_id: &str) -> Option<String> {
         self.store.get(chat_id).and_then(|chat| chat.swarm).map(|link| link.coordinator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rainy_protocol::chat::SwarmLink;
+
+    use super::*;
+
+    fn chat(id: &str, coordinator: &str, name: &str, archived: bool) -> StoredChat {
+        StoredChat {
+            id: id.into(),
+            workspace_id: None,
+            cwd: String::new(),
+            title: String::new(),
+            created_at: 0.0,
+            updated_at: 0.0,
+            archived,
+            pinned: false,
+            model: None,
+            parent: None,
+            permission: None,
+            read_at: None,
+            worktree: None,
+            swarm: Some(SwarmLink { coordinator: coordinator.into(), name: name.into() }),
+            orchestrate: None,
+            orchestrate_phase: None,
+            orchestrate_note: None,
+            external_backend: None,
+            external_thread_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_workers_and_the_coordinator_count_toward_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::load(dir.path().join("chats")).unwrap();
+        let hub = Hub::new(dir.path().join("swarms"), store, Arc::new(RpcHub::default()));
+        hub.guards.lock().unwrap().insert("c".into(), BudgetGuard { max_tokens: 1000, ..BudgetGuard::default() });
+        let usage = UsageSummary { input: 300.0, output: 100.0, ..UsageSummary::default() };
+
+        // A worker stopped mid-turn, then one removed from the swarm: neither is reported, both are paid for.
+        hub.turn_ended(&chat("w1", "c", "w1", false), true, Some(&usage)).await;
+        hub.turn_ended(&chat("w2", "c", "w2", true), true, Some(&usage)).await;
+        {
+            let guards = hub.guards.lock().unwrap();
+            let guard = &guards["c"];
+            assert_eq!((guard.turns, guard.tokens), (2, 800));
+            assert!(guard.tripped.is_none());
+        }
+        assert!(hub.posts("c").is_empty());
+
+        // The coordinator's own turn adds tokens but no worker turn, and here trips the breaker.
+        hub.turn_ended(&chat("c", "c", COORDINATOR, false), false, Some(&usage)).await;
+        let guards = hub.guards.lock().unwrap();
+        let guard = &guards["c"];
+        assert_eq!((guard.turns, guard.tokens), (2, 1200));
+        assert!(guard.tripped.is_some());
+        drop(guards);
+        let posts = hub.posts("c");
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].auto && posts[0].from == COORDINATOR);
     }
 }

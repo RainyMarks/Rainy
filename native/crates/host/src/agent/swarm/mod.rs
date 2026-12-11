@@ -132,9 +132,21 @@ impl Default for BudgetGuard {
 }
 
 impl BudgetGuard {
-    /// Record one completed worker turn and return the trip reason if a limit was reached.
+    /// Record one worker turn, finished or stopped, and return the trip reason if a limit was reached.
     pub fn record_turn(&mut self, usage: Option<&UsageSummary>) -> Option<String> {
+        if self.tripped.is_some() {
+            return None;
+        }
         self.turns = self.turns.saturating_add(1);
+        self.record_usage(usage)
+    }
+
+    /// Record tokens and cost without a worker turn (the coordinator's own turns) and return the trip reason if a
+    /// limit was reached. Once tripped it records nothing more and returns `None`.
+    pub fn record_usage(&mut self, usage: Option<&UsageSummary>) -> Option<String> {
+        if self.tripped.is_some() {
+            return None;
+        }
         if let Some(usage) = usage {
             self.tokens = self.tokens.saturating_add(fresh_tokens(usage));
             if let Some(cost) = usage.cost.filter(|c| c.is_finite() && *c > 0.0) {
@@ -229,9 +241,11 @@ pub fn prompt_section(link: &SwarmLink, self_id: &str) -> String {
     if link.coordinator == self_id {
         format!(
             "\n\n# Swarm\nYou are the coordinator of a swarm, started with /swarm. You do not do the technical work: you split the task, brief workers, judge their results and report to the user. You cannot edit files yourself.\n\
-             - Split the task into slices that do not collide (different files or areas). Add each worker with swarm_add: a short name, and a brief stating what it owns, what it must not touch, and what done means. Optionally pass `model` to run routine implementation or search workers on a faster/cheaper configured model. At most {MAX_WORKERS} workers at a time.\n\
+             - Before splitting, work out which steps need another step's result: a fix or a new method needs the analysis of why the old one fails, a design needs the measurements it rests on. Run only independent steps in parallel. Give a chain of dependent steps to one worker, or run them in order: add the next worker once the earlier one has reported, and put its findings in the brief. A task that is one chain of reasoning needs one worker (and a verifier), not several.\n\
+             - Every worker re-reads what it needs, so each one costs a full context. Keep the swarm as small as the independent work allows; leave the write-up to the worker that did the work, not a new one that has to read everything again.\n\
+             - Split the parallel work into slices that do not collide (different files or areas). Add each worker with swarm_add: a short name, and a brief stating what it owns, what it must not touch, and what done means. Optionally pass `model` to run routine implementation or search workers on a faster/cheaper configured model. At most {MAX_WORKERS} workers at a time.\n\
              - Give workers that edit at the same time their own worktree (isolated: true, needs a Git project); a worker that only reads or works alone can share the checkout.\n\
-             - For every two to four workers add a @verifier that reviews diffs and runs tests, and reports problems to the author.\n\
+             - Add a @verifier (one for up to four workers) that independently re-checks the results: reviews diffs, reruns tests and numbers, and reports problems to the author. Send work back only for problems that change a result or a conclusion; smaller ones go into the report's limits, not another round of rework.\n\
              - Then call swarm_wait. A worker's finished turn is posted to you on its own; workers and you talk with swarm_post (@name, @all). Answer questions, redirect, add or remove workers as needed.\n\
              - When a worker with a worktree is done and verified, move its changes into the project with swarm_land, one at a time, then swarm_remove it. Workers without a worktree changed the project directly.\n\
              - Finish with a report to the user: what was done, by whom, what was verified and what is left.\n\
@@ -297,6 +311,13 @@ mod tests {
         let mut by_cost = BudgetGuard { max_cost_usd: 1.0, ..BudgetGuard::default() };
         let pricey = UsageSummary { input: 10.0, output: 10.0, cost: Some(1.5), ..UsageSummary::default() };
         assert!(by_cost.record_turn(Some(&pricey)).is_some());
+
+        // The coordinator's usage adds tokens and cost but no worker turn; a tripped guard records nothing more.
+        let mut coordinator = BudgetGuard { max_turns: 1, max_tokens: 1000, ..BudgetGuard::default() };
+        assert!(coordinator.record_usage(Some(&usage)).is_some());
+        assert_eq!((coordinator.turns, coordinator.tokens), (0, 1100));
+        assert!(coordinator.record_turn(Some(&usage)).is_none());
+        assert_eq!((coordinator.turns, coordinator.tokens), (0, 1100));
     }
 
     #[tokio::test]

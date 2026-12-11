@@ -439,7 +439,8 @@ impl Session {
             run
         };
         let aborted = run.as_ref().is_some_and(|run| run.aborted);
-        let turn_usage = run.as_ref().filter(|r| !r.aborted && r.requests > 0).map(|r| r.usage.clone());
+        // A stopped turn's requests were paid for too: the swarm's budget counts them.
+        let turn_usage = run.as_ref().filter(|r| r.requests > 0).map(|r| r.usage.clone());
         if let Some(run) = run {
             if run.aborted {
                 self.notice("stopped", l("已停止。", "Stopped.")).await;

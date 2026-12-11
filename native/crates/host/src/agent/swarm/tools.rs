@@ -39,7 +39,7 @@ impl SwarmAdd {
     pub fn new(hub: Arc<Hub>, coordinator: String) -> Self {
         let spec = spec(
             "swarm_add",
-            &format!("Add a named worker to the swarm: a new chat that starts on its brief right away and works in parallel with the others. At most {MAX_WORKERS} at a time."),
+            &format!("Add a named worker to the swarm: a new chat that starts on its brief right away and works in parallel with the others. At most {MAX_WORKERS} at a time. A step that needs another worker's result starts after that worker reports, with the result in its brief."),
             json!({
                 "type": "object",
                 "properties": {
