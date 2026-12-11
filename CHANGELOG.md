@@ -4,6 +4,11 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.16 · 2026-12-10
+
+- **A swarm's coordinator looks at dependencies before it splits the work**: it first works out which steps need another step's result, such as an improved method that needs the analysis of why the old one fails. Only independent steps run at once; a chain of dependent steps goes to one member, or the next member starts once the earlier one has reported, with its findings in the brief. The coordinator no longer adds a member only to write the summary, which had to read everything again, and the verifier sends work back only for problems that change a result or a conclusion; smaller ones go into the report's limits. This comes from a test on step-5 that compared a single agent with a swarm on three research tasks: the old coordinator had started "analyse the failures" and "design a better method" at the same time, so the new method never used the analysis. Rerun after the change, the traffic attribution task took the swarm 23 minutes instead of 36 and 2.14 million fresh tokens instead of 5.29 million.
+- **Fixed: the swarm's circuit breaker missed usage**: the turn a member was in when the coordinator removed or stopped it, and the coordinator's own turns, did not count toward the breaker. Both now count toward its token and cost limits.
+
 ## 5.0.15 · 2026-12-10
 
 - **Swarm pane redone**: the pane has four pages: **Overview**, **Board**, **Members** and **Graph**. The overview shows the pet as the coordinator and every member as a kitten with a collar of its own colour, with how the work goes, the latest posts and what each member does; the board can be searched and folds long posts to four lines until you open them; the member list is grouped into working, waiting, done and stopped, with a search; the graph lays the parts of the work out as a hive around her, each cell with its kittens and how many are done. An external agent's team (Antigravity, Codex) is shown on the same pages. A member that reported and was given nothing new counts as done.
