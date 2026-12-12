@@ -4,6 +4,11 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.17 · 2026-12-11
+
+- **Fixed: swarm reports showed up as your own messages**: members' reports and board posts used to be saved in the coordinator's chat as user messages, so a large `[Swarm board]` block appeared in the chat as if you had written it. They are now saved as swarm context and fold into one "Swarm · board updates received: N" row; opening it shows each post's author and text, without repeating the member list. When a board update wakes the coordinator, the previous answer, its usage and its fork point stay on their own row. These updates no longer appear in the queue above the composer, no longer trigger automatic change acceptance, and memory no longer treats them as something you said. Chats saved by earlier versions display the same way when opened; their files are not rewritten.
+- **The sidebar folds swarm members by default**: a coordinator's member list starts collapsed; click the arrow beside the coordinator to expand it. The member you are viewing, members waiting for your approval and members in a multi-selection stay visible while it is collapsed.
+
 ## 5.0.16 · 2026-12-10
 
 - **A swarm's coordinator looks at dependencies before it splits the work**: it first works out which steps need another step's result, such as an improved method that needs the analysis of why the old one fails. Only independent steps run at once; a chain of dependent steps goes to one member, or the next member starts once the earlier one has reported, with its findings in the brief. The coordinator no longer adds a member only to write the summary, which had to read everything again, and the verifier sends work back only for problems that change a result or a conclusion; smaller ones go into the report's limits. This comes from a test on step-5 that compared a single agent with a swarm on three research tasks: the old coordinator had started "analyse the failures" and "design a better method" at the same time, so the new method never used the analysis. Rerun after the change, the traffic attribution task took the swarm 23 minutes instead of 36 and 2.14 million fresh tokens instead of 5.29 million.
