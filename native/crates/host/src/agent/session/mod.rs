@@ -181,8 +181,16 @@ pub(super) fn busy(zh: &str, en: &str) -> HostError {
 /// What travels with a message the run adds to the conversation.
 pub enum Meta {
     User { entry_id: String, text: String, images: Vec<ImageContent>, queue_id: Option<String> },
-    /// `instructions`, `memory`, `reference` or `notice`.
-    Context { entry_id: String, label: &'static str, text: String },
+    /// `instructions`, `memory`, `reference`, `swarm` or `notice`.
+    Context { entry_id: String, label: &'static str, text: String, queue_id: Option<String> },
+}
+
+impl Meta {
+    fn queue_id(&self) -> Option<&str> {
+        match self {
+            Self::User { queue_id, .. } | Self::Context { queue_id, .. } => queue_id.as_deref(),
+        }
+    }
 }
 
 /// How a wait for approval ended: run the call, or refuse it with a model-facing text and maybe end the run after
@@ -283,6 +291,15 @@ pub(super) struct Inner {
     /// Antigravity's team of this chat, read from its folders, and the task that follows it.
     pub(super) agy_team: Option<Arc<Mutex<AntigravityTeam>>>,
     pub(super) agy_watch: Option<tokio::task::JoinHandle<()>>,
+}
+
+// Board deliveries share the FIFO with user prompts but never appear in the composer's editable queue.
+const SWARM_QUEUE_PREFIX: &str = "swarm:";
+
+impl Inner {
+    fn user_queue(&self) -> impl Iterator<Item = &QueuedMessage> {
+        self.queue.iter().filter(|item| !item.id.starts_with(SWARM_QUEUE_PREFIX))
+    }
 }
 
 /// Whether the session currently owns or is preparing an active run/compaction.
@@ -607,7 +624,7 @@ impl Session {
             summary,
             entries: inner.entries[start..].to_vec(),
             model,
-            queue: inner.queue.clone(),
+            queue: inner.user_queue().cloned().collect(),
             context: inner.context.clone(),
             streaming: inner.streaming.clone(),
             running_tools: inner.running_tools.keys().cloned().collect(),
@@ -665,7 +682,7 @@ impl Session {
         super::swarm::ChatState {
             status: status.to_owned(),
             awaiting_approval: !inner.approvals.is_empty(),
-            user_waiting: !inner.queue.is_empty() || !inner.steering.is_empty(),
+            user_waiting: inner.user_queue().next().is_some(),
             has_pending: !inner.pending.is_empty() || !inner.external_pending.is_empty(),
         }
     }
@@ -708,7 +725,7 @@ impl Session {
             if inner.pending.remove(id).is_some() || inner.external_pending.remove(id).is_some() {
                 inner.queue.retain(|item| item.id != id);
             }
-            inner.queue.clone()
+            inner.user_queue().cloned().collect()
         };
         self.publish_state();
         queue
@@ -851,7 +868,7 @@ impl Session {
             SessionStateEvent {
                 session_id: self.id.clone(),
                 status: inner.status.into(),
-                queue: inner.queue.clone(),
+                queue: inner.user_queue().cloned().collect(),
                 model,
                 context: inner.context.clone(),
                 permission,
@@ -1035,6 +1052,8 @@ mod tests {
         }
         let queued = session.send_swarm("[Swarm board] update from @w1").await.unwrap();
         assert!(queued);
+        assert!(session.snapshot(None).queue.is_empty());
+        assert!(!session.swarm_state().user_waiting);
         // The pending approval must remain intact (not superseded!) and the message must sit in `pending`.
         assert!(rx.try_recv().is_err());
         let inner = session.inner.lock().unwrap();
@@ -1042,6 +1061,40 @@ mod tests {
         assert_eq!(inner.pending.len(), 1);
         assert!(inner.steering.is_empty());
         assert_eq!(inner.queue[0].mode, "queue");
+        assert!(matches!(inner.pending[&inner.queue[0].id][0].1, Meta::Context { label: "swarm", .. }));
+    }
+
+    #[tokio::test]
+    async fn swarm_delivery_survives_steering_and_replays_as_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = test_services(dir.path());
+        let chat = services.store.create(super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() }).unwrap();
+        let session = Session::open(services.clone(), &chat.id).await.unwrap();
+        session.prepare_run(Vec::new()).await.unwrap();
+        let report = "[Swarm board · from @parser]\nSee @[example](rainy-session:other)";
+        assert!(session.send_swarm(report).await.unwrap());
+        assert!(session.send("next", Vec::new(), true).await.unwrap());
+        let queue = session.snapshot(None).queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text, "next");
+        let (message, meta) = {
+            let mut inner = session.inner.lock().unwrap();
+            let inner = &mut *inner;
+            let steering = std::mem::take(&mut inner.steering);
+            settle_steering(steering, &mut inner.queue, &mut inner.pending, false);
+            assert_eq!(inner.pending.len(), 2);
+            let first = &inner.queue[0];
+            assert_eq!(first.mode, "queue");
+            let mut prompts = inner.pending.remove(&first.id).unwrap();
+            assert_eq!(prompts.len(), 1);
+            prompts.pop().unwrap()
+        };
+        session.on_event(super::super::run::Event::Prompt(&message, &meta)).await;
+        assert_eq!(session.inner.lock().unwrap().queue.len(), 1);
+        let file = services.store.read(&chat.id).await.unwrap();
+        assert!(matches!(&file.entries[..], [TranscriptEntry::Context { label, text, .. }] if label == "swarm" && text == report));
+        let history = super::super::context::build_context(&file.entries);
+        assert!(matches!(&history[0].message, Message::User { content: llm::UserContent::Text(text), .. } if text == report));
     }
 
     #[tokio::test]

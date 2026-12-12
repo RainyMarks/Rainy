@@ -8,7 +8,7 @@ use rainy_protocol::chat::{AssistantBlock, ImageContent, QueuedMessage, Transcri
 use super::super::context::{SESSION_REFERENCE, build_context, model_user_text};
 use super::super::llm::{Message, Part, UserContent};
 use super::super::store::MetaPatch;
-use super::{Approval, MAX_REFERENCES, Meta, SUPERSEDED, Session, StartGuard, busy, is_busy, no_model, reference_snapshot, refusal};
+use super::{Approval, MAX_REFERENCES, Meta, SUPERSEDED, SWARM_QUEUE_PREFIX, Session, StartGuard, busy, is_busy, no_model, reference_snapshot, refusal};
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
 use crate::text::now_ms;
@@ -97,45 +97,36 @@ impl Session {
             return Err(HostError::new("closed", l("对话正在关闭。", "This chat is closing.")));
         }
         let _ = self.resolved().ok_or_else(no_model)?;
-        let (message, meta, references) = self.user_message(text, Vec::new()).await;
-        let mut prepared = Some((message, meta, references));
-        let queued = {
+        // Board posts are model context. Only a person can reference another chat or start a new user turn.
+        let (message, mut meta) = context_message("swarm", text.to_owned());
+        {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
                 return Err(HostError::new("closed", l("对话正在关闭。", "This chat is closing.")));
             }
             if is_busy(&inner) {
-                let (message, meta, references) = prepared.take().unwrap();
-                let queue_id = uuid::Uuid::new_v4().to_string();
-                let Meta::User { entry_id, text: shown, images, .. } = meta else { unreachable!() };
-                let meta = Meta::User { entry_id, text: shown, images, queue_id: Some(queue_id.clone()) };
-                let messages: Vec<(Message, Meta)> = std::iter::once((message, meta)).chain(references).collect();
+                let Meta::Context { entry_id, queue_id, .. } = &mut meta else { unreachable!() };
+                let id = format!("{SWARM_QUEUE_PREFIX}{entry_id}");
+                *queue_id = Some(id.clone());
                 // Never preempt when waiting for user approval; queue safely into `pending`.
                 let can_steer = inner.approvals.is_empty() && inner.run.is_some();
                 inner.queue.push(QueuedMessage {
-                    id: queue_id.clone(),
-                    text: text.to_owned(),
+                    id: id.clone(),
+                    text: String::new(),
                     mode: if can_steer { "steer" } else { "queue" }.into(),
                     image_count: 0,
                 });
                 if can_steer {
-                    inner.steering.extend(messages);
+                    inner.steering.push((message, meta));
                 } else {
-                    inner.pending.insert(queue_id, messages);
+                    inner.pending.insert(id, vec![(message, meta)]);
                 }
-                true
-            } else {
-                inner.starting = true;
-                false
+                return Ok(true);
             }
-        };
-        if queued {
-            self.publish_state();
-            return Ok(true);
+            inner.starting = true;
         }
         let guard = StartGuard::new(self);
-        let (message, meta, references) = prepared.unwrap();
-        self.start_run_claimed(std::iter::once((message, meta)).chain(references).collect(), guard).await?;
+        self.start_run_claimed(vec![(message, meta)], guard).await?;
         Ok(false)
     }
 
@@ -259,26 +250,23 @@ impl Session {
 }
 
 pub(super) fn context_message(label: &'static str, text: String) -> (Message, Meta) {
-    (Message::user(text.clone()), Meta::Context { entry_id: uuid::Uuid::new_v4().to_string(), label, text })
+    (Message::user(text.clone()), Meta::Context { entry_id: uuid::Uuid::new_v4().to_string(), label, text, queue_id: None })
 }
 
-/// What was steered into a run that ended before its next request. A user's message, with the chats it references,
-/// waits under its queue id to be sent like a queued message, unless the run was stopped, which discards it;
-/// instructions found for the ended run are dropped. Nothing steered reaches a later run unasked.
+/// Requeue undelivered user prompts (with their references) and board deliveries in order. A stopped run
+/// discards both. Instructions found for the ended run never carry over.
 pub(super) fn settle_steering(steering: Vec<(Message, Meta)>, queue: &mut Vec<QueuedMessage>, pending: &mut HashMap<String, Vec<(Message, Meta)>>, aborted: bool) {
     let mut owner: Option<String> = None;
     for (message, meta) in steering {
-        match &meta {
-            Meta::User { queue_id: Some(id), .. } => {
-                owner = Some(id.clone());
-                if aborted {
-                    queue.retain(|item| item.id != *id);
-                } else if let Some(item) = queue.iter_mut().find(|item| item.id == *id) {
-                    item.mode = "queue".into();
-                }
+        if let Some(id) = meta.queue_id() {
+            owner = Some(id.to_owned());
+            if aborted {
+                queue.retain(|item| item.id != id);
+            } else if let Some(item) = queue.iter_mut().find(|item| item.id == id) {
+                item.mode = "queue".into();
             }
-            Meta::Context { label: "reference", .. } => {}
-            _ => owner = None,
+        } else if !matches!(meta, Meta::Context { label: "reference", .. }) {
+            owner = None;
         }
         if let Some(id) = owner.as_ref().filter(|_| !aborted) {
             pending.entry(id.clone()).or_default().push((message, meta));

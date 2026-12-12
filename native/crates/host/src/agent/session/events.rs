@@ -19,19 +19,23 @@ use crate::text::now_ms;
 impl Session {
     pub(super) async fn on_event(&self, event: Event<'_, Meta>) {
         match event {
-            Event::Prompt(message, meta) => match meta {
-                Meta::User { entry_id, text, images, queue_id } => {
-                    if let Some(queue_id) = queue_id {
-                        self.inner.lock().unwrap().queue.retain(|item| item.id != *queue_id);
-                        self.publish_state();
+            Event::Prompt(message, meta) => {
+                if let Some(queue_id) = meta.queue_id() {
+                    self.inner.lock().unwrap().queue.retain(|item| item.id != queue_id);
+                    self.publish_state();
+                }
+                let ts = message.timestamp();
+                let entry = match meta {
+                    Meta::User { entry_id, text, images, .. } => {
+                        let images = (!images.is_empty()).then(|| images.clone());
+                        TranscriptEntry::User { id: entry_id.clone(), ts, text: text.clone(), images }
                     }
-                    let images = (!images.is_empty()).then(|| images.clone());
-                    self.append(TranscriptEntry::User { id: entry_id.clone(), ts: message.timestamp(), text: text.clone(), images }).await;
-                }
-                Meta::Context { entry_id, label, text } => {
-                    self.append(TranscriptEntry::Context { id: entry_id.clone(), ts: message.timestamp(), label: (*label).into(), text: text.clone(), reverted: None }).await;
-                }
-            },
+                    Meta::Context { entry_id, label, text, .. } => {
+                        TranscriptEntry::Context { id: entry_id.clone(), ts, label: (*label).into(), text: text.clone(), reverted: None }
+                    }
+                };
+                self.append(entry).await;
+            }
             Event::ReplyStarted => {
                 let mut inner = self.inner.lock().unwrap();
                 inner.stream_sent = None;

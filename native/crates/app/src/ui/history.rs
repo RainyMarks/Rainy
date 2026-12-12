@@ -125,6 +125,8 @@ pub struct HistoryPanel {
     searching: bool,
     /// Sidebar groups the user folded, and how many chats past [`GROUP_LIMIT`] a group shows, by group key.
     folded: HashSet<String>,
+    /// Worker lists start collapsed, independently of their project.
+    expanded_swarms: HashSet<String>,
     extra: HashMap<String, usize>,
     /// The sidebar row under the pointer and the one whose menu is open; both show their menu button.
     hovered: Option<String>,
@@ -206,6 +208,7 @@ impl HistoryPanel {
             sidebar: false,
             searching: false,
             folded: HashSet::new(),
+            expanded_swarms: HashSet::new(),
             extra: HashMap::new(),
             hovered: None,
             menu_open: None,
@@ -564,7 +567,7 @@ impl HistoryPanel {
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when(unread, |title| title.font_weight(FontWeight::MEDIUM)).child(title))
             .when_some(external_badge(summary, cx), |this, badge| this.child(badge))
             .when_some(workers_progress, |this, progress| {
-                let key = swarm_key(&summary.id);
+                let key = summary.id.clone();
                 this.child(
                     div()
                         .id(ElementId::Name(format!("swarm-fold-{}", summary.id).into()))
@@ -584,8 +587,8 @@ impl HistoryPanel {
                             cx.stop_propagation();
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.folded.remove(&key) {
-                                this.folded.insert(key.clone());
+                            if !this.expanded_swarms.remove(&key) {
+                                this.expanded_swarms.insert(key.clone());
                             }
                             cx.notify();
                         })),
@@ -984,22 +987,24 @@ impl HistoryPanel {
             if workers.is_empty() {
                 rows.push(self.render_sidebar_row(summary, SidebarRowSpec { folder: None, snippet: None, depth, workers_progress: None, now_ms }, cx));
             } else {
-                let open = !self.folded.contains(&swarm_key(&summary.id));
+                let open = self.expanded_swarms.contains(&summary.id);
                 let presence = Presence::new(SharedString::from(format!("history-swarm-{}", summary.id)), open)
                     .transition(Transition::new(Duration::from_millis(160)))
                     .sample(window, cx);
                 rows.push(self.render_sidebar_row(summary, SidebarRowSpec { folder: None, snippet: None, depth, workers_progress: Some(presence.progress), now_ms }, cx));
+                let mut worker_rows = Vec::new();
+                for worker in workers {
+                    if presence.should_render() || visible_when_folded(worker, self.store.read(cx).selected.as_deref(), &self.chosen) {
+                        worker_rows.push(self.render_sidebar_row(worker, SidebarRowSpec { folder: None, snippet: None, depth: depth + 1, workers_progress: None, now_ms }, cx));
+                    }
+                }
                 if presence.should_render() {
-                    let worker_rows: Vec<AnyElement> = workers
-                        .iter()
-                        .map(|worker| {
-                            self.render_sidebar_row(worker, SidebarRowSpec { folder: None, snippet: None, depth: depth + 1, workers_progress: None, now_ms }, cx)
-                        })
-                        .collect();
                     let body = v_flex().w_full().gap_px().opacity(presence.progress).children(worker_rows).into_any_element();
                     rows.push(
                         MotionReveal::new(ElementId::Name(format!("history-swarm-reveal-{}", summary.id).into()), presence.progress, body).into_any_element(),
                     );
+                } else {
+                    rows.extend(worker_rows);
                 }
             }
         }
@@ -1172,9 +1177,9 @@ pub(crate) fn ago_from(now_ms: f64, updated_ms: f64, zh: bool) -> String {
     crate::i18n::format(locale, key, &[("count", &number)])
 }
 
-/// The folding key of a swarm coordinator's workers in the sidebar.
-fn swarm_key(coordinator: &str) -> String {
-    format!("swarm:{coordinator}")
+/// Keep the active worker, pending decisions and bulk selections reachable even in a collapsed swarm.
+fn visible_when_folded(worker: &SessionSummary, selected: Option<&str>, chosen: &HashSet<String>) -> bool {
+    selected == Some(worker.id.as_str()) || worker.awaiting_approval == Some(true) || chosen.contains(&worker.id)
 }
 
 /// A group's chats in their order, each with the swarm workers it coordinates, oldest first, taken from their own
@@ -1766,6 +1771,19 @@ mod tests {
         assert!(found(&one, "新对话", &words("登录")));
         assert!(found(&one, "新对话", &words("rainy 修复")));
         assert!(!found(&one, "新对话", &words("rainy 注册")));
+    }
+
+    #[test]
+    fn collapsed_swarm_keeps_only_selected_workers_and_approvals_visible() {
+        let mut worker = chat("w", None, "C:\\home", 1., false);
+        let mut chosen = HashSet::new();
+        assert!(!visible_when_folded(&worker, Some("lead"), &chosen));
+        assert!(visible_when_folded(&worker, Some("w"), &chosen));
+        worker.awaiting_approval = Some(true);
+        assert!(visible_when_folded(&worker, Some("lead"), &chosen));
+        worker.awaiting_approval = None;
+        chosen.insert(worker.id.clone());
+        assert!(visible_when_folded(&worker, None, &chosen));
     }
 
     #[test]

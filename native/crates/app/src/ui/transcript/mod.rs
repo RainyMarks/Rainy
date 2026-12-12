@@ -223,12 +223,26 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
             .child(div().font_semibold().text_color(danger).child(i18n::text(locale, "chat.errorTitle")))
             .child(div().child(text.clone()))
             .into_any_element(),
+        Block::SwarmPost { key, text } => {
+            let posts = crate::store::chat::board_posts(text);
+            if posts.is_empty() {
+                return crate::ui::markdown::typed_text(ElementId::Name(format!("swarm-post-{key}").into()), text).into_any_element();
+            }
+            v_flex()
+                .gap_3()
+                .children(posts.into_iter().enumerate().map(|(i, (author, body))| {
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().font_medium().text_color(muted_foreground).child(author.to_owned()))
+                        .child(crate::ui::markdown::typed_text(ElementId::Name(format!("swarm-post-{key}-{i}").into()), body))
+                }))
+                .into_any_element()
+        }
         Block::Swarm(run) => render_swarm(run, index, ctx, window, cx),
     }
 }
 
-/// A coordinator's run of swarm calls on one line: her face, what the calls did, a link to the swarm pane; a click
-/// opens the calls themselves.
+/// One expandable row for a run of board updates and swarm calls, with a link to the swarm pane.
 fn render_swarm(run: &SwarmRun, index: usize, ctx: &TurnRender<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
     use crate::ui::optics::pet::{self, Look, Mood};
     let TurnRender { expanded, toggle, style, .. } = *ctx;
@@ -238,11 +252,17 @@ fn render_swarm(run: &SwarmRun, index: usize, ctx: &TurnRender<'_>, window: &mut
         (theme.muted_foreground, theme.foreground, theme.link, theme.border)
     };
     let open = expanded.contains(&run.key);
-    let parts: Vec<String> = [("chat.swarmRunAdded", run.added), ("chat.swarmRunPosted", run.posted), ("chat.swarmRunWaited", run.waited), ("chat.swarmRunOther", run.other)]
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(key, count)| i18n::format(locale, key, &[("count", &count)]))
-        .collect();
+    let parts: Vec<String> = [
+        ("chat.swarmRunReceived", run.received),
+        ("chat.swarmRunAdded", run.added),
+        ("chat.swarmRunPosted", run.posted),
+        ("chat.swarmRunWaited", run.waited),
+        ("chat.swarmRunOther", run.other),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(key, count)| i18n::format(locale, key, &[("count", &count)]))
+    .collect();
     let chevron = animated_chevron(SharedString::from(format!("swarm-chev-{}", run.key)), open, window, cx);
     let reveal = reveal_progress(SharedString::from(format!("swarm-reveal-{}", run.key)), open, window, cx);
     let key = run.key.clone();

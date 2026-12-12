@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use rainy_protocol::{
     AssistantMessage, SessionEntryEvent, SessionSnapshot, SessionStateEvent, SessionToolEvent, StreamUpdate,
     TranscriptEntry, apply_stream_patch,
 };
+use regex::Regex;
 use serde_json::Value;
 
 /// Entries loaded when a chat opens; older ones load on demand.
@@ -51,7 +53,13 @@ pub struct ChatView {
 }
 
 impl ChatView {
-    pub fn new(snapshot: SessionSnapshot, whole: bool) -> Self {
+    pub fn new(mut snapshot: SessionSnapshot, whole: bool) -> Self {
+        if let Some(link) = &snapshot.summary.swarm {
+            let coordinator = link.coordinator == snapshot.summary.id;
+            for entry in &mut snapshot.entries {
+                restore_board_context(entry, coordinator);
+            }
+        }
         let tools = snapshot.running_tools.iter().map(|id| (id.clone(), RunningTool::default())).collect();
         let truncated = !whole && snapshot.entries.len() >= INITIAL_ENTRIES;
         let mut entry_ids = HashSet::with_capacity(snapshot.entries.len());
@@ -62,7 +70,7 @@ impl ChatView {
             if let TranscriptEntry::Context { reverted: Some(ids), .. } = entry {
                 reverted_ids.extend(ids.iter().cloned());
             }
-            push_turn_range(&mut turn_ranges, idx, entry);
+            push_turn_range(&mut turn_ranges, &snapshot.entries, idx);
         }
         Self { snapshot, tools, truncated, revision: 0, thinking_since: None, changed_at: std::time::Instant::now(), entry_ids, reverted_ids, turn_ranges }
     }
@@ -124,8 +132,8 @@ impl ChatView {
             self.reverted_ids.extend(ids.iter().cloned());
         }
         let idx = self.snapshot.entries.len();
-        push_turn_range(&mut self.turn_ranges, idx, &event.entry);
         self.snapshot.entries.push(event.entry);
+        push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
         self.touched()
     }
 
@@ -186,9 +194,53 @@ impl ChatView {
     }
 }
 
-fn push_turn_range(turns: &mut Vec<TurnRange>, idx: usize, entry: &TranscriptEntry) {
+/// The board sends a digest with a roster to the coordinator and one post to a worker. Only the
+/// author and message body belong in the expanded row. The roster is available in the swarm pane.
+pub fn board_posts(text: &str) -> Vec<(&str, &str)> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\A|\n\n)(@[a-z0-9][a-z0-9-]{0,23}) → @[a-z0-9-]+(?: @[a-z0-9-]+)*(?: \(turn report\))?:\n").unwrap()
+    });
+    if let Some((sender, body)) = text.strip_prefix("[Swarm board · from ").and_then(|rest| rest.split_once("]\n")) {
+        if let Some(name) = sender.strip_prefix('@')
+            && (1..=24).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !body.trim().is_empty()
+        {
+            return vec![(sender, body)];
+        }
+        return Vec::new();
+    }
+    let Some((digest, _)) = text.strip_prefix("[Swarm board]\n").and_then(|rest| rest.rsplit_once("\n\nMembers:\n")) else { return Vec::new() };
+    let mut headers = HEADER.captures_iter(digest).peekable();
+    let mut posts = Vec::new();
+    while let Some(header) = headers.next() {
+        let (Some(line), Some(sender)) = (header.get(0), header.get(1)) else { continue };
+        if posts.is_empty() && line.start() != 0 {
+            return Vec::new();
+        }
+        let end = headers.peek().and_then(|next| next.get(0)).map_or(digest.len(), |next| next.start());
+        posts.push((sender.as_str(), &digest[line.end()..end]));
+    }
+    posts
+}
+
+/// Older Hosts saved deliveries as user entries. Only recognize complete envelopes for the receiving role
+/// in a loaded swarm. Live user input stays literal, and the chat file is untouched.
+fn restore_board_context(entry: &mut TranscriptEntry, coordinator: bool) {
+    let TranscriptEntry::User { id, ts, text, images: None } = entry else { return };
+    if coordinator == text.starts_with("[Swarm board]\n") && !board_posts(text).is_empty() {
+        *entry = TranscriptEntry::Context { id: std::mem::take(id), ts: *ts, label: "swarm".into(), text: std::mem::take(text), reverted: None };
+    }
+}
+
+fn push_turn_range(turns: &mut Vec<TurnRange>, entries: &[TranscriptEntry], idx: usize) {
+    let entry = &entries[idx];
     if matches!(entry, TranscriptEntry::User { .. }) {
         turns.push(TurnRange { user: Some(idx), items: (idx + 1)..(idx + 1) });
+    } else if matches!(entry, TranscriptEntry::Context { label, .. } if label == "swarm")
+        && idx > 0 && matches!(entries[idx - 1], TranscriptEntry::Turn { .. })
+    {
+        // An idle coordinator woke up. Keep the preceding answer, usage and fork point on its own row.
+        turns.push(TurnRange { user: None, items: idx..(idx + 1) });
     } else if let Some(last) = turns.last_mut() {
         last.items.end = idx + 1;
     } else {
@@ -204,21 +256,14 @@ pub struct Turn<'a> {
     pub items: Vec<&'a TranscriptEntry>,
 }
 
-/// Entries grouped into turns; entries before the first user message form a leading turn without one.
+/// Entries grouped into the same turns as the incremental view.
 #[cfg(test)]
 pub fn group_turns(entries: &[TranscriptEntry]) -> Vec<Turn<'_>> {
-    let mut turns: Vec<Turn<'_>> = Vec::new();
-    for entry in entries {
-        if matches!(entry, TranscriptEntry::User { .. }) {
-            turns.push(Turn { user: Some(entry), items: Vec::new() });
-        } else {
-            if turns.is_empty() {
-                turns.push(Turn { user: None, items: Vec::new() });
-            }
-            turns.last_mut().expect("a turn").items.push(entry);
-        }
+    let mut turns = Vec::new();
+    for idx in 0..entries.len() {
+        push_turn_range(&mut turns, entries, idx);
     }
-    turns
+    turns.into_iter().map(|range| Turn { user: range.user.map(|idx| &entries[idx]), items: entries[range.items].iter().collect() }).collect()
 }
 
 /// The visible text of an assistant message.
@@ -296,6 +341,33 @@ mod tests {
         assert!(ChatView::new(long.clone(), false).truncated);
         assert!(!ChatView::new(long, true).truncated);
         assert!(!ChatView::new(snapshot(), false).truncated);
+    }
+
+    #[test]
+    fn board_digest_shows_each_author_without_repeating_the_roster() {
+        let text = "[Swarm board]\n@a → @coordinator @b:\npart one\n\nMembers:\ninside the post\n\n@b → @coordinator (turn report):\npart two\n\nMembers:\n@b — idle";
+        assert_eq!(board_posts(text), [("@a", "part one\n\nMembers:\ninside the post"), ("@b", "part two")]);
+        assert_eq!(board_posts("[Swarm board · from @coordinator]\nwork"), [("@coordinator", "work")]);
+        assert!(board_posts("[Swarm board]\nwhy is this here?").is_empty());
+    }
+
+    #[test]
+    fn only_restore_legacy_deliveries_for_the_matching_swarm_role() {
+        let mut snapshot = snapshot();
+        let post = "[Swarm board · from @coordinator]\ncheck";
+        snapshot.entries = serde_json::from_value(json!([
+            {"id": "a", "kind": "user", "text": post},
+            {"id": "b", "kind": "user", "text": "[Swarm board]\nwhy is this here?"},
+            {"id": "c", "kind": "user", "text": "[Swarm board · from @coordinator]"}
+        ])).unwrap();
+        assert_eq!(ChatView::new(snapshot.clone(), true).turn_ranges().len(), 3);
+        snapshot.summary.swarm = Some(rainy_protocol::SwarmLink { coordinator: "lead".into(), name: "parser".into() });
+        let mut view = ChatView::new(snapshot, true);
+        assert!(matches!(&view.snapshot.entries[0], TranscriptEntry::Context { label, .. } if label == "swarm"));
+        assert!(view.snapshot.entries[1..].iter().all(|entry| matches!(entry, TranscriptEntry::User { .. })));
+        let typed = serde_json::from_value(json!({"id": "d", "kind": "user", "text": post})).unwrap();
+        view.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: typed });
+        assert_eq!(view.turn_ranges().last().unwrap().user, Some(3));
     }
 
     #[test]

@@ -328,22 +328,32 @@ fn swarm_call(block: &Block) -> Option<&ToolRow> {
     }
 }
 
-/// Fold each run of two or more finished swarm calls, with the finished thinking before and between them, into one
-/// [`Block::Swarm`]: a coordinator adds members, posts and waits many times a turn, one row each said little.
+/// Fold even a single board delivery, or a run of two or more finished swarm calls. Leave live tools
+/// and the thinking after the last call visible.
 fn fold_swarm(blocks: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(blocks.len());
     let mut at = 0;
     while at < blocks.len() {
         let mut end = at;
-        let mut last = None;
-        while end < blocks.len() && (swarm_call(&blocks[end]).is_some() || matches!(blocks[end], Block::Thinking { live: false, .. })) {
-            if swarm_call(&blocks[end]).is_some() {
-                last = Some(end);
+        let mut last = at;
+        let mut first = None;
+        let mut received = 0;
+        let mut calls = Vec::new();
+        while let Some(block) = blocks.get(end) {
+            if let Some(tool) = swarm_call(block) {
+                first.get_or_insert(&tool.call_id);
+                calls.push(tool);
+                last = end;
+            } else if let Block::SwarmPost { key, .. } = block {
+                first.get_or_insert(key);
+                received += 1;
+                last = end;
+            } else if !matches!(block, Block::Thinking { live: false, .. }) {
+                break;
             }
             end += 1;
         }
-        let calls: Vec<&ToolRow> = blocks[at..end].iter().filter_map(swarm_call).collect();
-        let Some(last) = last.filter(|_| calls.len() >= 2) else {
+        let Some(first) = first.filter(|_| received > 0 || calls.len() >= 2) else {
             out.push(blocks[at].clone());
             at += 1;
             continue;
@@ -351,10 +361,11 @@ fn fold_swarm(blocks: Vec<Block>) -> Vec<Block> {
         let count = |name: &str| calls.iter().filter(|tool| tool.name.as_ref() == name).count();
         let (added, posted, waited) = (count("swarm_add"), count("swarm_post"), count("swarm_wait"));
         out.push(Block::Swarm(SwarmRun {
-            key: format!("swarm:{}", calls[0].call_id).into(),
+            key: format!("swarm:{first}").into(),
             blocks: blocks[at..=last].to_vec().into(),
             added,
             posted,
+            received,
             waited,
             other: calls.len() - added - posted - waited,
             failed: calls.iter().any(|tool| tool.state == ToolState::Failed),
@@ -565,8 +576,9 @@ fn assistant_blocks(input: AssistantBlocksInput<'_>, out: &mut Vec<Block>) {
 }
 
 fn turn_key<'a>(entries: &'a [TranscriptEntry], range: &TurnRange) -> &'a str {
-    match range.user.and_then(|idx| entries.get(idx)) {
+    match entries.get(range.user.unwrap_or(range.items.start)) {
         Some(TranscriptEntry::User { id, .. }) => id,
+        Some(TranscriptEntry::Context { id, label, .. }) if label == "swarm" => id,
         _ => "lead",
     }
 }
@@ -693,6 +705,9 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
                 let freed = format_tokens((tokens_before - tokens_after).max(0.0));
                 let text = i18n::format(locale, "chat.clearedOutputs", &[("count", &entry_ids.len()), ("tokens", &freed)]);
                 blocks.push(Block::Muted { text: text.into() });
+            }
+            TranscriptEntry::Context { id, label, text, reverted: None, .. } if label == "swarm" => {
+                blocks.push(Block::SwarmPost { key: id.clone().into(), text: text.clone().into() });
             }
             TranscriptEntry::Context { label, reverted, .. } => {
                 let text = match reverted {
@@ -871,6 +886,39 @@ mod tests {
 
     fn tools(row: &TurnRow) -> Vec<&ToolRow> {
         row.blocks.iter().filter_map(|block| if let Block::Tool(tool) = block { Some(tool) } else { None }).collect()
+    }
+
+    #[test]
+    fn swarm_updates_fold_without_a_user_bubble_or_replacing_the_previous_answer() {
+        let board = "[Swarm board]\n@verifier → @coordinator (turn report):\nchecked\n\nMembers:\n@verifier — idle";
+        let entries = json!([
+            {"id": "u1", "kind": "user", "text": "/swarm check"},
+            assistant("a1", json!([{"type": "text", "text": "First answer"}]), "stop"),
+            {"id": "t1", "kind": "turn", "requests": 1},
+            {"id": "old", "kind": "user", "text": board},
+            {"id": "update", "kind": "context", "label": "swarm", "text": board},
+            assistant("a2", json!([{"type": "text", "text": "Follow-up"}]), "stop"),
+        ]);
+        let mut snapshot = view(entries, Value::Null, "idle").snapshot;
+        snapshot.summary.swarm = Some(rainy_protocol::SwarmLink { coordinator: "s".into(), name: "coordinator".into() });
+        let mut chat = ChatView::new(snapshot, true);
+        let rows = build_rows(&chat, Locale::Zh);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].copy.as_deref(), Some("First answer"));
+        assert_eq!(rows[0].footer.as_ref().unwrap().id, "t1");
+        assert!(rows[1].user.is_none());
+        assert_eq!(rows[1].copy.as_deref(), Some("Follow-up"));
+        let Block::Swarm(run) = &rows[1].blocks[0] else { panic!("expected a folded delivery") };
+        assert_eq!(run.received, 2);
+        assert!(matches!(&run.blocks[0], Block::SwarmPost { text, .. } if text == board));
+        for entry in [json!({"id": "t2", "kind": "turn"}), json!({"id": "live", "kind": "context", "label": "swarm", "text": board})] {
+            chat.apply_entry(rainy_protocol::SessionEntryEvent { session_id: "s".into(), entry: serde_json::from_value(entry).unwrap() });
+        }
+        let updated = rebuild_rows(&chat, Locale::Zh, &rows);
+        assert_eq!(updated.len(), 3);
+        assert_ne!(updated[1].key, updated[2].key);
+        assert!(updated[2].user.is_none());
+        assert!(matches!(&updated[2].blocks[0], Block::Swarm(run) if run.received == 1));
     }
 
     #[test]
