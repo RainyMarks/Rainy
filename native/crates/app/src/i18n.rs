@@ -118,8 +118,8 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("native.linuxDownloadFailed", "Linux 运行环境下载失败", "The Linux runtime could not be downloaded."),
     (
         "native.linuxDownloadDetail",
-        "{error}\nWSL 和 SSH 远程开发用的 Linux 运行环境底座有变化，需要联网下载一次，已下载的部分会保留。",
-        "{error}\nThe base of the Linux runtime that WSL and SSH remote development use has changed and needs a one-time download. What was already downloaded is kept.",
+        "{error}\n此版本需要下载 Linux 运行环境才能连接 WSL 或 SSH。已下载的部分会保留。",
+        "{error}\nThis version needs the Linux runtime to connect to WSL or SSH. Downloaded parts are kept.",
     ),
     ("native.linuxNotDownloaded", "未下载 Linux 运行环境，Rainy 已停止启动。", "Rainy did not start because the Linux runtime was not downloaded."),
     ("native.linuxMismatch", "下载的 WSL 运行环境与此版本不一致", "The downloaded WSL runtime does not match this version of Rainy."),

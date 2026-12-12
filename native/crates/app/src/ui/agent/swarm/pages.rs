@@ -1,11 +1,12 @@
 //! The overview, the board and the member list of the swarm pane.
 
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::crew::{Crew, Mate, Note, State, matches};
+use super::crew::{BoardFilter, Crew, Mate, Note, State, matches};
 use super::{SwarmView, Tab, avatar};
 use crate::ui::optics::pet::{self, Look, Mood};
 use crate::ui::{tr, trf};
@@ -19,7 +20,21 @@ const OVERVIEW_KITTENS: usize = 10;
 
 /// Whether a post is long enough to be folded to [`POST_LINES`].
 fn long(text: &str) -> bool {
-    text.lines().count() > POST_LINES || text.chars().count() > 260
+    text.lines().nth(POST_LINES).is_some() || text.chars().nth(260).is_some()
+}
+
+/// Appending results preserves the reader's position. A new query has a new row mapping,
+/// even when both queries have the same number of results.
+fn sync_board_list(scroll: &ListState, filter: &mut BoardFilter, notes: &[Note], query: String) {
+    let reset = filter.sync(notes, query);
+    let count = filter.rows.len();
+    let before = scroll.item_count();
+    if reset || count < before {
+        scroll.reset(count);
+        scroll.set_follow_mode(FollowMode::Tail);
+    } else if count > before {
+        scroll.splice(before..before, count - before);
+    }
 }
 
 /// `@a @b` of a post's addressees, each with one `@`, the coordinator by her name.
@@ -116,6 +131,13 @@ impl SwarmView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_posts.remove(&key) {
                                         this.open_posts.insert(key);
+                                    }
+                                    if let Some(crew) = &this.crew
+                                        && let Some(row) = this.board_filter.rows.iter().position(|&i| crew.notes.get(i).is_some_and(|note| note.key == key))
+                                    {
+                                        let top = this.scroll.logical_scroll_top();
+                                        this.scroll.remeasure_items(row..row + 1);
+                                        this.scroll.scroll_to(top);
                                     }
                                     cx.notify();
                                 })),
@@ -222,19 +244,9 @@ impl SwarmView {
     }
 
     /// The board: every post, newest at the bottom, with a search.
-    pub(super) fn render_board(&mut self, crew: &Crew, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_board(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        if self.settle > 0 {
-            self.settle -= 1;
-            self.scroll.scroll_to_bottom();
-            let entity = cx.entity().downgrade();
-            window.defer(cx, move |_, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.scroll.scroll_to_bottom();
-                    cx.notify();
-                });
-            });
-        }
+        let Some(crew) = self.crew.as_ref() else { return div().into_any_element() };
         if crew.notes.is_empty() {
             return v_flex()
                 .size_full()
@@ -247,21 +259,22 @@ impl SwarmView {
                 .into_any_element();
         }
         let query = Self::query(&self.board_search, cx);
-        // The whole board is searched; the latest matches (or posts) are drawn.
-        let shown: Vec<&Note> = crew.notes.iter().filter(|note| matches(&note.text, &query) || matches(&note.from, &query) || note.to.iter().any(|to| matches(to, &query))).collect();
-        let older = shown.len().saturating_sub(super::crew::POSTS_SHOWN);
-        let rows: Vec<AnyElement> = shown[older..].iter().map(|note| self.render_note(crew, note, None, cx)).collect();
-        let body = if rows.is_empty() {
+        sync_board_list(&self.scroll, &mut self.board_filter, &crew.notes, query);
+        let body = if self.board_filter.rows.is_empty() {
             div().p_4().text_sm().text_color(muted).child(tr(cx, "agent.swarmNoMatch")).into_any_element()
         } else {
-            v_flex()
+            let draw = cx.processor(|this, index: usize, _, cx| {
+                let Some(crew) = &this.crew else { return div().into_any_element() };
+                let Some(note) = this.board_filter.rows.get(index).and_then(|&i| crew.notes.get(i)) else { return div().into_any_element() };
+                this.render_note(crew, note, None, cx)
+            });
+            div()
                 .id("swarm-board")
+                .relative()
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .pb_2()
-                .when(older > 0, |this| this.child(div().px_3().pt_2().text_xs().text_color(muted).child(format!("… +{older}"))))
-                .children(rows)
+                .overflow_hidden()
+                .child(list(self.scroll.clone(), draw).size_full().pb_2())
+                .vertical_scrollbar(&self.scroll)
                 .into_any_element()
         };
         v_flex().size_full().child(search_box(&self.board_search, cx)).child(div().flex_1().min_h_0().child(body)).into_any_element()
@@ -351,5 +364,42 @@ impl SwarmView {
             list = list.child(div().px_3().pt_3().text_xs().whitespace_normal().text_color(theme.muted_foreground.opacity(0.8)).child(tr(cx, "agent.teamReadOnly")));
         }
         v_flex().size_full().child(search_box(&self.member_search, cx)).child(div().flex_1().min_h_0().child(list)).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn board_list_preserves_reader_on_append_and_replaces_equal_length_searches() {
+        let scroll = ListState::new(0, ListAlignment::Top, px(160.));
+        scroll.set_follow_mode(FollowMode::Tail);
+        let mut filter = BoardFilter::default();
+        let notes: Vec<_> = (0..500).map(|i| Note {
+            key: i, from: "lead".into(), to: Vec::new(), text: format!("row-{i}").into(), time: String::new(), auto: false,
+        }).collect();
+        sync_board_list(&scroll, &mut filter, &notes[..300], String::new());
+        assert!(scroll.is_following_tail());
+        assert_eq!(scroll.item_count(), 300);
+        let top = ListOffset { item_ix: 37, offset_in_item: px(12.) };
+        scroll.scroll_to(top);
+        sync_board_list(&scroll, &mut filter, &notes, String::new());
+        let current = scroll.logical_scroll_top();
+        assert_eq!((current.item_ix, current.offset_in_item), (top.item_ix, top.offset_in_item));
+        assert!(!scroll.is_following_tail());
+        let removed = filter.remove_prefix(20);
+        scroll.splice(0..removed, 0);
+        let current = scroll.logical_scroll_top();
+        assert_eq!((current.item_ix, current.offset_in_item), (17, px(12.)));
+        sync_board_list(&scroll, &mut filter, &notes[20..], "row-101".into());
+        assert_eq!(filter.rows, [81]);
+        scroll.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        sync_board_list(&scroll, &mut filter, &notes[20..], "row-404".into());
+        assert_eq!(filter.rows, [384]);
+        assert!(scroll.is_following_tail());
+        sync_board_list(&scroll, &mut filter, &notes, "no matches".into());
+        assert_eq!(scroll.item_count(), 0);
     }
 }

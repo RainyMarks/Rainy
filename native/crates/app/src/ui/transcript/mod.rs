@@ -5,9 +5,8 @@ mod builder;
 mod model;
 mod tool_card;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,7 +15,7 @@ use crate::i18n::{self, Locale};
 use crate::ui::{format_duration, format_tokens, motion};
 
 #[allow(unused_imports)]
-pub use builder::{build_rows, rebuild_rows};
+pub use builder::{build_rows, rebuild_rows, update_stream_tail};
 #[allow(unused_imports)]
 pub use model::{
     Block, Diff, Exit, Expanded, Footer, Fork, LineKind, Refusal, ResultView, RowSource, SubagentView, SwarmRun, Toggle, ToolRow, ToolState, TurnRow, TurnStyle,
@@ -24,22 +23,22 @@ pub use model::{
 use model::{live_click, live_open};
 use tool_card::{render_tool, tool_key};
 
-/// Frame-capped synced spinner (30 fps) delegated to [`motion::spinner_with_id`].
+/// Frame-capped synced spinner delegated to [`motion::spinner_with_id`].
 pub(super) fn limited_spinner(id: impl Into<ElementId>, color: Hsla, cx: &App) -> AnyElement {
     motion::spinner_with_id(id, Size::XSmall, Some(color), cx)
 }
 
-/// Smooth 90-degree chevron rotation (140 ms, 0 fps when settled, obeys `cx.reduce_motion()`).
+/// The chevron and contents settle together.
 pub(super) fn animated_chevron(id: SharedString, open: bool, window: &mut Window, cx: &mut App) -> Icon {
     let target = if open { std::f32::consts::FRAC_PI_2 } else { 0.0 };
-    let angle = transition(id, target, Transition::new(Duration::from_millis(140)), window, cx);
+    let angle = motion::transition_f32(id, target, motion::FAST, window, cx);
     Icon::new(IconName::ChevronRight).xsmall().rotate(radians(angle))
 }
 
-/// Track a collapsible block's open reveal progress (130 ms, 0 fps at rest) on the always-mounted header so
+/// Track a collapsible block's open reveal progress on the always-mounted header so
 /// repeatedly toggling the same block replays its gentle fade + 4 px slide every time without animating height.
 pub(super) fn reveal_progress(id: SharedString, open: bool, window: &mut Window, cx: &mut App) -> f32 {
-    transition(id, if open { 1.0 } else { 0.0 }, Transition::new(Duration::from_millis(130)), window, cx)
+    motion::transition_f32(id, if open { 1.0 } else { 0.0 }, motion::FAST, window, cx)
 }
 
 /// Wrap an expanded body with the sampled reveal progress (no dynamic height animation inside virtualized `ListState`).
@@ -61,15 +60,7 @@ fn thinking_mark(key: &SharedString, live: bool, cx: &App) -> AnyElement {
     if !live || cx.reduce_motion() {
         return mark.into_any_element();
     }
-    mark.with_animation(
-        ElementId::Name(format!("think-mark-{key}").into()),
-        Animation::new(Duration::from_millis(1600))
-            .repeat_synced()
-            .with_max_fps(24.0)
-            .with_easing(pulsating_between(0.45, 1.0)),
-        |mark, delta| mark.opacity(delta),
-    )
-    .into_any_element()
+    motion::pulse(ElementId::Name(format!("think-mark-{key}").into()), mark)
 }
 
 struct ThinkingRender<'a> {
@@ -77,6 +68,7 @@ struct ThinkingRender<'a> {
     prepared: &'a SharedString,
     redacted: bool,
     live: bool,
+    animate_stream: bool,
     duration_ms: Option<f64>,
     started_at: Option<Instant>,
     open: bool,
@@ -88,7 +80,7 @@ struct ThinkingRender<'a> {
 }
 
 fn render_thinking(input: ThinkingRender<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let ThinkingRender { key, prepared, redacted, live, duration_ms, started_at, open, fold, row, toggle, locale } = input;
+    let ThinkingRender { key, prepared, redacted, live, animate_stream, duration_ms, started_at, open, fold, row, toggle, locale } = input;
     let live_ms = if live {
         started_at.map(|since| since.elapsed().as_millis() as f64).or(duration_ms)
     } else {
@@ -120,7 +112,7 @@ fn render_thinking(input: ThinkingRender<'_>, window: &mut Window, cx: &mut App)
             .child(if redacted {
                 div().child(i18n::text(locale, "chat.thinkingRedacted")).into_any_element()
             } else {
-                crate::ui::markdown::markdown_prepared(ElementId::Name(format!("think-md-{key}").into()), prepared, live).into_any_element()
+                crate::ui::markdown::transcript_text(key, prepared, live && animate_stream, window, cx).into_any_element()
             });
         apply_reveal(reveal, content, cx)
     });
@@ -175,6 +167,7 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
                     prepared,
                     redacted: *redacted,
                     live: *live,
+                    animate_stream: style.animate_stream,
                     duration_ms: *duration_ms,
                     started_at: *started_at,
                     open,
@@ -188,7 +181,7 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
             )
         }
         Block::Text { key, prepared, .. } => {
-            crate::ui::markdown::markdown_prepared(ElementId::Name(format!("md-{key}").into()), prepared, live_fade).into_any_element()
+            crate::ui::markdown::transcript_text(key, prepared, live_fade && style.animate_stream, window, cx).into_any_element()
         }
         Block::Tool(tool) => {
             let key = tool_key(tool);
@@ -224,17 +217,24 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
             .child(div().child(text.clone()))
             .into_any_element(),
         Block::SwarmPost { key, text } => {
-            let posts = crate::store::chat::board_posts(text);
-            if posts.is_empty() {
-                return crate::ui::markdown::typed_text(ElementId::Name(format!("swarm-post-{key}").into()), text).into_any_element();
-            }
+            // Immutable entry ids let us parse and escape a post once while its details are open.
+            let posts = window.use_keyed_state(ElementId::Name(format!("swarm-post-cache-{key}").into()), cx, |_, _| {
+                let mut posts: Vec<_> = crate::store::chat::board_posts(text)
+                    .into_iter()
+                    .map(|(author, body)| (Some(SharedString::from(author.to_owned())), crate::ui::markdown::prepare_typed_html(body)))
+                    .collect();
+                if posts.is_empty() {
+                    posts.push((None, crate::ui::markdown::prepare_typed_html(text)));
+                }
+                posts
+            });
             v_flex()
                 .gap_3()
-                .children(posts.into_iter().enumerate().map(|(i, (author, body))| {
+                .children(posts.read(cx).iter().enumerate().map(|(i, (author, body))| {
                     v_flex()
                         .gap_1()
-                        .child(div().text_xs().font_medium().text_color(muted_foreground).child(author.to_owned()))
-                        .child(crate::ui::markdown::typed_text(ElementId::Name(format!("swarm-post-{key}-{i}").into()), body))
+                        .when_some(author.clone(), |this, name| this.child(div().text_xs().font_medium().text_color(muted_foreground).child(name)))
+                        .child(crate::ui::markdown::typed_html(ElementId::Name(format!("swarm-post-{key}-{i}").into()), body))
                 }))
                 .into_any_element()
         }

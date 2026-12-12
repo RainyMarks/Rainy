@@ -143,7 +143,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - The agent, terminals, run and debug, and language services work on the server's files; the interface stays on your PC.
 - **Research workbench**: per-host profiles (persistent `RAINY_HOME`, bookmarked directories, preset env vars and host notes), detached **Background experiments** (`CUDA_VISIBLE_DEVICES`, live log tailing across disconnects), one-click **`-L` port forwarding** with listening-port discovery, live **GPU/cgroup resource metrics** in the status bar, and direct file-tree upload/download (up to 512 MB).
 - It uses the OpenSSH client built into Windows, so your keys, ssh-agent and ProxyJump just work.
-- The first connection installs a runtime of about 37 MB in `~/.rainy-agent` (later versions download only their 10 MB application layer) on the server; later connections reach the workbench in seconds.
+- The first connection installs the application layer in `~/.rainy-agent` on the server (about 10 MB to transfer). Chat, terminals and scripts work immediately. For completion, formatting or debugging, install **Settings → Tools → Linux development tools**.
 
 ![The SSH remote development card in Settings, listing hosts from ~/.ssh/config](assets/ssh.png)
 
@@ -212,14 +212,14 @@ Rainy downloads stable updates in the background and then offers **Later** or **
 | Operating system | Windows 10 / 11 x64 |
 | Disk space | About 53 MB installed |
 | WSL (optional) | WSL2; the bundled Ubuntu development tools wizard supports Ubuntu 26.04 |
-| SSH server (optional) | x86_64 Linux with `python3` and glibc 2.17 or later; the runtime takes about 110 MB |
+| SSH server (optional) | x86_64 Linux with `python3` and glibc 2.17 or later. Allow about 110 MB with development tools installed |
 | WebView2 | For PDF, Office and Markdown previews; Windows 11 includes it, Windows 10 installs it when asked |
 
 ### Components downloaded on demand
 
 | Component | Size | When |
 |---|---|---|
-| Linux runtime | about 37 MB (27 MB base + 10 MB per version) | Automatically, the first time you use WSL or an SSH host; an update downloads only the 10 MB part unless the base changed |
+| Linux runtime | About 10 MB for the app, plus 27 MB for optional tools | The first WSL or SSH connection downloads the app for that version as needed. Matching tools are reused across updates |
 | Python tools | about 26 MB | **Settings → Tools**: Ruff, ty and debugpy, for editing and debugging Python |
 | JavaScript / TypeScript tools | about 11 MB | **Settings → Tools**: TypeScript 7 and js-debug |
 | Ubuntu development packages | about 165 MB | When you install the development tools; deleted once installed |

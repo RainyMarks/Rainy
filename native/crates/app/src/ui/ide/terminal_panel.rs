@@ -78,6 +78,7 @@ pub struct TerminalPanel {
     pub tab: BottomTab,
     /// Whether the panel is currently shown in the workbench; used to pause background Experiments polling while hidden.
     panel_visible: bool,
+    window_active: bool,
     last_problem_count: usize,
     watch: Entity<InputState>,
     console: Entity<InputState>,
@@ -148,6 +149,7 @@ impl TerminalPanel {
             starting: false,
             tab: BottomTab::Terminal,
             panel_visible: false,
+            window_active: window.is_window_active(),
             last_problem_count: LanguageServers::global(cx).read(cx).problem_count(),
             watch,
             console,
@@ -261,7 +263,7 @@ impl TerminalPanel {
 
     pub fn show(&mut self, tab: BottomTab, cx: &mut Context<Self>) {
         self.tab = tab;
-        let active = self.panel_visible && tab == BottomTab::Experiments;
+        let active = self.panel_visible && self.window_active && tab == BottomTab::Experiments;
         self.experiments.update(cx, |exp, cx| exp.set_active(active, cx));
         cx.notify();
     }
@@ -272,7 +274,13 @@ impl TerminalPanel {
             return;
         }
         self.panel_visible = visible;
-        let active = visible && self.tab == BottomTab::Experiments;
+        let active = visible && self.window_active && self.tab == BottomTab::Experiments;
+        self.experiments.update(cx, |exp, cx| exp.set_active(active, cx));
+    }
+
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.window_active = active;
+        let active = active && self.panel_visible && self.tab == BottomTab::Experiments;
         self.experiments.update(cx, |exp, cx| exp.set_active(active, cx));
     }
 

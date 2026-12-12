@@ -5,6 +5,49 @@
 use rainy_protocol::chat::{AssistantBlock, AssistantMessage, Usage, utf16_len};
 use serde_json::{Map, Value, json};
 
+use super::llm::Event;
+
+/// Mirror the provider's mutable reply for snapshots and the throttled sender. Only Updated text
+/// and thinking grow by appending. A block's final event can replace its content or signatures.
+pub fn update(held: &mut Option<AssistantMessage>, event: Event, reply: &AssistantMessage) {
+    let Some(current) = held.as_mut().filter(|old| old.timestamp == reply.timestamp && event != Event::Started) else {
+        *held = Some(reply.clone());
+        return;
+    };
+    match event {
+        Event::BlockStarted(index) if index == current.content.len() && reply.content.len() == index + 1 => {
+            current.content.push(reply.content[index].clone());
+        }
+        Event::Updated(index) | Event::BlockEnded(index) if current.content.len() == reply.content.len() && index < current.content.len() => {
+            let block = &mut current.content[index];
+            let incoming = &reply.content[index];
+            let grew = matches!(event, Event::Updated(_));
+            match (&mut *block, incoming) {
+                (AssistantBlock::Text { text, .. }, AssistantBlock::Text { text: new, .. })
+                | (AssistantBlock::Thinking { thinking: text, .. }, AssistantBlock::Thinking { thinking: new, .. })
+                    if grew && new.len() > text.len() && new.is_char_boundary(text.len()) =>
+                {
+                    text.push_str(&new[text.len()..]);
+                }
+                _ => block.clone_from(incoming),
+            }
+        }
+        _ => {
+            current.clone_from(reply);
+            return;
+        }
+    }
+    if current.usage != reply.usage {
+        current.usage.clone_from(&reply.usage);
+    }
+    if current.rest != reply.rest {
+        current.rest.clone_from(&reply.rest);
+    }
+    current.stop_reason.clone_from(&reply.stop_reason);
+    current.error_message.clone_from(&reply.error_message);
+    current.model.clone_from(&reply.model);
+}
+
 /// Trailing UTF-8 byte window kept per streamed text block to detect provider rewrites in O(1) without rescanning.
 const TAIL_BYTES: usize = 32;
 
@@ -224,6 +267,68 @@ mod tests {
 
     fn message(text: &str) -> AssistantMessage {
         serde_json::from_value(json!({ "role": "assistant", "content": [{ "type": "text", "text": text }], "api": "a", "provider": "p", "model": "m", "stopReason": "pending", "timestamp": 1, "usage": {} })).unwrap()
+    }
+
+    #[test]
+    fn mirrors_interleaved_deltas_and_replacements() {
+        let mut reply = message("你好");
+        let mut held = None;
+        update(&mut held, Event::BlockStarted(0), &reply);
+        reply.content.push(AssistantBlock::Thinking { thinking: "思".into(), thinking_signature: None, redacted: None, rest: Map::new() });
+        update(&mut held, Event::BlockStarted(1), &reply);
+        reply.usage.output = 5.;
+        if let AssistantBlock::Text { text, .. } = &mut reply.content[0] {
+            text.push('😀');
+        }
+        update(&mut held, Event::Updated(0), &reply);
+        if let AssistantBlock::Thinking { thinking, .. } = &mut reply.content[1] {
+            thinking.push('考');
+        }
+        update(&mut held, Event::Updated(1), &reply);
+        assert_eq!(held.as_ref(), Some(&reply));
+        if let AssistantBlock::Thinking { thinking_signature, .. } = &mut reply.content[1] {
+            *thinking_signature = Some("done".into());
+        }
+        update(&mut held, Event::Updated(1), &reply);
+        reply.content.push(serde_json::from_value(json!({"type": "toolCall", "id": "call", "name": "read", "arguments": {}})).unwrap());
+        update(&mut held, Event::BlockStarted(2), &reply);
+        if let AssistantBlock::ToolCall { arguments, .. } = &mut reply.content[2] {
+            arguments.insert("path".into(), json!("a.txt"));
+        }
+        update(&mut held, Event::Updated(2), &reply);
+        assert_eq!(held.as_ref(), Some(&reply));
+        reply.content[0] = message("different final answer").content.remove(0);
+        update(&mut held, Event::BlockEnded(0), &reply);
+        assert_eq!(held.as_ref(), Some(&reply));
+        let next = message("");
+        update(&mut held, Event::Started, &next);
+        assert_eq!(held.as_ref(), Some(&next));
+    }
+
+    #[test]
+    #[ignore = "manual A/B timing for the host's in-memory streaming mirror"]
+    fn stream_performance() {
+        use std::{hint::black_box, time::Instant};
+        let delta = "一段中文和 emoji 😀 ".repeat(2);
+        let replay = |incremental: bool| {
+            let mut reply = message("");
+            let mut held = Some(reply.clone());
+            let start = Instant::now();
+            for _ in 0..4096 {
+                let AssistantBlock::Text { text, .. } = &mut reply.content[0] else { unreachable!() };
+                text.push_str(&delta);
+                if incremental {
+                    update(&mut held, Event::Updated(0), &reply);
+                } else {
+                    held = Some(reply.clone());
+                }
+                black_box(&held);
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(held.as_ref(), Some(&reply));
+            elapsed
+        };
+        eprintln!("host mirror, 4096 chunks x {} bytes: clone {:?}, incremental {:?}", delta.len(), replay(false), replay(true));
     }
 
     #[test]

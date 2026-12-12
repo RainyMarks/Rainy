@@ -77,6 +77,7 @@ pub fn path_for_model(cwd: &str, path: &str) -> String {
 }
 
 /// One call that changed a file.
+#[derive(Clone)]
 pub struct Call {
     pub id: String,
     pub created: bool,
@@ -125,36 +126,62 @@ pub fn file_changes<'a>(tool_name: &str, tool_call_id: &str, details: &'a serde_
     }
 }
 
-/// Calls whose undo was recorded in the transcript.
-pub fn reverted(entries: &[TranscriptEntry]) -> HashSet<String> {
-    entries
-        .iter()
-        .filter_map(|entry| if let TranscriptEntry::Context { reverted: Some(ids), .. } = entry { Some(ids.iter().cloned()) } else { None })
-        .flatten()
-        .collect()
+/// Only the parts of a transcript used to review files. Keep original paths: a worktree
+/// handoff can change the directory relative paths resolve against.
+#[derive(Default)]
+pub struct ReviewIndex {
+    edits: Vec<(String, Call, bool)>,
+    reverted: HashSet<String>,
 }
 
-/// File changes neither kept nor undone, grouped by file in the order of each file's first change.
-pub fn pending(entries: &[TranscriptEntry], kept: &HashSet<String>, cwd: &str) -> Vec<Group> {
-    let reverted = reverted(entries);
-    let mut groups: Vec<Group> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for entry in entries {
-        let TranscriptEntry::ToolResult { tool_call_id, tool_name, is_error: false, details: Some(details), .. } = entry else { continue };
-        for change in file_changes(tool_name, tool_call_id, details) {
-            if reverted.contains(&change.id) || kept.contains(&change.id) {
+impl ReviewIndex {
+    pub fn new(entries: &[TranscriptEntry]) -> Self {
+        let mut index = Self::default();
+        for entry in entries {
+            index.record(entry);
+        }
+        index
+    }
+
+    pub fn record(&mut self, entry: &TranscriptEntry) {
+        match entry {
+            // A partially failed call may still have an undo snapshot but is never a pending review.
+            TranscriptEntry::ToolResult { tool_call_id, tool_name, is_error, details: Some(details), .. } => {
+                for change in file_changes(tool_name, tool_call_id, details) {
+                    self.edits.push((change.path.to_owned(), Call { id: change.id, created: change.created, undoable: change.undoable }, *is_error));
+                }
+            }
+            TranscriptEntry::Context { reverted: Some(ids), .. } => self.reverted.extend(ids.iter().cloned()),
+            _ => {}
+        }
+    }
+
+    /// File changes neither kept nor undone, grouped in the order of each file's first pending change.
+    pub fn pending(&self, kept: &HashSet<String>, cwd: &str) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for (path, call, failed) in &self.edits {
+            if *failed || self.reverted.contains(&call.id) || kept.contains(&call.id) {
                 continue;
             }
-            let path = if Path::new(change.path).is_absolute() { PathBuf::from(change.path) } else { crate::paths::normalize(&Path::new(cwd).join(change.path)) };
+            let path = if Path::new(path).is_absolute() { PathBuf::from(path) } else { crate::paths::normalize(&Path::new(cwd).join(path)) };
             let path = path.to_string_lossy().into_owned();
             let at = *index.entry(path_key(&path)).or_insert_with(|| {
                 groups.push(Group { path: path.clone(), calls: Vec::new() });
                 groups.len() - 1
             });
-            groups[at].calls.push(Call { id: change.id, created: change.created, undoable: change.undoable });
+            groups[at].calls.push(call.clone());
         }
+        groups
     }
-    groups
+
+    pub fn undo_order(&self, ids: &[String]) -> Vec<String> {
+        let mut wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.edits.iter().rev()
+            .filter(|(_, call, _)| wanted.remove(call.id.as_str()) && !self.reverted.contains(&call.id))
+            .map(|(_, call, _)| call.id.clone())
+            .collect()
+    }
 }
 
 /// Extract file paths mentioned in a unified diff (e.g. Codex `turn/diff/updated`).
@@ -241,20 +268,13 @@ pub fn git_head_content_with_env(cwd: &Path, path: &Path, env: Option<&BTreeMap<
 }
 
 /// Merge dirty Git files and unified-diff paths into an external chat's pending review groups (`undoable: false`).
-#[allow(dead_code)]
-pub fn pending_external(entries: &[TranscriptEntry], kept: &HashSet<String>, cwd: &str, external_diff: Option<&str>) -> Vec<Group> {
-    pending_external_with_env(entries, kept, cwd, external_diff, None)
-}
-
-/// Variant of [`pending_external`] accepting a resolved runtime environment so bundled MinGit is found on Windows.
-pub fn pending_external_with_env(
-    entries: &[TranscriptEntry],
+pub fn pending_external(
+    mut groups: Vec<Group>,
     kept: &HashSet<String>,
     cwd: &str,
     external_diff: Option<&str>,
     env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Vec<Group> {
-    let mut groups = pending(entries, kept, cwd);
     let mut seen: HashSet<String> = groups.iter().map(|g| path_key(&g.path)).collect();
     let cwd_path = Path::new(cwd);
 
@@ -351,11 +371,36 @@ mod tests {
                 { "changeId": "p#1", "path": "b.txt", "operation": "delete" },
             ] })),
         ];
-        let groups = pending(&entries, &HashSet::from(["p#1".to_owned()]), "/w");
+        let index = ReviewIndex::new(&entries);
+        let groups = index.pending(&HashSet::from(["p#1".to_owned()]), "/w");
         assert_eq!(groups.len(), 1);
         let ids: Vec<&str> = groups[0].calls.iter().map(|call| call.id.as_str()).collect();
         assert_eq!(ids, ["w", "p#0"]);
         assert!(groups[0].calls[0].created && groups[0].calls[1].undoable);
+    }
+
+    #[test]
+    fn review_index_replays_keep_revert_and_failed_calls_in_order() {
+        let mut index = ReviewIndex::default();
+        let mut entries = Vec::new();
+        for (id, error) in [("a", false), ("b", true), ("c", false), ("d", false)] {
+            let entry = serde_json::from_value(serde_json::json!({
+                "id": id, "kind": "toolResult", "toolCallId": id, "toolName": "edit", "isError": error,
+                "details": {"path": "folder/a.txt", "undoable": true}
+            })).unwrap();
+            index.record(&entry);
+            entries.push(entry);
+        }
+        let revert = serde_json::from_value(serde_json::json!({"id": "r", "kind": "context", "reverted": ["c"]})).unwrap();
+        index.record(&revert);
+        entries.push(revert);
+        for index in [index, ReviewIndex::new(&entries)] {
+            let pending = index.pending(&HashSet::from(["a".to_owned()]), "/project");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].calls.len(), 1);
+            assert_eq!(pending[0].calls[0].id, "d");
+            assert_eq!(index.undo_order(&["d", "a", "a", "b", "c", "unknown"].map(str::to_owned)), ["d", "b", "a"]);
+        }
     }
 
     #[test]

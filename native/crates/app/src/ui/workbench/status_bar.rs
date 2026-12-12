@@ -15,7 +15,7 @@ use super::Workbench;
 use super::layout::Side;
 
 impl Workbench {
-    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_status_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let version = env!("CARGO_PKG_VERSION");
         // The language service of the file shown, while it starts or after it failed; a working one says nothing.
         let active = self.ide.read(cx).active.clone();
@@ -66,7 +66,7 @@ impl Workbench {
                 .on_click(cx.listener(|this, _, window, cx| this.show_side(Side::Git, window, cx)))
         });
         let (dot, target) = self.render_target("target", cx);
-        let is_ssh = self.store.read(cx).is_ssh();
+        let tunnels = self.tunnel_view(window, cx);
         let is_remote = self.store.read(cx).is_remote();
         let theme = cx.theme();
         // What does not fit in a narrow window is cut: the branch, metrics and language state give way first.
@@ -84,7 +84,7 @@ impl Workbench {
             .border_color(theme.status_bar_border)
             .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(dot))
             .child(target)
-            .when(is_ssh, |this| this.child(self.tunnels.clone()))
+            .children(tunnels)
             .children(branch)
             .child(div().flex_1())
             .when(is_remote, |this| this.child(div().min_w_0().flex_shrink_1().overflow_hidden().child(self.metrics.clone())))

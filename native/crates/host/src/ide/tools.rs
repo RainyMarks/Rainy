@@ -1,7 +1,7 @@
 //! The development tools the editor starts (3.x `ide/tools.ts`): Ruff (Python formatting) and ty (Python language
 //! service) in `bin`, TypeScript 7's native compiler (JavaScript and TypeScript language service and formatting) in
-//! `typescript`, and debugpy and js-debug, scripts the user's Python and Node.js run. The Linux runtime carries them
-//! in `resources/ide`; on Windows they are two optional modules the user downloads in Settings → Tools, whose folders
+//! `typescript`, and debugpy and js-debug, scripts the user's Python and Node.js run. Linux links an optional
+//! toolset at `resources/ide`; on Windows they are two optional modules the user downloads in Settings → Tools, whose folders
 //! the carrier names in `RAINY_IDE_TOOLS`. Each tool is looked up when it is needed, so one downloaded while the Host
 //! runs is used at once, and one removed is reported as missing.
 
@@ -38,6 +38,12 @@ pub const MISSING_REASON: &str = "tools-missing";
 
 /// The error of a request that needs tools that are not downloaded.
 pub fn missing(kit: Kit) -> HostError {
+    if cfg!(target_os = "linux") {
+        return HostError::new(MISSING_REASON, l(
+            "当前环境还缺少 Linux 编程工具。请在“设置 → 工具”中安装后重试。",
+            "Install Linux development tools for this target in Settings → Tools, then try again.",
+        ));
+    }
     let message = match kit {
         Kit::Python => l("还没有下载 Python 编程工具。请在“设置 → 工具”中下载后再试。", "The Python tools are not downloaded. Download them in Settings → Tools, then try again."),
         Kit::Web => l(

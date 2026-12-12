@@ -5,7 +5,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::Easing;
 use gpui_kit::base::text::CodeBlock;
@@ -16,12 +16,44 @@ use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 use latex_rust::{Color, Dim, MathFont, MathStyle, SvgOptions};
 
-/// Streamed text fade policy for the active live block (stops automatically 220 ms after streaming pauses).
+/// Keep short prose legible as it arrives. Dense output should already be opaque when read.
 fn live_stream_motion() -> TextViewMotion {
     TextViewMotion::default()
-        .with_stream_fade(Duration::from_millis(220))
-        .with_stream_fade_stagger(Duration::from_millis(8))
+        .with_stream_fade(super::motion::FAST)
+        .with_stream_fade_stagger(Duration::from_millis(3))
         .with_stream_fade_easing(Easing::EaseOut)
+}
+
+#[derive(Default)]
+struct StreamPace {
+    bytes: usize,
+    changed: Option<Instant>,
+    fade: bool,
+}
+
+impl StreamPace {
+    fn sample(&mut self, text: &str, now: Instant) -> bool {
+        // Repaints for a spinner or the fade itself are not new chunks.
+        if self.bytes != text.len() {
+            let added = text.len().saturating_sub(self.bytes);
+            let rapid = self.changed.is_some_and(|at| now.duration_since(at) < Duration::from_millis(90));
+            let limit = if rapid { 48 } else { 192 };
+            self.fade = added <= limit
+                && text.len() <= 16 * 1024
+                && !text.contains("```") && !text.contains("~~~");
+            self.changed = Some(now);
+            self.bytes = text.len();
+        }
+        self.fade
+    }
+}
+
+pub fn transcript_text(key: &str, text: &SharedString, live: bool, window: &mut Window, cx: &mut App) -> TextView {
+    let fade = live && {
+        let pace = window.use_keyed_state(ElementId::Name(format!("pace-{key}").into()), cx, |_, _| StreamPace::default());
+        pace.update(cx, |pace, _| pace.sample(text, Instant::now()))
+    };
+    markdown_prepared(ElementId::Name(format!("md-{key}").into()), text, fade)
 }
 
 /// Pre-normalize Markdown delimiters once when building rows so per-frame renders keep pointer identity.
@@ -733,8 +765,20 @@ fn convert(chunk: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use ::core::prelude::v1::test;
-
     use super::*;
+
+    #[test]
+    fn stream_pace_ignores_repaints_and_skips_bursts_and_code() {
+        let mut pace = StreamPace::default();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        assert!(pace.sample("hello", start));
+        assert!(!pace.sample(&"a".repeat(128), after(50)));
+        assert!(!pace.sample(&"a".repeat(128), after(300)));
+        assert!(pace.sample(&"a".repeat(134), after(340)));
+        assert!(!pace.sample(&"a".repeat(512), after(600)));
+        assert!(!pace.sample("```rust\nfn main()", after(800)));
+    }
 
     #[test]
     fn a_typed_message_is_escaped_inside_pre() {

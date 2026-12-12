@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use rainy_protocol::{
     AssistantMessage, SessionEntryEvent, SessionSnapshot, SessionStateEvent, SessionToolEvent, StreamUpdate,
-    TranscriptEntry, apply_stream_patch,
+    StreamBuffer, TranscriptEntry,
 };
 use regex::Regex;
 use serde_json::Value;
@@ -38,8 +38,14 @@ pub struct ChatView {
     pub tools: BTreeMap<String, RunningTool>,
     /// Entries before the loaded window exist on the Host.
     pub truncated: bool,
+    /// Approximate in-memory size of the loaded transcript.
+    pub entry_bytes: usize,
     /// Bumped on every change, so views can tell whether to rebuild.
     pub revision: u64,
+    /// Owns the snapshot's streaming message and its per-block UTF-16 offsets.
+    stream: Option<StreamBuffer>,
+    /// Earliest revision differing only by appends to the final stream block.
+    tail_since: Option<u64>,
     /// The streaming thinking block (`timestamp:index`) and when it began, for its timer.
     pub thinking_since: Option<(String, std::time::Instant)>,
     /// When the chat last changed: while it runs with nothing streaming, how long it has waited for the agent.
@@ -61,7 +67,8 @@ impl ChatView {
             }
         }
         let tools = snapshot.running_tools.iter().map(|id| (id.clone(), RunningTool::default())).collect();
-        let truncated = !whole && snapshot.entries.len() >= INITIAL_ENTRIES;
+        let truncated = snapshot.has_earlier.unwrap_or(!whole && snapshot.entries.len() >= INITIAL_ENTRIES);
+        let entry_bytes = snapshot.entries.iter().map(TranscriptEntry::estimated_bytes).sum();
         let mut entry_ids = HashSet::with_capacity(snapshot.entries.len());
         let mut reverted_ids = HashSet::new();
         let mut turn_ranges: Vec<TurnRange> = Vec::new();
@@ -72,11 +79,44 @@ impl ChatView {
             }
             push_turn_range(&mut turn_ranges, &snapshot.entries, idx);
         }
-        Self { snapshot, tools, truncated, revision: 0, thinking_since: None, changed_at: std::time::Instant::now(), entry_ids, reverted_ids, turn_ranges }
+        let stream = snapshot.streaming.take().map(StreamBuffer::new);
+        Self { snapshot, tools, truncated, entry_bytes, revision: 0, stream, tail_since: None, thinking_since: None, changed_at: std::time::Instant::now(), entry_ids, reverted_ids, turn_ranges }
+    }
+
+    pub fn streaming(&self) -> Option<&AssistantMessage> {
+        self.stream.as_ref().map(StreamBuffer::message)
+    }
+
+    pub fn only_tail_grew_since(&self, revision: u64) -> bool {
+        self.tail_since.is_some_and(|first| first <= revision && revision < self.revision)
     }
 
     pub fn has_entry(&self, id: &str) -> bool {
         self.entry_ids.contains(id)
+    }
+
+    /// Earlier pages never replace the live tail, running tools, approval state or streaming offsets.
+    pub fn prepend(&mut self, mut page: rainy_protocol::HistoryPage) {
+        page.entries.retain(|entry| self.entry_ids.insert(entry.id().to_owned()));
+        self.truncated = page.has_earlier && !page.entries.is_empty();
+        self.snapshot.has_earlier = Some(self.truncated);
+        for entry in &mut page.entries {
+            if let Some(link) = &self.snapshot.summary.swarm {
+                restore_board_context(entry, link.coordinator == self.snapshot.summary.id);
+            }
+            if let TranscriptEntry::Context { reverted: Some(ids), .. } = entry {
+                self.reverted_ids.extend(ids.iter().cloned());
+            }
+            self.entry_bytes += entry.estimated_bytes();
+        }
+        page.entries.append(&mut self.snapshot.entries);
+        self.snapshot.entries = page.entries;
+        self.turn_ranges.clear();
+        for idx in 0..self.snapshot.entries.len() {
+            push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
+        }
+        self.tail_since = None;
+        self.revision += 1;
     }
 
     pub fn reverted_ids(&self) -> &HashSet<String> {
@@ -92,6 +132,7 @@ impl ChatView {
     }
 
     fn touched(&mut self) -> bool {
+        self.tail_since = None;
         self.revision += 1;
         self.changed_at = std::time::Instant::now();
         self.follow_thinking();
@@ -100,7 +141,7 @@ impl ChatView {
 
     /// Note when the streaming reply's last block began thinking.
     fn follow_thinking(&mut self) {
-        let live = self.snapshot.streaming.as_ref().and_then(|message| {
+        let live = self.streaming().and_then(|message| {
             let index = message.content.len().checked_sub(1)?;
             matches!(message.content[index], rainy_protocol::AssistantBlock::Thinking { .. }).then(|| format!("{}:{index}", message.timestamp))
         });
@@ -118,20 +159,20 @@ impl ChatView {
         let id = event.entry.id().to_owned();
         if !self.entry_ids.insert(id) {
             // Even if this assistant entry was already in the snapshot, receiving it again still settles any stale stream.
-            if matches!(event.entry, TranscriptEntry::Assistant { .. }) && self.snapshot.streaming.is_some() {
-                self.snapshot.streaming = None;
+            if matches!(event.entry, TranscriptEntry::Assistant { .. }) && self.stream.take().is_some() {
                 return self.touched();
             }
             return false;
         }
         // A finished reply leaves the stream when its entry arrives, so the transcript never drops it in between.
         if matches!(event.entry, TranscriptEntry::Assistant { .. }) {
-            self.snapshot.streaming = None;
+            self.stream = None;
         }
         if let TranscriptEntry::Context { reverted: Some(ids), .. } = &event.entry {
             self.reverted_ids.extend(ids.iter().cloned());
         }
         let idx = self.snapshot.entries.len();
+        self.entry_bytes += event.entry.estimated_bytes();
         self.snapshot.entries.push(event.entry);
         push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
         self.touched()
@@ -142,13 +183,20 @@ impl ChatView {
         match update {
             StreamUpdate::Whole(None) => false,
             StreamUpdate::Whole(Some(message)) => {
-                self.snapshot.streaming = Some(*message);
+                self.stream = Some(StreamBuffer::new(*message));
                 self.touched()
             }
             // A patch that does not fit (the chat was loaded between two updates) waits for the next whole message.
             StreamUpdate::Patch(patch) => {
-                let applied = self.snapshot.streaming.as_mut().is_some_and(|streaming| apply_stream_patch(streaming, &patch));
-                applied && self.touched()
+                let Some(buffer) = self.stream.as_mut() else { return false };
+                let tail = patch.blocks.is_empty() && matches!(&patch.append[..], [append] if Some(append.index) == buffer.message().content.len().checked_sub(1));
+                if !buffer.apply_patch_owned(patch) {
+                    return false;
+                }
+                let since = self.tail_since.unwrap_or(self.revision);
+                self.touched();
+                self.tail_since = tail.then_some(since);
+                true
             }
         }
     }
@@ -187,7 +235,7 @@ impl ChatView {
         snapshot.approvals = event.approvals;
         if event.status == "idle" || event.status == "error" {
             self.tools.clear();
-            snapshot.streaming = None;
+            self.stream = None;
         }
         snapshot.summary.status = event.status;
         self.touched()
@@ -313,12 +361,12 @@ mod tests {
         assert!(chat.apply_stream(whole));
         let (_, patch) = parse_stream_event(&json!({"sessionId": "s", "patch": {"append": [{"index": 0, "at": 1, "text": "好"}]}})).unwrap();
         assert!(chat.apply_stream(patch));
-        assert_eq!(assistant_text(chat.snapshot.streaming.as_ref().unwrap()), "你好");
+        assert_eq!(assistant_text(chat.streaming().unwrap()), "你好");
         // A patch that does not fit is ignored.
         let (_, stale) = parse_stream_event(&json!({"sessionId": "s", "patch": {"append": [{"index": 0, "at": 1, "text": "x"}]}})).unwrap();
         assert!(!chat.apply_stream(stale));
         assert!(chat.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: assistant("a1", "你好") }));
-        assert!(chat.snapshot.streaming.is_none());
+        assert!(chat.streaming().is_none());
         assert!(!chat.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: assistant("a1", "你好") }));
         assert_eq!(chat.snapshot.entries.len(), 2);
     }
@@ -332,6 +380,24 @@ mod tests {
         assert!(chat.tools.is_empty());
         assert_eq!(chat.snapshot.permission, "auto");
         assert!(!chat.busy());
+    }
+
+    #[test]
+    fn loading_history_keeps_live_events_and_joins_a_split_turn() {
+        let mut tail = snapshot();
+        let head = tail.entries.pop().unwrap();
+        tail.entries.push(assistant("reply", "ok"));
+        tail.has_earlier = Some(true);
+        let mut view = ChatView::new(tail, false);
+        assert!(view.truncated);
+        let turn: TranscriptEntry = serde_json::from_value(json!({"id":"t", "kind":"turn"})).unwrap();
+        view.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: turn });
+        let bytes = view.entry_bytes + head.estimated_bytes();
+        view.prepend(rainy_protocol::HistoryPage { entries: vec![head], has_earlier: false });
+        assert_eq!(view.entry_bytes, bytes);
+        assert_eq!(view.turn_ranges(), &[TurnRange { user: Some(0), items: 1..3 }]);
+        assert!(view.has_entry("t") && view.has_entry("u1"));
+        assert!(!view.truncated && view.busy());
     }
 
     #[test]

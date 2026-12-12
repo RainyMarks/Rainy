@@ -23,7 +23,7 @@ pub(crate) use self::exec::config_options;
 pub(crate) use self::runtime::host_of;
 pub use self::runtime::{
     InstallProgress, ReconnectOutcome, RemoteHost, RuntimeProbe, ServerRuntime, fetch_runtime, fetch_runtime_with_profile,
-    force_stop, free_loopback_port, host_command, host_command_with_profile, installed_paths, probe_runtime,
+    force_stop, free_loopback_port, host_command, host_command_with_profile, install_tools_with_profile, installed_paths, probe_runtime,
     probe_runtime_with_profile, prune_runtimes, prune_runtimes_with_profile, receive_runtime, receive_runtime_with_profile,
     reconnect_host, reconnect_host_with_profile, start_host_process, start_host_process_with_profile, unsupported_error,
 };

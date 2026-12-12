@@ -1,6 +1,6 @@
 //! File-change review, keep, side-by-side base lookup, and undo revert for [`Session`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
@@ -17,6 +17,13 @@ use crate::locale::l;
 use crate::text::now_ms;
 
 const MAX_REVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+struct ExternalReview {
+    kept: HashSet<String>,
+    cwd: String,
+    workspace_id: Option<String>,
+    diff: Option<String>,
+}
 
 impl Session {
     /// This chat and the chats it was forked from, nearest first; a fork can undo changes made before it.
@@ -38,71 +45,38 @@ impl Session {
         Some(util::scrubbed_child_env(&resolved.environment))
     }
 
-    /// Compute pending changes without holding `self.inner` across any external Git subprocess.
-    fn pending_changes_blocking(&self) -> Vec<changes::Group> {
-        let (entries, kept, cwd, is_external, workspace_id, external_diff) = {
-            let inner = self.inner.lock().unwrap();
-            (
-                inner.entries.clone(),
-                inner.kept.clone(),
-                inner.chat.cwd.clone(),
-                inner.chat.external_backend.is_some(),
-                inner.chat.workspace_id.clone(),
-                inner.external_diff.clone(),
-            )
-        };
-        if is_external {
-            let env = self.git_env(Path::new(&cwd), workspace_id.as_deref());
-            changes::pending_external_with_env(&entries, &kept, &cwd, external_diff.as_deref(), env.as_ref())
-        } else {
-            changes::pending(&entries, &kept, &cwd)
-        }
+    /// Copy only review metadata. Git and filesystem work stays outside the session lock.
+    fn review_snapshot(&self) -> (Vec<changes::Group>, Option<ExternalReview>) {
+        let inner = self.inner.lock().unwrap();
+        let groups = inner.review_index.pending(&inner.kept, &inner.chat.cwd);
+        let external = inner.chat.external_backend.as_ref().map(|_| ExternalReview {
+            kept: inner.kept.clone(),
+            cwd: inner.chat.cwd.clone(),
+            workspace_id: inner.chat.workspace_id.clone(),
+            diff: inner.external_diff.clone(),
+        });
+        (groups, external)
     }
 
     /// Async pending-change listing: keeps `self.inner` unlocked and moves external Git subprocesses onto blocking threads.
     pub(super) async fn pending_changes(&self) -> Vec<changes::Group> {
-        let (entries, kept, cwd, is_external, workspace_id, external_diff) = {
-            let inner = self.inner.lock().unwrap();
-            (
-                inner.entries.clone(),
-                inner.kept.clone(),
-                inner.chat.cwd.clone(),
-                inner.chat.external_backend.is_some(),
-                inner.chat.workspace_id.clone(),
-                inner.external_diff.clone(),
-            )
-        };
-        if !is_external {
-            return changes::pending(&entries, &kept, &cwd);
-        }
+        let (groups, external) = self.review_snapshot();
+        let Some(ExternalReview { kept, cwd, workspace_id, diff }) = external else { return groups };
         let env = self.git_env(Path::new(&cwd), workspace_id.as_deref());
-        tokio::task::spawn_blocking(move || changes::pending_external_with_env(&entries, &kept, &cwd, external_diff.as_deref(), env.as_ref()))
+        tokio::task::spawn_blocking(move || changes::pending_external(groups, &kept, &cwd, diff.as_deref(), env.as_ref()))
             .await
             .unwrap_or_default()
     }
 
     /// Undo file changes of this chat by their change ids, newest first; a file that changed after the call is left alone.
     pub async fn revert(&self, tool_call_ids: &[String]) -> HostResult<RevertResult> {
-        let (position, done, cwd) = {
+        let (ids, cwd) = {
             let inner = self.inner.lock().unwrap();
             if is_busy(&inner) {
                 return Err(busy("请等待当前任务结束后再撤销修改。", "Wait for the current task to finish before undoing changes."));
             }
-            let position: HashMap<String, usize> = inner
-                .entries
-                .iter()
-                .enumerate()
-                .flat_map(|(index, entry)| match entry {
-                    TranscriptEntry::ToolResult { tool_call_id, tool_name, details: Some(details), .. } => {
-                        changes::file_changes(tool_name, tool_call_id, details).into_iter().map(|change| (change.id, index)).collect::<Vec<_>>()
-                    }
-                    _ => Vec::new(),
-                })
-                .collect();
-            (position, changes::reverted(&inner.entries), inner.chat.cwd.clone())
+            (inner.review_index.undo_order(tool_call_ids), inner.chat.cwd.clone())
         };
-        let mut ids: Vec<String> = tool_call_ids.iter().collect::<HashSet<_>>().into_iter().filter(|id| position.contains_key(*id) && !done.contains(*id)).cloned().collect();
-        ids.sort_by_key(|id| std::cmp::Reverse(position[id]));
         let lineage = self.lineage();
         let snapshots = self.services.snapshots.clone();
         let cwd_for_blocking = cwd.clone();
@@ -147,12 +121,17 @@ impl Session {
 
     fn read_changes(&self) -> Vec<ChatChange> {
         let lineage = self.lineage();
-        let chat = self.chat();
-        let cwd = chat.cwd;
-        let is_external = chat.external_backend.is_some();
-        let env = is_external.then(|| self.git_env(Path::new(&cwd), chat.workspace_id.as_deref())).flatten();
+        let (groups, external) = self.review_snapshot();
+        let is_external = external.is_some();
+        let (cwd, groups, env) = if let Some(ExternalReview { kept, cwd, workspace_id, diff }) = external {
+            let env = self.git_env(Path::new(&cwd), workspace_id.as_deref());
+            let groups = changes::pending_external(groups, &kept, &cwd, diff.as_deref(), env.as_ref());
+            (cwd, groups, env)
+        } else {
+            (self.chat().cwd, groups, None)
+        };
         let mut result = Vec::new();
-        for group in self.pending_changes_blocking() {
+        for group in groups {
             let first = &group.calls[0];
             let before = if first.created {
                 Some(None)

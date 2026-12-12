@@ -45,6 +45,7 @@ const RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 pub(super) const GIT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum number of live sessions retained in memory before idle LRU sessions are evicted.
 const MAX_LIVE_SESSIONS: usize = 24;
+const HISTORY_CACHE_BYTES: usize = 96 << 20;
 
 pub(super) fn not_found_chat() -> HostError {
     HostError::new("not-found", l("对话不存在。", "This chat does not exist."))
@@ -65,6 +66,25 @@ pub(super) fn permission_mode(mode: &str) -> HostResult<String> {
 pub(super) struct LiveSession {
     pub(super) session: Arc<Session>,
     pub(super) last_used: u64,
+}
+
+/// Called with the session map locked: an RPC or running task holds a second strong
+/// reference, so the map cannot hand out a session that has just been selected for eviction.
+pub(super) fn remove_idle(sessions: &mut HashMap<String, LiveSession>, budget: usize) -> Vec<Arc<Session>> {
+    let mut bytes: usize = sessions.values().map(|s| s.session.entry_bytes()).sum();
+    let mut evicted = Vec::new();
+    while sessions.len() > MAX_LIVE_SESSIONS || bytes > budget {
+        let candidate = sessions.iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.session) == 1 && entry.session.is_evictable())
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone());
+        let Some(key) = candidate else { break };
+        if let Some(removed) = sessions.remove(&key) {
+            bytes = bytes.saturating_sub(removed.session.entry_bytes());
+            evicted.push(removed.session);
+        }
+    }
+    evicted
 }
 
 /// The agent side of one Host.
@@ -115,7 +135,9 @@ impl Agent {
         let snapshots = Arc::new(Snapshots::new(env.home.join("snapshots")));
         let swarm = super::swarm::Hub::new(env.home.join("swarms"), store.clone(), host.rpc.clone());
         let external = ExternalManager::new(host.settings.clone(), env.windows);
+        let (trim_history, mut trim_requests) = tokio::sync::mpsc::channel(1);
         let services = Arc::new(Services {
+            trim_history,
             env: env.clone(),
             settings: host.settings.clone(),
             models: models.clone(),
@@ -150,6 +172,18 @@ impl Agent {
             let sessions = agent.sessions.clone();
             host.activity.add(move || sessions.lock().unwrap().values().any(|entry| entry.session.running()));
         }
+        // A chat can grow past the budget after opening. Coalesce turn completions and let the
+        // finishing tasks release their references, without an idle polling loop.
+        let weak = Arc::downgrade(&agent);
+        tokio::spawn(async move {
+            while trim_requests.recv().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = trim_requests.try_recv();
+                let Some(agent) = weak.upgrade() else { break };
+                let opening = agent.opening.lock().await;
+                agent.trim_locked(&opening).await;
+            }
+        });
         mcp.sync(&host.settings.get().mcp_servers);
         {
             let agent = Arc::downgrade(&agent);
@@ -221,28 +255,18 @@ impl Agent {
         }
         let session = Session::open(self.services.clone(), id).await?;
         let now = crate::text::now_ms();
-        let mut evicted = Vec::new();
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.insert(id.to_owned(), LiveSession { session: session.clone(), last_used: now });
-            while sessions.len() > MAX_LIVE_SESSIONS {
-                let candidate = sessions
-                    .iter()
-                    .filter(|(key, entry)| key.as_str() != id && Arc::strong_count(&entry.session) == 1 && entry.session.is_evictable())
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(key, _)| key.clone());
-                let Some(key) = candidate else { break };
-                if let Some(removed) = sessions.remove(&key) {
-                    evicted.push(removed.session);
-                }
-            }
-        }
+        self.sessions.lock().unwrap().insert(id.to_owned(), LiveSession { session: session.clone(), last_used: now });
+        self.trim_locked(&_opening).await;
+        Ok(session)
+    }
+
+    async fn trim_locked(&self, _opening: &tokio::sync::MutexGuard<'_, ()>) {
+        let evicted = remove_idle(&mut self.sessions.lock().unwrap(), HISTORY_CACHE_BYTES);
         // Close evicted sessions while still holding `self.opening` so a concurrent reopen of the same id cannot
         // race with `external.close_session(&self.id)` and terminate a newly launched external CLI process.
         for stale in evicted {
             stale.close().await;
         }
-        Ok(session)
     }
 
     pub(super) fn summary(&self, id: &str) -> HostResult<SessionSummary> {

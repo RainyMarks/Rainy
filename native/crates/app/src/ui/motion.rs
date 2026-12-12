@@ -3,7 +3,9 @@
 //! stop requesting frames the moment they settle (0 extra frames / 0 extra CPU at rest).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,28 +18,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Calm, desktop-grade durations (ms).
-#[allow(dead_code)]
 pub const FAST: Duration = Duration::from_millis(110);
-#[allow(dead_code)]
 pub const NORMAL: Duration = Duration::from_millis(170);
 pub const SETTLE: Duration = Duration::from_millis(220);
 
 /// Frame-rate caps for active continuous indicators (0 fps once settled or idle).
-#[allow(dead_code)]
 pub const PULSE_FPS: f32 = 24.0;
-#[allow(dead_code)]
-pub const SPINNER_FPS: f32 = 30.0;
-#[allow(dead_code)]
+pub const SPINNER_FPS: f32 = PULSE_FPS;
 pub const OPTICS_IDLE_FPS: f32 = 10.0;
-#[allow(dead_code)]
-pub const OPTICS_BURST_FPS: f32 = 20.0;
+pub const OPTICS_BURST_FPS: f32 = 24.0;
 
 /// Critically / near-critically damped springs: crisp settle without bouncy overshoot.
 pub const SPRING_INDICATOR: Spring = Spring::new(Duration::from_millis(180)).with_damping(0.92).with_epsilon(0.25);
 pub const SPRING_SLIDER: Spring = Spring::new(Duration::from_millis(140)).with_damping(0.90).with_epsilon(0.2);
 #[allow(dead_code)]
 pub const SPRING_DRAWER: Spring = Spring::new(Duration::from_millis(210)).with_damping(1.0).with_epsilon(0.5);
-#[allow(dead_code)]
 pub const SPRING_VALUE: Spring = Spring::new(Duration::from_millis(220)).with_damping(1.0).with_epsilon(0.002);
 
 /// Whether `RAINY_REDUCED_MOTION=1` forced reduced motion at startup.
@@ -177,7 +172,7 @@ pub fn spring_value<T>(id: impl Into<TransitionId>, target: T, policy: Spring, w
 where
     T: SpringTarget,
 {
-    let policy = if allowed(cx) { policy } else { policy.with_travel(false) };
+    let policy = if allowed(cx) && window.is_window_active() { policy } else { policy.with_travel(false) };
     base_spring(id, target, policy, window, cx)
 }
 
@@ -186,7 +181,7 @@ pub fn transition_value<T>(id: impl Into<TransitionId>, target: T, duration: Dur
 where
     T: Interpolate + PartialEq + 'static,
 {
-    let effective = if allowed(cx) { duration } else { Duration::ZERO };
+    let effective = if allowed(cx) && window.is_window_active() { duration } else { Duration::ZERO };
     base_transition(id, target, transition_policy(effective), window, cx)
 }
 
@@ -195,33 +190,95 @@ pub fn transition_f32(id: impl Into<TransitionId>, target: f32, duration: Durati
     transition_value(id, target, duration, window, cx)
 }
 
-/// Phase-locked, 30 fps capped loading spinner that stops cleanly under reduced motion.
-///
-/// Replaces unconstrained native-refresh `Spinner` instances that otherwise redraw the whole window at 144–240 fps.
+/// Visible repeating indicators subscribe for one tick only. A busy sidebar and a running tool
+/// share a timer, and no timer is rearmed once the last indicator leaves the viewport.
+#[derive(Default)]
+struct IndicatorClocks(HashMap<AnyWindowHandle, Vec<EntityId>>);
+
+impl Global for IndicatorClocks {}
+
+fn subscribe(views: &mut Vec<EntityId>, view: EntityId) -> bool {
+    let first = views.is_empty();
+    if !views.contains(&view) {
+        views.push(view);
+    }
+    first
+}
+
+fn schedule_indicator(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    if !window.content_mask().bounds.intersects(&bounds) {
+        return;
+    }
+    let handle = window.window_handle();
+    let views = cx.default_global::<IndicatorClocks>().0.entry(handle).or_default();
+    if !subscribe(views, window.current_view()) {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(Duration::from_secs_f32(1.0 / SPINNER_FPS)).await;
+        cx.update(|cx| {
+            let Some(views) = cx.global_mut::<IndicatorClocks>().0.remove(&handle) else { return };
+            let _ = handle.update(cx, |_, window, cx| {
+                if window.is_window_active() && window.is_visible() && allowed(cx) {
+                    for view in views {
+                        cx.notify(view);
+                    }
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+enum Mark {
+    Spinner(Size, Option<Hsla>),
+    Pulse(AnyElement),
+}
+
+#[derive(IntoElement)]
+struct Indicator {
+    id: ElementId,
+    mark: Mark,
+}
+
+impl RenderOnce for Indicator {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let moving = window.is_window_active() && window.is_visible() && allowed(cx);
+        let elapsed = EPOCH.elapsed().as_millis();
+        let container = div().id(self.id).relative().flex_shrink_0().when(moving, |this| this.on_bounds(schedule_indicator));
+        match self.mark {
+            Mark::Spinner(size, color) => {
+                let icon = Icon::new(IconName::Loader).with_size(size).when_some(color, |this, color| this.text_color(color));
+                let phase = (elapsed % 900) as f32 / 900.;
+                container.child(icon.when(moving, |this| this.transform(Transformation::rotate(percentage(phase)))))
+            }
+            Mark::Pulse(child) => {
+                let phase = (elapsed % 1600) as f32 / 1600.;
+                container.when(moving, |this| this.opacity(pulsating_between(0.5, 1.0)(phase))).child(child)
+            }
+        }
+    }
+}
+
+pub fn pulse(id: impl Into<ElementId>, child: impl IntoElement) -> AnyElement {
+    Indicator { id: id.into(), mark: Mark::Pulse(child.into_any_element()) }.into_any_element()
+}
+
+/// Phase-locked loading spinner that stops cleanly under reduced motion.
 pub fn spinner(size: Size, cx: &App) -> impl IntoElement {
     spinner_with_id("rainy-spinner", size, None, cx)
 }
 
-/// Phase-locked, 30 fps capped loading spinner with an explicit color.
+/// Phase-locked loading spinner with an explicit color.
 pub fn spinner_colored(size: Size, color: Hsla, cx: &App) -> impl IntoElement {
     spinner_with_id("rainy-spinner", size, Some(color), cx)
 }
 
-/// Phase-locked, 30 fps capped loading spinner with a caller-supplied [`ElementId`] for views that may show more than
+/// Phase-locked loading spinner with a caller-supplied [`ElementId`] for views that may show more than
 /// one spinner concurrently (lists, cards, or multi-section pages).
-pub fn spinner_with_id(id: impl Into<ElementId>, size: Size, color: Option<Hsla>, cx: &App) -> AnyElement {
-    let icon = Icon::new(IconName::Loader).with_size(size).when_some(color, |this, color| this.text_color(color));
-    if !allowed(cx) {
-        return div().flex_shrink_0().child(icon).into_any_element();
-    }
-    div()
-        .flex_shrink_0()
-        .child(icon.with_animation(
-            id.into(),
-            Animation::new(Duration::from_millis(900)).repeat_synced().with_max_fps(SPINNER_FPS).with_easing(ease_in_out),
-            |this, delta| this.transform(Transformation::rotate(percentage(delta))),
-        ))
-        .into_any_element()
+pub fn spinner_with_id(id: impl Into<ElementId>, size: Size, color: Option<Hsla>, _cx: &App) -> AnyElement {
+    Indicator { id: id.into(), mark: Mark::Spinner(size, color) }.into_any_element()
 }
 
 /// One-shot entrance animation: gentle vertical settle (`dy_px -> 0`) + fade (`0 -> 1`).
@@ -479,6 +536,19 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn multiple_marks_wake_each_view_once_per_tick() {
+        let mut views = Vec::new();
+        let (sidebar, tool) = (EntityId::from(1), EntityId::from(2));
+        assert!(subscribe(&mut views, sidebar));
+        assert!(!subscribe(&mut views, sidebar));
+        assert!(!subscribe(&mut views, tool));
+        assert_eq!(views, [sidebar, tool]);
+        views.clear();
+        assert!(subscribe(&mut views, tool));
+        assert_eq!(views, [tool]);
+    }
 
     #[test]
     fn ease_out_cubic_bounds_and_monotonic() {

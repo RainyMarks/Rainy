@@ -1088,6 +1088,10 @@ impl MiniPet {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && this.is_active_or_burst() {
                 this.wake_ticker(window, cx);
+            } else if !window.is_window_active() {
+                this.ticker = None;
+                this.last_tick = None;
+                this.woken_at = None;
             }
         });
         Self {
@@ -1203,15 +1207,15 @@ impl MiniPet {
     }
 
     fn should_tick(&self, window: &Window, now: Instant) -> bool {
-        mini_tick_rule(motion_allowed(), window.is_window_active(), self.shown(now), self.is_active_or_burst())
+        mini_tick_rule(motion_allowed(), window.is_window_active() && window.is_visible(), self.shown(now), self.is_active_or_burst())
     }
 
     fn ensure_ticking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ticker.is_some() || !mini_tick_rule(motion_allowed(), window.is_window_active(), true, self.is_active_or_burst()) {
+        if self.ticker.is_some() || !mini_tick_rule(motion_allowed(), window.is_window_active() && window.is_visible(), true, self.is_active_or_burst()) {
             return;
         }
         self.last_tick = Some(Instant::now());
-        let step = Duration::from_millis(100);
+        let step = Duration::from_secs_f32(1.0 / crate::ui::motion::OPTICS_IDLE_FPS);
         self.ticker = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(step).await;

@@ -458,6 +458,35 @@ async function shippedHistory(entries, record) {
   return retired
 }
 
+// GNU ld can leave a large COFF string table after the final image section even with Cargo strip=true.
+// Preserve the build for crash symbolication, and strip only the installer copy before signing.
+export function coffSymbols(exe) {
+  if (exe.length < 64 || exe.readUInt16LE(0) !== 0x5a4d) throw new Error('Invalid Rainy executable header')
+  const pe = exe.readUInt32LE(60)
+  if (pe + 24 > exe.length || exe.readUInt32LE(pe) !== 0x4550 || exe.readUInt16LE(pe + 4) !== 0x8664) {
+    throw new Error('Expected a Windows x64 PE executable')
+  }
+  return exe.readUInt32LE(pe + 16)
+}
+
+export async function stageExecutable(source, destination) {
+  const original = await readFile(source)
+  if (!coffSymbols(original)) {
+    await copyFile(source, destination)
+    return original.length
+  }
+  const strip = process.env.RAINY_STRIP || 'strip.exe'
+  const result = spawnSync(strip, ['--strip-all', '-o', destination, source], { encoding: 'utf8', windowsHide: true })
+  if (result.error || result.status !== 0) throw new Error('Could not strip the staged executable with ' + strip + ': ' + (result.error ?? result.stderr))
+  const staged = await readFile(destination)
+  const before = versionStrings(original)
+  const after = versionStrings(staged)
+  if (coffSymbols(staged) || before.fileVersion !== after.fileVersion || before.productVersion !== after.productVersion) {
+    throw new Error('The staged executable still has COFF symbols or its version resource changed')
+  }
+  return staged.length
+}
+
 async function stage(target, version, release) {
   // RAINY_PROFILE=qa takes Rainy.exe from native/target/qa (native/scripts/build-release.sh); main() allows it for --qa only.
   const profile = process.env.RAINY_PROFILE || 'release'
@@ -506,14 +535,14 @@ async function stage(target, version, release) {
   }
   if (problems.length) console.warn(`A QA build of inputs that are not all ${version}:\n- ${problems.join('\n- ')}`)
   await mkdir(join(target, 'resources'), { recursive: true })
-  await copyFile(inputs.exe, join(target, 'RainyAgent.exe'))
+  const stagedSize = await stageExecutable(inputs.exe, join(target, 'RainyAgent.exe'))
   await copyFile(inputs.loader, join(target, 'WebView2Loader.dll'))
   for (const name of SHIPPED_LICENSE_FILES) await copyFile(join(root, name), join(target, name))
   await writeFile(join(target, 'THIRD_PARTY_NOTICES.md'), await notices())
   await cp(inputs.windowsHost, join(target, 'resources/windows-host'), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
   for (const [name, source] of Object.entries(resources)) await copyFile(source, join(target, 'resources', name))
   const built = await stat(inputs.exe)
-  console.log(`Staged ${target}: RainyAgent.exe ${built.size} bytes from ${built.mtime.toISOString()}, Windows Host of ${host.files.length} files`)
+  console.log(`Staged ${target}: RainyAgent.exe ${stagedSize} bytes from ${built.mtime.toISOString()}, Windows Host of ${host.files.length} files`)
 }
 
 function makensis(tool, defines, script) {

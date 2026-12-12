@@ -28,7 +28,7 @@ windows-cpp：原生 Clang C/C++ 编译器、CMake、Ninja、clangd、clang-form
 
 可选 WSL
 需要 Linux 时，在运行环境页准备或选择 WSL。创建环境时选择 environment/ 文件夹，向导验证 WSL 安装介质及 Ubuntu 镜像；需要管理员确认或重启时按提示操作。应用不会自动重启 Windows。
-Linux 运行环境分两层：底座（Linux 版 Ruff、ty、TypeScript 原生编译器、debugpy 和 js-debug，下载约 27 MB）只在内容变化时才需要联网下载；应用层（Host 和预览页面）随安装包附带。下载失败时可选择重试、改用 Windows 原生运行或退出。
+Linux 运行环境的应用层（Host 和预览页面，约 10 MB）在 WSL 或 SSH 首次需要时下载。聊天、终端和运行脚本无需编程工具。需要补全、格式化或调试时，在当前目标的“设置 → 工具 → Linux 编程工具”安装约 27 MB 的底座，相同底座跨版本复用。离线部署可将两层归档和元数据交给 install-runtime.py 一起安装。
 
 SSH 远程开发
 在“设置 → 运行环境 → SSH 远程开发”添加或选择主机，Host 会在 x86_64 Linux 服务器上运行，界面留在本机。需要 Windows 自带的 OpenSSH 客户端，服务器需要 python3。首次连接时服务器联网下载本版本的 Linux 运行环境，失败时由本机下载后通过 SSH 上传。

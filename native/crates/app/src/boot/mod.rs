@@ -11,7 +11,7 @@ pub use events::{CarrierEvents, CredentialAlert};
 pub(crate) use messages::grouped;
 pub use messages::{download_message, module_message, trust_message};
 pub use paths::{Paths, clean_up, recheck_resources, saved_locale, user_data_dir, user_data_path, verify_resources};
-pub use targets::{Prune, RuntimeChoice, reconnect_ssh, ssh_profile, start, start_target, windows_host};
+pub use targets::{Prune, RuntimeChoice, install_linux_tools, reconnect_ssh, ssh_profile, start, start_target, windows_host};
 
 /// How long after the workbench is ready the background maintenance starts (3.x `BACKGROUND_CHECK_DELAY_MS`).
 pub const MAINTENANCE_DELAY: Duration = Duration::from_secs(60);
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(module_message(Locale::Zh, &ModuleError::Download(DownloadError::Status(404))), "下载失败（HTTP 404），请检查网络后重试");
         assert_eq!(module_message(Locale::Zh, &ModuleError::Busy), "另一个组件正在下载，请稍候");
         let detail = i18n::format(Locale::Zh, "native.linuxDownloadDetail", &[("error", &"下载校验失败，请重试")]);
-        assert_eq!(detail, "下载校验失败，请重试\nWSL 和 SSH 远程开发用的 Linux 运行环境底座有变化，需要联网下载一次，已下载的部分会保留。");
+        assert_eq!(detail, "下载校验失败，请重试\n此版本需要下载 Linux 运行环境才能连接 WSL 或 SSH。已下载的部分会保留。");
         let step = i18n::format(Locale::Zh, "native.linuxDownloading", &[("done", &messages::megabytes(26_000_000)), ("total", &messages::megabytes(52_717_256))]);
         assert_eq!(step, "正在下载 Linux 运行环境 25 / 50 MB");
     }

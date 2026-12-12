@@ -26,6 +26,7 @@ use super::{EditorArea, EditorAreaEvent, centered, failure};
 pub(super) const MAX_ACTIVE_VIEWERS: usize = 4;
 /// Maximum number of decoded fallback image entries retained in memory.
 const MAX_PICTURES: usize = 16;
+const PICTURE_BYTES: usize = 32 << 20;
 /// How long after the preview scrolled the editor the editor's own scrolling is taken as that one.
 const PAGE_SCROLL_QUIET: Duration = Duration::from_millis(250);
 /// Brief grace period before dropping an LRU-evicted `WebPane` so its async `scroll-top` probe can arrive
@@ -68,12 +69,40 @@ pub(super) struct ScrollSync {
     pub page_at: Option<Instant>,
 }
 
-/// An image file's decoded bytes, fetched from the Host's `/rainy/ide/raw` route, for when its page cannot be shown.
+/// A fallback image, with estimated cost for the encoded data and first decoded frame.
 pub(super) enum Picture {
-    Loading,
-    Ready(Arc<Image>),
+    Loading(u64),
+    Ready(Arc<Image>, usize),
     /// What went wrong, and the Host's own answer as a detail.
     Failed(SharedString, Option<SharedString>),
+}
+
+fn fallback_picture(format: ImageFormat, bytes: Vec<u8>) -> Picture {
+    // GPUI decodes the actual image. Unsupported headers (e.g. SVG) still count the source bytes.
+    let pixels = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .map_or(0, |(w, h)| (w as usize).saturating_mul(h as usize).saturating_mul(4).min(PICTURE_BYTES));
+    let size = bytes.len() + pixels;
+    Picture::Ready(Arc::new(Image::from_bytes(format, bytes)), size)
+}
+
+fn trim_pictures(pictures: &mut std::collections::HashMap<(String, String), Picture>, active: Option<&str>, budget: usize) -> Vec<Picture> {
+    let mut retired = Vec::new();
+    let size = |picture: &Picture| match picture {
+        Picture::Ready(_, bytes) => *bytes,
+        _ => 0,
+    };
+    let mut bytes: usize = pictures.values().map(size).sum();
+    while pictures.len() > MAX_PICTURES || bytes > budget {
+        let victim = pictures.iter().filter(|((key, _), _)| Some(key.as_str()) != active)
+            .max_by_key(|(_, picture)| size(picture)).map(|(key, _)| key.clone());
+        let Some(key) = victim else { break };
+        if let Some(removed) = pictures.remove(&key) {
+            bytes -= size(&removed);
+            retired.push(removed);
+        }
+    }
+    retired
 }
 
 pub(super) fn image_format(path: &str) -> Option<ImageFormat> {
@@ -93,6 +122,21 @@ pub(super) fn image_format(path: &str) -> Option<ImageFormat> {
 const SCROLL_TOP_PROBE: &str = "(() => { const el = document.scrollingElement || document.documentElement; const top = el ? el.scrollTop : window.scrollY; if (Number.isFinite(top) && top > 0 && window.ipc) { window.ipc.postMessage(JSON.stringify({ type: 'scroll-top', top })); } })()";
 
 impl EditorArea {
+    pub(super) fn release_pictures(&self, retired: impl IntoIterator<Item = Picture>, cx: &mut App) {
+        for picture in retired {
+            if let Picture::Ready(image, _) = picture
+                && !self.pictures.values().any(|p| matches!(p, Picture::Ready(other, _) if image.id() == other.id()))
+            {
+                image.remove_asset(cx);
+            }
+        }
+    }
+
+    pub(super) fn clear_pictures(&mut self, cx: &mut App) {
+        let old = std::mem::take(&mut self.pictures);
+        self.release_pictures(old.into_values(), cx);
+    }
+
     fn next_viewer_tick(&mut self) -> u64 {
         self.viewer_tick = self.viewer_tick.wrapping_add(1);
         self.viewer_tick
@@ -103,7 +147,8 @@ impl EditorArea {
     /// before tearing down WebView2 controllers on a clean UI tick.
     fn evict_lru_viewers(&mut self, keep_key: &str, cx: &mut Context<Self>) {
         let mut retiring: Vec<(Entity<WebPane>, Vec<Subscription>)> = Vec::new();
-        while self.viewers.len() > MAX_ACTIVE_VIEWERS {
+        let cap = if rainy_carrier::diagnostics::low_memory() { 2 } else { MAX_ACTIVE_VIEWERS };
+        while self.viewers.len() > cap {
             let victim = self
                 .viewers
                 .iter()
@@ -430,17 +475,10 @@ impl EditorArea {
                 query.push_str(&format!("&r={}", encode(root)));
             }
             let rpc = Store::global(cx).read(cx).rpc.clone();
-            while self.pictures.len() >= MAX_PICTURES {
-                let active_key = ide.active.as_deref();
-                let victim = self.pictures.keys().find(|(k, _)| Some(k.as_str()) != active_key).cloned();
-                match victim {
-                    Some(victim) => {
-                        self.pictures.remove(&victim);
-                    }
-                    None => break,
-                }
-            }
-            self.pictures.insert(entry.clone(), Picture::Loading);
+            let request = self.next_viewer_tick();
+            self.pictures.insert(entry.clone(), Picture::Loading(request));
+            let retired = trim_pictures(&mut self.pictures, Some(key), PICTURE_BYTES);
+            self.release_pictures(retired, cx);
             let fetched = entry.clone();
             let (offline, failed) = (tr(cx, "viewers.hostOffline"), tr(cx, "viewers.imageReadFailed"));
             let missing = tr(cx, "viewers.imageMissing");
@@ -452,7 +490,7 @@ impl EditorArea {
                 // The Host's answer is English and technical, so it is only a detail under the reason.
                 let picture = match result {
                     None => Picture::Failed(offline, None),
-                    Some(Ok((200..=299, bytes))) => Picture::Ready(Arc::new(Image::from_bytes(format, bytes))),
+                    Some(Ok((200..=299, bytes))) => cx.background_spawn(async move { fallback_picture(format, bytes) }).await,
                     Some(Ok((status, body))) => {
                         let detail = format!("HTTP {status} {}", String::from_utf8_lossy(&body)).trim().to_owned();
                         Picture::Failed(if matches!(status, 404 | 409) { missing } else { failed }, Some(detail.into()))
@@ -460,7 +498,14 @@ impl EditorArea {
                     Some(Err(error)) => Picture::Failed(failed, Some(error.to_string().into())),
                 };
                 let _ = this.update(cx, |this, cx| {
+                    // The tab, version or Host may have changed while the request was in flight.
+                    if !matches!(this.pictures.get(&fetched), Some(Picture::Loading(id)) if *id == request) {
+                        return;
+                    }
                     this.pictures.insert(fetched, picture);
+                    let budget = if rainy_carrier::diagnostics::low_memory() { PICTURE_BYTES / 4 } else { PICTURE_BYTES };
+                    let retired = trim_pictures(&mut this.pictures, this.ide.read(cx).active.as_deref(), budget);
+                    this.release_pictures(retired, cx);
                     cx.notify();
                 });
             })
@@ -591,6 +636,21 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn picture_budget_evicts_large_hidden_images_but_keeps_the_active_one() {
+        let image = |size| Picture::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, vec![0; size])), size);
+        let mut pictures = std::collections::HashMap::from([
+            (("a".to_owned(), "1".to_owned()), image(12)),
+            (("b".to_owned(), "1".to_owned()), image(6)),
+            (("c".to_owned(), "1".to_owned()), image(2)),
+        ]);
+        trim_pictures(&mut pictures, Some("a"), 14);
+        assert_eq!(pictures.len(), 2);
+        assert!(pictures.keys().all(|(name, _)| name != "b"));
+        trim_pictures(&mut pictures, Some("a"), 4);
+        assert_eq!(pictures.keys().next().unwrap().0, "a");
+    }
 
     fn line_of(row: usize) -> usize {
         match row {

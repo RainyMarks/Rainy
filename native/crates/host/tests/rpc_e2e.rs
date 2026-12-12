@@ -420,6 +420,17 @@ async fn mock_llm_rpc_streaming_patch_read_before_write_approval_and_compaction_
     let compact_res = rpc.call("chat.compact", json!({ "sessionId": session_id })).await;
     assert!(compact_res.is_ok(), "chat.compact failed: {compact_res:?}");
     let snapshot = rpc.call("sessions.get", json!({ "sessionId": session_id })).await.expect("sessions.get");
+    let entries = snapshot["entries"].as_array().unwrap();
+    let tail = rpc.call("sessions.get", json!({"sessionId": session_id, "limit": 2})).await.unwrap();
+    assert_eq!(tail["entries"], json!(entries[entries.len()-2..]));
+    assert_eq!(tail["hasEarlier"], true);
+    let first = &tail["entries"][0]["id"];
+    let page = rpc.call("sessions.history", json!({"sessionId":session_id,"before": first,"limit": 3})).await.unwrap();
+    assert_eq!(page["entries"], json!(entries[entries.len()-5..entries.len()-2]));
+    let resumed = rpc.call("sessions.get", json!({"sessionId": session_id, "limit": 2, "after": first})).await.unwrap();
+    assert_eq!(&resumed["resumedAfter"], first);
+    assert_eq!(resumed["entries"], json!(entries[entries.len()-1..]));
+    assert!(rpc.call("sessions.history", json!({"sessionId":session_id,"before":first,"limit":0})).await.is_err());
     let has_compaction = snapshot["entries"]
         .as_array()
         .is_some_and(|entries| entries.iter().any(|e| e["kind"] == "compaction"));

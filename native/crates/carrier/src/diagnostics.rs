@@ -390,6 +390,11 @@ pub fn windows_version() -> String {
     }
 }
 
+/// Sampled on cache admissions, never on every repaint or token.
+pub fn low_memory() -> bool {
+    platform::memory().is_some_and(|(total, free)| free < (total / 10).clamp(512 << 20, 2 << 30))
+}
+
 /// Installed and free memory, as `<N> GiB, <M> GiB free`.
 pub fn memory() -> String {
     let gib = |bytes: u64| (bytes as f64 / f64::from(1u32 << 30)).round();

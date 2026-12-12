@@ -108,7 +108,7 @@ impl SliderState {
     }
 
     fn should_tick(&self, window: &Window, cx: &App) -> bool {
-        motion::allowed(cx) && window.is_window_active() && self.sparkle_until.is_some_and(|until| Instant::now() < until)
+        motion::allowed(cx) && window.is_window_active() && window.is_visible() && self.sparkle_until.is_some_and(|until| Instant::now() < until)
     }
 
     fn ensure_ticking(&mut self, view: EntityId, window: &mut Window, cx: &mut Context<Self>) {

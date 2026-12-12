@@ -93,7 +93,7 @@ try:
     base, unpacked = pack(output / 'linux-runtime.tar.xz', layers.in_base, 'w:xz', preset=6)
     application, _ = pack(output / 'linux-app.tar.gz', layers.in_app_layer, 'w:gz', compresslevel=9)
     content = layers.content_digest(staging)
-    (output / 'linux-runtime.json').write_text(json.dumps({**base, 'unpackedBytes': unpacked, 'content': content, 'app': application, 'version': version},
+    (output / 'linux-runtime.json').write_text(json.dumps({**base, 'unpackedBytes': unpacked, 'content': content, 'app': application, 'version': version, 'deferTools': True},
                                                           indent=2) + '\n', encoding='utf-8')
     print(json.dumps({'archiveBytes': base['bytes'], 'sha256': base['sha256'], 'content': content, 'appBytes': application['bytes']}), flush=True)
 finally:

@@ -16,6 +16,16 @@ use crate::locale::l;
 use crate::settings::ModelSelection;
 use crate::store::{create_private_dir, read_json, write_atomic, write_json};
 
+mod pages;
+pub(super) use pages::{history_start, missing_anchor};
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Metadata,
+    Review,
+    Full,
+}
+
 /// Format version of chat files.
 pub const CHAT_FORMAT_VERSION: u64 = 1;
 
@@ -206,6 +216,8 @@ pub struct ChatStore {
     /// One writer per chat file at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     index_lock: Mutex<()>,
+    /// A sparse, disposable index of the last page boundary per chat. Appends do not move earlier lines.
+    page_offsets: Mutex<HashMap<String, (String, u64)>>,
     /// What searches read of the chat files, kept so the next search reads only what was appended since.
     searched: Mutex<SearchCache>,
     /// What usage counts read of each chat file (`usage.rs`).
@@ -368,7 +380,7 @@ fn written_text(path: &Path, text: &SearchedText) -> Option<String> {
 /// JavaScript). Such an entry is brought into shape rather than skipped, so no history is lost; `None` when it is
 /// still no entry.
 fn parse_entry_owned(mut entry: Value) -> Option<TranscriptEntry> {
-    if let Ok(parsed) = serde_json::from_value(entry.clone()) {
+    if let Ok(parsed) = TranscriptEntry::deserialize(&entry) {
         return Some(parsed);
     }
     repair_entry(&mut entry);
@@ -458,6 +470,7 @@ impl ChatStore {
             }),
             locks: Mutex::default(),
             index_lock: Mutex::new(()),
+            page_offsets: Mutex::default(),
             searched: Mutex::default(),
             tallied: Mutex::default(),
         });
@@ -483,7 +496,7 @@ impl ChatStore {
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".jsonl") else { continue };
-            match self.read_file(id, true) {
+            match self.read_file(id, ReadMode::Metadata) {
                 Ok(Some(file)) => {
                     chats.insert(file.chat.id.clone(), file.chat);
                 }
@@ -575,14 +588,23 @@ impl ChatStore {
 
     /// A chat's entries in order. The file, which images can make large, is read and parsed off the async threads.
     pub async fn read(self: &Arc<Self>, id: &str) -> HostResult<ChatFile> {
+        self.read_mode(id, ReadMode::Full).await
+    }
+
+    pub async fn read_review(self: &Arc<Self>, id: &str) -> HostResult<ChatFile> {
+        let external = self.get(id).ok_or_else(not_found)?.external_backend.is_some();
+        self.read_mode(id, if external { ReadMode::Full } else { ReadMode::Review }).await
+    }
+
+    async fn read_mode(self: &Arc<Self>, id: &str, mode: ReadMode) -> HostResult<ChatFile> {
         let lock = self.lock(id);
         let _guard = lock.lock().await;
         let (store, owned) = (self.clone(), id.to_owned());
-        let file = tokio::task::spawn_blocking(move || store.read_file(&owned, false)).await.map_err(|error| HostError::other(error.to_string()))??;
+        let file = tokio::task::spawn_blocking(move || store.read_file(&owned, mode)).await.map_err(|error| HostError::other(error.to_string()))??;
         file.ok_or_else(not_found)
     }
 
-    fn read_file(&self, id: &str, header_only: bool) -> HostResult<Option<ChatFile>> {
+    fn read_file(&self, id: &str, mode: ReadMode) -> HostResult<Option<ChatFile>> {
         if !valid_id(id) {
             return Ok(None);
         }
@@ -633,8 +655,14 @@ impl ChatStore {
             if line.is_empty() {
                 continue;
             }
-            // During `header_only` index rebuilds, skip huge entry/image lines without JSON-parsing them.
-            if header_only && !line.contains("\"meta\"") {
+            // Most bytes in large chats are text or images. A native review only uses change
+            // metadata, undo markers and kept call ids.
+            if mode == ReadMode::Metadata && !line.contains("\"meta\"") {
+                continue;
+            }
+            if mode == ReadMode::Review && !line.contains("\"meta\"") && !line.contains("\"review\"")
+                && !line.contains("\"reverted\"") && !line.contains("\"toolName\"")
+            {
                 continue;
             }
             // A crash can leave a partial line; records appended later start on the next one.
@@ -674,14 +702,23 @@ impl ChatStore {
                     };
                     patch.apply(&mut chat);
                 }
-                Some("entry") if !header_only => {
-                    let raw = record.get_mut("entry").map(Value::take).unwrap_or(Value::Null);
+                Some("entry") if mode != ReadMode::Metadata => {
+                    let mut raw = record.get_mut("entry").map(Value::take).unwrap_or(Value::Null);
+                    if mode == ReadMode::Review {
+                        match raw["kind"].as_str() {
+                            Some("toolResult") if raw["toolName"].as_str().is_some_and(|name| super::changes::CHANGE_TOOLS.contains(&name)) => {
+                                raw["content"] = json!([]);
+                            }
+                            Some("context") if raw["reverted"].is_array() => {}
+                            _ => continue,
+                        }
+                    }
                     match parse_entry_owned(raw) {
                         Some(entry) => entries.push(entry),
                         None => damaged += 1,
                     }
                 }
-                Some("review") if !header_only => kept.extend(record["kept"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned)),
+                Some("review") if mode != ReadMode::Metadata => kept.extend(record["kept"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned)),
                 _ => {}
             }
         }
@@ -803,6 +840,7 @@ impl ChatStore {
             state.line_ended.remove(id);
         }
         self.locks.lock().unwrap().remove(id);
+        self.page_offsets.lock().unwrap().remove(id);
         self.searched.lock().unwrap().take(id);
         self.tallied.lock().unwrap().remove(id);
         self.schedule_index();

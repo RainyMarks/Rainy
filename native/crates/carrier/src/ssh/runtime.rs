@@ -1,7 +1,7 @@
 //! Remote runtime probe, installation, pruning, Host launch/reconnect, and remote process-tree force-stop over SSH.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -134,6 +134,17 @@ pub(super) fn installer_args<'a>(home: Option<&'a str>, mode: &'a str, metadata:
     args
 }
 
+/// The base64 installer alone exceeds the Windows command line limit. Compress only the script;
+/// stdin stays available for binary archives, including tools-only transfers.
+pub(super) fn installer_command(script: &str, args: &[&str]) -> Result<Vec<String>> {
+    let mut compressed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    compressed.write_all(script.as_bytes())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(compressed.finish()?);
+    let mut argv = vec![encoded.as_str()];
+    argv.extend_from_slice(args);
+    Ok(remote_python("import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))", &argv))
+}
+
 /// Probe the server without streaming `linux-app.tar.gz` (`install-runtime.py --probe`).
 pub fn probe_runtime(
     target: &Destination,
@@ -162,7 +173,7 @@ pub fn probe_runtime_with_profile(
     let args = installer_args(home.as_deref(), "--probe", metadata.as_str(), extra);
     let output = run_with_profile(
         target,
-        &remote_python(&script, &args),
+        &installer_command(&script, &args)?,
         env,
         profile,
         None,
@@ -225,7 +236,7 @@ fn installer(
     let metadata = std::fs::read_to_string(&files.metadata).with_context(|| reading(&files.metadata))?;
     let home = installer_home(profile);
     let args = installer_args(home.as_deref(), mode, metadata.as_str(), extra);
-    let output = run_with_profile(target, &remote_python(&script, &args), env, profile, input, on_line, Some(INSTALLER_TIMEOUT))?;
+    let output = run_with_profile(target, &installer_command(&script, &args)?, env, profile, input, on_line, Some(INSTALLER_TIMEOUT))?;
     if output.code != Some(0) {
         return Ok(Err(output));
     }
@@ -294,12 +305,45 @@ pub fn receive_runtime_with_profile(
     progress: &(dyn Fn(InstallProgress) + Sync),
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<std::result::Result<ServerRuntime, RunOutput>> {
-    let name = name(target);
     let size = std::fs::metadata(&files.app)?.len() + std::fs::metadata(base).with_context(|| reading(base))?.len();
     let chain = std::fs::File::open(&files.app)?.chain(std::fs::File::open(base).with_context(|| opening(base))?);
+    upload(target, files, "--receive", chain, size, env, profile, progress, log)
+}
+
+/// An explicit request for development tools. Use a local archive if available, otherwise ask the
+/// server to fetch the signed pieces. The carrier can retry by uploading only the base.
+pub fn install_tools_with_profile(
+    target: &Destination,
+    files: &RuntimeFiles,
+    pieces: &Value,
+    env: &[(String, String)],
+    profile: Option<&SshHostProfile>,
+    progress: &(dyn Fn(InstallProgress) + Sync),
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<std::result::Result<ServerRuntime, RunOutput>> {
+    if let Some(base) = &files.base {
+        let input = std::fs::File::open(base).with_context(|| opening(base))?;
+        let size = input.metadata()?.len();
+        return upload(target, files, "--receive-tools", input, size, env, profile, progress, log);
+    }
+    installer(target, files, "--fetch-tools", &[&pieces.to_string()], env, profile, None, &mut progress_lines(&name(target), progress, log))
+}
+
+fn upload(
+    target: &Destination,
+    files: &RuntimeFiles,
+    mode: &str,
+    input: impl Read + Send + 'static,
+    size: u64,
+    env: &[(String, String)],
+    profile: Option<&SshHostProfile>,
+    progress: &(dyn Fn(InstallProgress) + Sync),
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<std::result::Result<ServerRuntime, RunOutput>> {
+    let name = name(target);
     let (tx, rx) = mpsc::channel::<(u64, u64)>();
     let counted = Counted {
-        inner: chain,
+        inner: input,
         done: 0,
         total: size,
         report: Box::new(move |done, total| {
@@ -312,7 +356,7 @@ pub fn receive_runtime_with_profile(
                 progress(InstallProgress::Uploading { done, total });
             }
         });
-        installer(target, files, "--receive", &[], env, profile, Some(Box::new(counted)), &mut progress_lines(&name, progress, log))
+        installer(target, files, mode, &[], env, profile, Some(Box::new(counted)), &mut progress_lines(&name, progress, log))
     })
 }
 
@@ -352,7 +396,7 @@ pub fn prune_runtimes_with_profile(
     let metadata = std::fs::read_to_string(&files.metadata)?;
     let home = installer_home(profile);
     let args = installer_args(home.as_deref(), "--prune", &metadata, &[]);
-    let output = run_batch(target, &remote_python(&script, &args), 10, Some(Duration::from_secs(120)), profile)?;
+    let output = run_batch(target, &installer_command(&script, &args)?, 10, Some(Duration::from_secs(120)), profile)?;
     if output.code != Some(0) {
         if login_refused(&output.stderr)
             || output.stderr.contains("Permission denied")

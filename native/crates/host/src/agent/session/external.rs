@@ -317,7 +317,7 @@ impl Session {
                                 }
                                 if let Some(AssistantBlock::Thinking { thinking, .. }) = reply.content.last_mut() {
                                     thinking.push_str(&delta);
-                                    self.on_stream(llm::Event::Updated, &reply);
+                                    self.on_stream(llm::Event::Updated(reply.content.len() - 1), &reply);
                                 } else {
                                     let idx = reply.content.len();
                                     reply.content.push(AssistantBlock::Thinking { thinking: delta, thinking_signature: None, redacted: None, rest: serde_json::Map::new() });
@@ -330,7 +330,7 @@ impl Session {
                                 }
                                 if let Some(AssistantBlock::Text { text, .. }) = reply.content.last_mut() {
                                     text.push_str(&delta);
-                                    self.on_stream(llm::Event::Updated, &reply);
+                                    self.on_stream(llm::Event::Updated(reply.content.len() - 1), &reply);
                                 } else {
                                     if let Some(last_idx) = reply.content.len().checked_sub(1)
                                         && matches!(reply.content.get(last_idx), Some(AssistantBlock::Thinking { .. }))
@@ -788,6 +788,7 @@ impl Session {
             self.publish_state();
             self.services.rpc.emit("sessions.changed", self.summary());
         }
+        let _ = self.services.trim_history.try_send(());
         None
     }
 

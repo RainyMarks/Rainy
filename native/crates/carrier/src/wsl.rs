@@ -256,6 +256,14 @@ pub fn install_runtime(distro: &str, files: &RuntimeFiles) -> Result<Installed> 
     parse_installed(&text)
 }
 
+/// Add IDE tools without needing the application archive that startup may already have cleaned up.
+pub fn install_tools(distro: &str, files: &RuntimeFiles, base: &Path) -> Result<Installed> {
+    let paths = linux_paths(distro, &[base, &files.metadata, &files.installer])?;
+    let what = localized("在 WSL 中安装编程工具", "Installing development tools in WSL");
+    let output = output_within(wsl(distro, &["python3", &paths[2], "--tools", &paths[0], &paths[1]]), INSTALL_TIMEOUT, &what)?;
+    parse_installed(&checked(output, distro, &what)?)
+}
+
 /// Parse the installer's last line.
 pub fn parse_installed(text: &str) -> Result<Installed> {
     let invalid = || localized("Linux 运行环境安装程序的回答无效：", "The Linux runtime installer gave an invalid answer:");

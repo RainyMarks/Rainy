@@ -9,7 +9,7 @@ mod run_controls;
 mod status_bar;
 mod title_bar;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -153,16 +153,16 @@ pub struct Workbench {
     history: Entity<HistoryPanel>,
     chat: Entity<ChatPane>,
     files: Entity<FileTree>,
-    search: Entity<SearchView>,
+    search: OnceCell<Entity<SearchView>>,
     git: Entity<GitView>,
     editor: Entity<EditorArea>,
     terminals: Entity<TerminalPanel>,
     cursor: Entity<CursorStatus>,
     outline: Entity<OutlineView>,
-    relations: Entity<RelationsView>,
-    swarm: Entity<agent::swarm::SwarmView>,
+    relations: OnceCell<Entity<RelationsView>>,
+    swarm: OnceCell<Entity<agent::swarm::SwarmView>>,
     metrics: Entity<MetricsView>,
-    tunnels: Entity<TunnelsView>,
+    tunnels: OnceCell<Entity<TunnelsView>>,
     /// The swarm of the selected chat at the last look, so a chat that just became a coordinator opens its board.
     selected_swarm: Option<(String, Option<String>)>,
     _marks: Entity<DebugMarks>,
@@ -211,7 +211,6 @@ impl Workbench {
         let history = cx.new(|cx| HistoryPanel::new(store.clone(), window, cx));
         let chat = cx.new(|cx| ChatPane::new(store.clone(), window, cx));
         let files = cx.new(|cx| FileTree::new(ide.clone(), cx));
-        let search = cx.new(|cx| SearchView::new(ide.clone(), window, cx));
         let git = cx.new(|cx| {
             let mut view = GitView::new(ide.clone(), window, cx);
             view.set_polling(layout.mode == Mode::Ide, window, cx);
@@ -222,10 +221,7 @@ impl Workbench {
         let editor = cx.new(|cx| EditorArea::new(ide.clone(), cx));
         let marks = cx.new(DebugMarks::new);
         let outline = cx.new(|cx| OutlineView::new(ide.clone(), editor.clone(), cx));
-        let relations = cx.new(|cx| RelationsView::new(ide.clone(), cx));
-        let swarm = cx.new(|cx| agent::swarm::SwarmView::new(store.clone(), window, cx));
         let metrics = cx.new(|cx| MetricsView::new(store.clone(), ide.clone(), window, cx));
-        let tunnels = cx.new(|cx| TunnelsView::new(store.clone(), window, cx));
 
         let store_sig = StoreFingerprint::capture(store.read(cx));
         let ide_sig = IdeFingerprint::capture(ide.read(cx));
@@ -385,11 +381,12 @@ impl Workbench {
                 let active = window.is_window_active();
                 if active {
                     crate::ui::notify::dismiss();
-                    if crate::ui::motion::sync_system(cx) {
-                        window.refresh();
-                    }
+                    crate::ui::motion::sync_system(cx);
                 }
+                // Redraw static indicators on blur and subscribe the visible ones on activation.
+                window.refresh();
                 this.metrics.update(cx, |metrics, cx| metrics.set_window_active(active, cx));
+                this.terminals.update(cx, |terminals, cx| terminals.set_window_active(active, cx));
             }),
             // "Follow the system" follows a change of the Windows light or dark mode.
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -446,16 +443,16 @@ impl Workbench {
             history,
             chat,
             files,
-            search,
+            search: OnceCell::new(),
             git,
             editor,
             terminals,
             cursor,
             outline,
-            relations,
-            swarm,
+            relations: OnceCell::new(),
+            swarm: OnceCell::new(),
             metrics,
-            tunnels,
+            tunnels: OnceCell::new(),
             selected_swarm: None,
             _marks: marks,
             bottom_visible: false,
@@ -504,6 +501,19 @@ impl Workbench {
 
     pub(super) fn agent(&self) -> bool {
         self.layout.mode == Mode::Agent
+    }
+
+    // Delay panel inputs and subscriptions until first use, then keep their state across layouts.
+    fn search_view(&self, window: &mut Window, cx: &mut App) -> Entity<SearchView> {
+        self.search.get_or_init(|| cx.new(|cx| SearchView::new(self.ide.clone(), window, cx))).clone()
+    }
+
+    fn swarm_view(&self, window: &mut Window, cx: &mut App) -> Entity<agent::swarm::SwarmView> {
+        self.swarm.get_or_init(|| cx.new(|cx| agent::swarm::SwarmView::new(self.store.clone(), window, cx))).clone()
+    }
+
+    fn tunnel_view(&self, window: &mut Window, cx: &mut App) -> Option<Entity<TunnelsView>> {
+        self.store.read(cx).is_ssh().then(|| self.tunnels.get_or_init(|| cx.new(|cx| TunnelsView::new(self.store.clone(), window, cx))).clone())
     }
 
     /// Propagate current panel visibility to background-polling views so hidden panels never burn CPU or RPCs.
@@ -780,7 +790,7 @@ impl Render for Workbench {
             let sizes = self.pane_sizes(window, cx);
             let toast_width = if phase.is_none() && self.agent_visible { (sizes.agent - 32.).clamp(260., 382.) } else { 382. };
             let body = phase.unwrap_or_else(|| self.render_body(sizes, window, cx));
-            (body, self.render_title_bar(window, cx).into_any_element(), Some(self.render_status_bar(cx)), toast_width)
+            (body, self.render_title_bar(window, cx).into_any_element(), Some(self.render_status_bar(window, cx)), toast_width)
         };
         if cx.theme().notification.width != px(toast_width) {
             cx.defer(move |cx| {
@@ -834,8 +844,9 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| {
                 this.ide_mode(window, cx);
                 this.show_side(Side::Search, window, cx);
-                this.search.update(cx, |search, cx| search.show_replace(cx));
-                let query = this.search.read(cx).query();
+                let search = this.search_view(window, cx);
+                search.update(cx, |search, cx| search.show_replace(cx));
+                let query = search.read(cx).query();
                 query.update(cx, |state, cx| state.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ShowExplorer, window, cx| {
@@ -873,7 +884,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
                 this.ide_mode(window, cx);
                 this.show_side(Side::Search, window, cx);
-                let query = this.search.read(cx).query();
+                let query = this.search_view(window, cx).read(cx).query();
                 query.update(cx, |state, cx| state.focus(window, cx));
                 cx.notify();
             }))

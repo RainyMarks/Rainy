@@ -31,7 +31,14 @@ const MAINTENANCE: [&str; 2] = ["--rainy-remove-runtime", "--rainy-unregister-sh
 /// Until the window is open, a panic means Rainy could not start.
 static STARTING: AtomicBool = AtomicBool::new(true);
 
+#[cfg(feature = "perf")]
+static PERF_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    #[cfg(feature = "perf")]
+    if std::env::var_os("RAINY_QA_PERF").is_some() {
+        PERF_START.get_or_init(std::time::Instant::now);
+    }
     // Started by `ssh` to ask for a password or a host key: pass the question to the running Rainy and print the answer.
     if let Some(code) = rainy_carrier::askpass::client() {
         std::process::exit(code);
@@ -114,7 +121,14 @@ fn main() {
             // The close button, Alt+F4 and the taskbar quit gracefully: the window goes at once and Rainy exits once
             // the editor state is stored and the Host has stopped.
             let closing = store.clone();
-            window.on_window_should_close(cx, move |_, cx| {
+            window.on_window_should_close(cx, move |_window, cx| {
+                #[cfg(feature = "perf")]
+                if std::env::var_os("RAINY_QA_PERF").is_some() {
+                    let frames = _window.frame_duration_snapshot().draw_duration_histogram;
+                    let inputs = _window.input_latency_snapshot().latency_histogram;
+                    log::info!("Rainy perf frames={} draw_p95_us={} inputs={} input_p95_us={}",
+                        frames.len(), frames.value_at_quantile(0.95) / 1000, inputs.len(), inputs.value_at_quantile(0.95) / 1000);
+                }
                 closing.update(cx, |store, cx| store.quit(cx));
                 false
             });

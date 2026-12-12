@@ -65,6 +65,8 @@ pub(super) const SUPERSEDED: &str = "The user did not answer the approval reques
 
 /// What every chat uses from the rest of the Host.
 pub struct Services {
+    /// Only turn completion requests a history budget check. Multiple requests coalesce.
+    pub trim_history: tokio::sync::mpsc::Sender<()>,
     pub env: HostEnv,
     pub settings: Arc<Settings>,
     pub models: Arc<Models>,
@@ -225,6 +227,8 @@ pub(super) struct Approval {
 pub(super) struct Inner {
     pub(super) chat: StoredChat,
     pub(super) entries: Vec<TranscriptEntry>,
+    pub(super) review_index: super::changes::ReviewIndex,
+    pub(super) entry_bytes: usize,
     /// Write and edit calls whose changes the user reviewed and kept.
     pub(super) kept: HashSet<String>,
     pub(super) status: &'static str,
@@ -362,7 +366,12 @@ impl Session {
     /// Load a chat from disk.
     pub async fn open(services: Arc<Services>, id: &str) -> HostResult<Arc<Self>> {
         let file = services.store.read(id).await?;
-        Ok(Arc::new_cyclic(|this: &Weak<Session>| {
+        Ok(Self::from_file(services, file))
+    }
+
+    /// Only a session opened with the complete chat may enter the live session pool.
+    pub(crate) fn from_file(services: Arc<Services>, file: super::store::ChatFile) -> Arc<Self> {
+        Arc::new_cyclic(|this: &Weak<Session>| {
             let weak = this.clone();
             let jobs = Jobs::new(move || {
                 if let Some(session) = weak.upgrade() {
@@ -379,6 +388,8 @@ impl Session {
                     },
                     phase_note: file.chat.orchestrate_note.clone(),
                     chat: file.chat,
+                    entry_bytes: file.entries.iter().map(TranscriptEntry::estimated_bytes).sum(),
+                    review_index: super::changes::ReviewIndex::new(&file.entries),
                     entries: file.entries,
                     kept: file.kept.into_iter().collect(),
                     status: "idle",
@@ -430,7 +441,11 @@ impl Session {
                 thread: Arc::default(),
                 this: this.clone(),
             }
-        }))
+        })
+    }
+
+    pub fn entry_bytes(&self) -> usize {
+        self.inner.lock().unwrap().entry_bytes
     }
 
     pub(super) fn chat(&self) -> StoredChat {
@@ -454,6 +469,9 @@ impl Session {
 
     /// Whether this live session is completely idle and safe to evict from memory under LRU pressure.
     pub fn is_evictable(&self) -> bool {
+        if !self.writer.try_lock().is_ok_and(|unsaved| unsaved.is_empty()) {
+            return false;
+        }
         let inner = self.inner.lock().unwrap();
         !is_busy(&inner)
             && inner.approvals.is_empty()
@@ -624,11 +642,17 @@ impl Session {
 
     /// Everything the page shows for this chat; `limit` keeps only the last entries (older ones load on demand).
     pub fn snapshot(&self, limit: Option<usize>) -> SessionSnapshot {
+        self.snapshot_after(limit, None)
+    }
+
+    fn snapshot_after(&self, limit: Option<usize>, after: Option<&str>) -> SessionSnapshot {
         let (model, permission, summary) = (self.selection(), self.permission(), self.summary());
         let inner = self.inner.lock().unwrap();
-        let start = limit.map_or(0, |limit| inner.entries.len().saturating_sub(limit));
+        let (start, resumed_after) = super::store::history_start(&inner.entries, limit, after);
         SessionSnapshot {
             summary,
+            has_earlier: Some(start > 0),
+            resumed_after,
             entries: inner.entries[start..].to_vec(),
             model,
             queue: inner.user_queue().cloned().collect(),
@@ -643,10 +667,17 @@ impl Session {
         }
     }
 
+    pub fn earlier(&self, before: &str, limit: usize) -> HostResult<rainy_protocol::HistoryPage> {
+        let inner = self.inner.lock().unwrap();
+        let end = inner.entries.iter().rposition(|entry| entry.id() == before).ok_or_else(super::store::missing_anchor)?;
+        let (start, _) = super::store::history_start(&inner.entries[..end], Some(limit), None);
+        Ok(rainy_protocol::HistoryPage { entries: inner.entries[start..end].to_vec(), has_earlier: start > 0 })
+    }
+
     /// The snapshot the page loads a chat from; the page then holds the streaming reply as it is now, so the next
     /// update is computed from that.
-    pub fn page_snapshot(&self, limit: Option<usize>) -> SessionSnapshot {
-        let snapshot = self.snapshot(limit);
+    pub fn page_snapshot(&self, limit: Option<usize>, after: Option<&str>) -> SessionSnapshot {
+        let snapshot = self.snapshot_after(limit, after);
         let mut inner = self.inner.lock().unwrap();
         if let (Some(streaming), Some((_, whole_at))) = (&snapshot.streaming, &inner.stream_sent) {
             let whole_at = *whole_at;
@@ -837,7 +868,12 @@ impl Session {
 
     pub(super) async fn append(&self, entry: TranscriptEntry) {
         let mut unsaved = self.writer.lock().await;
-        self.inner.lock().unwrap().entries.push(entry.clone());
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.review_index.record(&entry);
+            inner.entry_bytes += entry.estimated_bytes();
+            inner.entries.push(entry.clone());
+        }
         self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": entry }));
         unsaved.push(entry);
         self.write_unsaved(&mut unsaved).await;
@@ -867,7 +903,11 @@ impl Session {
             }
         };
         let notice = TranscriptEntry::Notice { id: uuid::Uuid::new_v4().to_string(), ts: now_ms() as f64, level: level.into(), text, code: Some("save-failed".into()) };
-        self.inner.lock().unwrap().entries.push(notice.clone());
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.entry_bytes += notice.estimated_bytes();
+            inner.entries.push(notice.clone());
+        }
         self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": notice }));
     }
 
@@ -1028,6 +1068,7 @@ mod tests {
         let swarm = super::super::swarm::Hub::new(root.join("swarms"), store.clone(), rpc.clone());
         let external = ExternalManager::new(settings.clone(), env.windows);
         Arc::new(Services {
+            trim_history: tokio::sync::mpsc::channel(1).0,
             env,
             settings,
             models,
@@ -1048,6 +1089,36 @@ mod tests {
             maps,
             external,
         })
+    }
+
+    #[tokio::test]
+    async fn history_budget_only_evicts_exclusively_owned_idle_sessions() {
+        use super::super::service::{LiveSession, remove_idle};
+        use super::super::store::NewChat;
+
+        let dir = tempfile::tempdir().unwrap();
+        let services = test_services(dir.path());
+        let mut sessions = HashMap::new();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let entry = TranscriptEntry::User { id: "q".into(), ts: 1., text: "query".into(), images: None };
+            let chat = services.store.create(NewChat { entries: vec![entry], ..Default::default() }).unwrap();
+            let session = Session::open(services.clone(), &chat.id).await.unwrap();
+            sessions.insert(chat.id.clone(), LiveSession { session, last_used: i });
+            ids.push(chat.id);
+        }
+        let borrowed = sessions[&ids[0]].session.clone();
+        sessions[&ids[1]].session.inner.lock().unwrap().status = "running";
+        let budget = borrowed.entry_bytes() * 3;
+        let evicted = remove_idle(&mut sessions, budget);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].id, ids[2]);
+        assert!(Arc::ptr_eq(&borrowed, &sessions[&ids[0]].session));
+        assert!(sessions.contains_key(&ids[1]) && sessions.contains_key(&ids[3]));
+        drop(borrowed);
+        sessions[&ids[1]].session.inner.lock().unwrap().status = "idle";
+        assert_eq!(remove_idle(&mut sessions, 0).len(), 3);
+        assert!(sessions.is_empty());
     }
 
     #[tokio::test]

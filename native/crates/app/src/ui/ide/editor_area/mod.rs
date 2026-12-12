@@ -77,7 +77,7 @@ impl EditorArea {
             cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::HostReconnected(_)) {
                     this.viewers.clear();
-                    this.pictures.clear();
+                    this.clear_pictures(cx);
                     this.file_tail = None;
                     cx.notify();
                 }
@@ -94,7 +94,7 @@ impl EditorArea {
                 if *event == IdeEvent::WorkspaceChanged {
                     this.viewers.clear();
                     this.saved_scroll.clear();
-                    this.pictures.clear();
+                    this.clear_pictures(cx);
                     this.outline.clear();
                     this.file_tail = None;
                     cx.notify();
@@ -121,7 +121,7 @@ impl EditorArea {
 
     /// Evict viewers, cached images, and outline entries for tabs that closed or changed version,
     /// without rebuilding `HashSet`/`HashMap` allocations on every frame.
-    fn prune_closed(&mut self, cx: &App) {
+    fn prune_closed(&mut self, cx: &mut App) {
         if self.viewers.is_empty() && self.saved_scroll.is_empty() && self.pictures.is_empty() && self.outline.is_empty() {
             return;
         }
@@ -130,9 +130,10 @@ impl EditorArea {
         self.viewers.retain(|key, _| is_open(key));
         self.saved_scroll.retain(|key, _| is_open(key));
         self.outline.retain(|key, _| is_open(key));
-        self.pictures.retain(|(key, version), _| {
-            is_open(key) && ide.files.get(key).is_some_and(|file| file.document.version == *version)
-        });
+        let retired: Vec<_> = self.pictures.extract_if(|(key, version), _| {
+            !is_open(key) || ide.files.get(key).is_none_or(|file| file.document.version != *version)
+        }).map(|(_, picture)| picture).collect();
+        self.release_pictures(retired, cx);
     }
 
     /// The heading at the top of a file's rich editor, once its page told it.
@@ -340,7 +341,7 @@ impl EditorArea {
                 return self.render_page(&key, kind, None, window, cx);
             }
             return match self.picture(&key, cx) {
-                Some(Picture::Ready(image)) => div()
+                Some(Picture::Ready(image, _)) => div()
                     .size_full()
                     .p_4()
                     .flex()

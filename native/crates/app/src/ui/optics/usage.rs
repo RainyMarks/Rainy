@@ -196,7 +196,8 @@ fn pill_selected_button(cx: &App) -> ButtonCustomVariant {
     let theme = cx.theme();
     let fg = if theme.mode.is_dark() { theme.link } else { theme.primary_active };
     let subtle_hover = theme.primary.opacity(if theme.mode.is_dark() { 0.08 } else { 0.05 });
-    ButtonCustomVariant::new(cx).color(theme.transparent).foreground(fg).hover(subtle_hover).active(subtle_hover)
+    let pressed = theme.primary.opacity(if theme.mode.is_dark() { 0.16 } else { 0.10 });
+    ButtonCustomVariant::new(cx).color(theme.transparent).foreground(fg).hover(subtle_hover).active(pressed)
 }
 
 impl UsageCard {

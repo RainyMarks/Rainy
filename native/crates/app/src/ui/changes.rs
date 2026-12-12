@@ -43,8 +43,9 @@ impl ChangesBar {
                 this.changes.clear();
                 this.open = false;
                 this.pending = false;
-                this.refresh = None;
-                this.load(cx);
+                // Let the tail page arrive before scanning edits, and skip tabs only passed through.
+                this.schedule(cx);
+                cx.notify();
             }
             StoreEvent::SummariesChanged | StoreEvent::PrefsChanged => cx.notify(),
             StoreEvent::Host { name, data }

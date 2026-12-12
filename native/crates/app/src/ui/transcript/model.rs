@@ -16,7 +16,7 @@ pub(super) const OUTPUT_LINES: usize = 60;
 pub(super) const LINE_CHARS: usize = 400;
 /// Unchanged lines shown around a change.
 pub(super) const DIFF_CONTEXT: usize = 2;
-/// A diff taking longer is approximated; it runs while the transcript is built, once per result.
+/// A diff taking longer is approximated, including when counting a visible card's changes.
 pub(super) const DIFF_TIMEOUT: Duration = Duration::from_millis(30);
 
 /// What a tool call is doing.
@@ -36,7 +36,7 @@ pub struct ToolRow {
     pub command: Option<SharedString>,
     pub state: ToolState,
     pub output: Option<SharedString>,
-    /// Pre-clipped output text and hidden line count, computed once when building the row.
+    /// Pre-clipped live or small output. Large completed results stay in the chat until viewed.
     pub clipped_output: Option<(SharedString, usize)>,
     /// The file the call names, as the model wrote it and as a Host path, to open it in the editor.
     pub file: Option<(SharedString, SharedString)>,
@@ -98,16 +98,14 @@ pub struct Diff {
     pub hidden: usize,
 }
 
-/// A tool result as its card shows it. Made once per result entry, which never changes once written; later builds
-/// of the transcript take it over.
+/// Immutable card metadata. Large values stay in the chat's toolResult entry.
 #[derive(Debug, PartialEq)]
 pub struct ResultView {
     /// The `toolResult` entry.
     pub entry: SharedString,
-    pub text: SharedString,
-    pub diff: Option<Diff>,
-    /// Decoded once here, not on every frame.
-    pub images: Vec<Arc<Image>>,
+    pub text: Option<SharedString>,
+    pub has_diff: bool,
+    pub has_images: bool,
     pub exit: Option<Exit>,
     pub refused: Option<Refusal>,
     /// The Host kept what the change replaced (`details.undoable`).
@@ -179,7 +177,7 @@ pub struct RowSource {
     pub(super) locale: Locale,
     /// Ids of the turn's entries in order. An entry never changes once written (the Host appends to the chat file,
     /// `ChatView` only appends, a reload brings the same records), so the same ids are the same entries.
-    pub(super) entries: Arc<[SharedString]>,
+    pub(in crate::ui) entries: Arc<[SharedString]>,
     /// Built with the live reply or the stream in it, so the next build makes it again.
     pub(super) live: bool,
 }
@@ -244,6 +242,8 @@ pub struct TurnStyle {
     pub show_usage: bool,
     /// Whether live thinking and running tool output open by themselves.
     pub live_details: bool,
+    /// Fade new text only while following the live output in the active window.
+    pub animate_stream: bool,
     /// `compact` folds a finished turn's steps; `detailed` opens tool cards.
     pub step_detail: SharedString,
     /// The chat shown, for actions on one tool call.

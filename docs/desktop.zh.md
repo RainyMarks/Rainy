@@ -36,7 +36,7 @@ Rainy 是面向 Windows x64 的轻量 AI 工作台，用于办公、科研和编
 ## 4.3 的变化
 
 - 新的“设置 → 工具”页：Rainy 默认不带任何第三方工具，需要哪个就下载哪个，不用了随时卸载。
-- Windows 上编辑器的编程工具改为两个可选组件：Python 工具（`ide-python`：Ruff、ty、debugpy，约 26 MB）和 JavaScript / TypeScript 工具（`ide-web`：TypeScript 7、js-debug，约 11 MB）。Linux 运行环境仍自带这些工具。
+- Windows 编辑器提供两个可选组件，分别是 Python 工具（`ide-python`，约 26 MB）和 JavaScript / TypeScript 工具（`ide-web`，约 11 MB）。WSL 和 SSH 目标单独提供 Linux 编程工具。
 
 ## 离线安装与恢复
 
@@ -52,7 +52,7 @@ Rainy 3.0 不再包含 CTF 工具目录。旧版本下载的工具留在原安�
 
 “设置 → 工具”可下载和删除 Python 编程工具（`ide-python`，约 26 MB）、JavaScript / TypeScript 编程工具（`ide-web`，约 11 MB）和 PHP。Host 在每次需要时才查找这些工具，所以下载完立即可用，删除后会提示缺少：状态栏说明某种语言缺哪个下载并可点开“工具”页，格式化和调试给出同样的提示。PHP 用于 Windows 原生目标；“代码工作区”一节说明项目如何选择 PHP。
 
-WSL 和 SSH 目标都使用 Linux 运行环境。Linux 运行环境分两层：底座（Linux 开发工具：Ruff、ty、TypeScript 原生编译器、debugpy 和 js-debug，下载约 27 MB，解开后约 90 MB）只在这些内容变化时才需要联网下载，启动页显示进度；应用层（`rainy-host`、预览页面和小资源，约 10 MB）在某个版本第一次以 WSL 启动或连接 SSH 服务器时下载，安装包里两层都不带。底座没变的更新只下载新的应用层；第一次升级到分层版本时，内容相同的旧版运行环境会以硬链接复用为底座，也不下载。每个版本解包为 `~/.rainy-agent/runtime/<应用层摘要>/`，其中的开发工具是指向 `base-<内容摘要>/` 的链接。下载失败时，对话框提供“重试”“改用 Windows 原生运行”和“退出”。改用 Windows 原生运行会把 Windows 记录为执行目标，与在设置中切换相同。以 WSL 启动约一分钟后，已安装的应用会删除旧版本解压在 `~/.rainy-agent/runtime` 中的运行环境和不再使用的底座，保留本版本、它的底座以及仍有进程在使用的运行环境。服务器如何获得运行环境见 [SSH 远程开发](#ssh-remote-development)。
+WSL 和 SSH 目标首次使用某个版本时下载应用层（`linux-app`，约 10 MB），包含 `rainy-host`、预览页面和小资源。聊天、终端和脚本无需下载 IDE 工具。需要补全、格式化或调试时，在当前目标打开 **设置 → 工具 → Linux 编程工具**，安装 Ruff、ty、TypeScript 原生编译器、debugpy 和 js-debug（`linux-runtime`，下载约 27 MB，解开约 90 MB），无需重启。每个版本解包为 `~/.rainy-agent/runtime/<应用层摘要>/`，检测到匹配底座时链接到 `base-<内容摘要>/`，跨版本复用。离线部署可用 `install-runtime.py BASE APP METADATA` 同时预装两层，或用 `install-runtime.py --tools BASE METADATA` 补装工具。应用层下载失败时可重试、改用 Windows 原生运行或退出。改用 Windows 原生运行会记录为执行目标。以 WSL 启动约一分钟后，安装版会清理不再使用的旧版本及其底座，保留运行中的版本。服务器如何获得运行环境见 [SSH 远程开发](#ssh-remote-development)。
 
 启动约 60 秒后，安装版会删除旧安装程序留在 `resources` 目录中的资源：`strata-runtime`、`php`、`linux-runtime.tar.gz`、`native-tools-metadata.json`、`native-tools-download.json`、`native-tools-catalog.json`、`native-tools-channel.signed.json` 和 `native-tools-public-keys.json`。
 
@@ -60,7 +60,7 @@ WSL 和 SSH 目标都使用 Linux 运行环境。Linux 运行环境分两层：�
 
 安装版在启动时检查 GitHub `RainyMarks/Rainy` 的稳定发行版，并在有新版本时后台下载核心更新。“帮助 → 检查更新”提供手动状态查看与重试。准备完成后可选择“稍后”或“重启安装”；只有确认、草稿保存和 Host 清理完成后才启动安装。保存失败会保留应用窗口。开启“设置 → 通用 → 自动更新”（默认开启）时，面向当前用户的安装会在关闭 Rainy 时静默安装（`--updated /S`）；面向所有用户（`HKLM`）的安装会跳过退出安装以避免关窗后突然弹出 UAC 提权提示，留待下次启动时重启安装。更新器不会选择预发布版或降级已安装版本。
 
-自动更新替换核心应用并保留已安装的环境，不会重新下载 WSL 介质或 CPU/CUDA 环境组件；更新后首次以 WSL 或 SSH 启动时下载该版本的应用层（约 10 MB），底座变化时才下载底座。CPU/CUDA 环境组件仍从匹配的离线发行文件导入。[验收记录](validation.md)按发布产物记录已经完成的更新检查。
+自动更新替换核心应用并保留已安装的环境，不会重新下载 WSL 介质或 CPU/CUDA 环境组件。更新后首次以 WSL 或 SSH 启动时下载该版本的应用层（约 10 MB）。编程工具有变化时可按需安装新底座。CPU/CUDA 环境组件仍从匹配的离线发行文件导入。[验收记录](validation.md)按发布产物记录已经完成的更新检查。
 
 ## 资源管理器集成
 
@@ -96,7 +96,7 @@ SSH 执行目标让 Host（智能体、终端、运行与调试、语言服务�
 
 服务器需要 x86_64 Linux、用于安装和启动后端的 `python3`，以及 glibc 2.17 或更新版本。Rainy 不做任何系统级安装：运行环境放在 `~/.rainy-agent/runtime/<sha256>`，设置和对话保存在服务器的 `~/.rainy-agent` 中。
 
-首次连接会安装本版本的分层 Linux 运行环境：底座（Linux 开发工具，约 27 MB，仅在工具变化时更新）与应用层（`rainy-host` 与预览页资源，约 10 MB）。连接时先通过无流探活（`--probe`）检查远端状态，若服务器已安装当前版本则零字节上传直接启动；需要安装时，服务器先自行从 GitHub `v<版本>-resources` 发行分片下载底座并逐片校验，中断后可续传，下载失败或一分钟后速度仍低于 256 KiB/s 时改由这台电脑下载并通过 SSH 连接上传。每个归档都按签名发行包中固定的 SHA-256 校验。之后启动直接复用已安装的运行环境，测试中约 2 秒即进入工作台。旧版本的运行环境随探活/安装同连接清理，或后台以非交互 `BatchMode=yes` 静默清理，不会延迟弹出 OTP 认证。
+连接时先探测服务器（`--probe`），已有当前版本就不传归档，否则上传应用层（约 10 MB）。在设置中安装 Linux 编程工具时，若底座缺失，服务器会从 GitHub `v<版本>-resources` 发行分片下载并逐片校验。下载失败或一分钟后速度仍低于 256 KiB/s 时，改由这台电脑下载并通过 SSH 上传。本机已有匹配归档时可直接上传。每个归档都按签名发行包中固定的 SHA-256 校验。旧版本运行环境随探活清理，或后台以非交互 `BatchMode=yes` 静默清理，不会延迟弹出 OTP 认证。
 
 Host 在服务器上只监听 127.0.0.1，ssh 把同一端口号转发到这台电脑的 127.0.0.1（`ssh -L`），因此不会在公网接口上监听。连接新服务器时，Rainy 用自己的对话框显示主机密钥指纹；信任的密钥写入 `~/.ssh/known_hosts`，密钥发生变化时拒绝连接并说明原因。密码、密钥口令和一次性验证码在 Rainy 的小窗口中输入，只在本次运行期间保存在内存中，不会写入磁盘。
 

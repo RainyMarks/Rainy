@@ -13,8 +13,8 @@ use super::params::{
 use super::{Agent, no_worktree, not_found_chat, permission_mode};
 use crate::agent::complete;
 use crate::agent::external::{check_backend_ref, external_provider_id};
-use crate::agent::session::summary_of;
-use crate::agent::store::{MetaPatch, NewChat, Parent, valid_id};
+use crate::agent::session::{Session, summary_of};
+use crate::agent::store::{ChatFile, MetaPatch, NewChat, Parent, valid_id};
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
 use crate::settings::ModelSelection;
@@ -111,7 +111,39 @@ impl Agent {
             agent.services.rpc.emit("sessions.changed", &created);
             Ok(created)
         });
-        self.on("sessions.get", |agent, params: GetParams| async move { Ok(agent.session(&params.session_id).await?.page_snapshot(params.limit)) });
+        self.on("sessions.get", |agent, params: GetParams| async move {
+            let id = &params.session_id;
+            let snapshot = if let Some(session) = agent.live(id) {
+                session.page_snapshot(params.limit, params.after.as_deref())
+            } else if let Some(limit) = params.limit {
+                let (page, resumed_after) = agent.services.store.read_window(id, None, limit, params.after.clone()).await?;
+                // A send may have started while the file was being read.
+                if let Some(session) = agent.live(id) {
+                    session.page_snapshot(Some(limit), params.after.as_deref())
+                } else {
+                    let chat = agent.services.store.get(id).ok_or_else(not_found_chat)?;
+                    let session = Session::from_file(agent.services.clone(), ChatFile { chat, entries: Vec::new(), kept: Vec::new() });
+                    let mut snapshot = session.snapshot(None);
+                    snapshot.entries = page.entries;
+                    snapshot.has_earlier = Some(page.has_earlier);
+                    snapshot.resumed_after = resumed_after;
+                    snapshot
+                }
+            } else {
+                agent.session(id).await?.page_snapshot(None, params.after.as_deref())
+            };
+            Ok(snapshot)
+        });
+        self.on("sessions.history", |agent, params: rainy_protocol::HistoryRequest| async move {
+            if !(1..=400).contains(&params.limit) || params.before.is_empty() || params.before.len() > 1024 {
+                return Err(HostError::invalid(l("历史记录分页参数无效。", "Invalid history page parameters.")));
+            }
+            if let Some(session) = agent.live(&params.session_id) {
+                session.earlier(&params.before, params.limit)
+            } else {
+                agent.services.store.page(&params.session_id, Some(params.before), params.limit).await
+            }
+        });
         self.on("sessions.rename", |agent, params: RenameParams| async move {
             let title = params.title.trim();
             if title.is_empty() || title.len() > 80 {
@@ -270,7 +302,17 @@ impl Agent {
             let session = agent.live(&params.session_id).ok_or_else(|| HostError::new("not-found", l("这个操作已不在等待批准。", "This action is no longer waiting for approval.")))?;
             session.approve(&params.tool_call_id, &params.decision, params.reason.as_deref()).map(|()| Value::Null)
         });
-        self.on("chat.changes", |agent, params: SessionRef| async move { Ok(agent.session(&params.session_id).await?.changes().await) });
+        self.on("chat.changes", |agent, params: SessionRef| async move {
+            let id = &params.session_id;
+            let session = if let Some(session) = agent.live(id) {
+                session
+            } else {
+                let file = agent.services.store.read_review(id).await?;
+                // A send may have opened the chat while the review was loading.
+                agent.live(id).unwrap_or_else(|| crate::agent::session::Session::from_file(agent.services.clone(), file))
+            };
+            Ok(session.changes().await)
+        });
         self.on("chat.changeBase", |agent, params: PathParams| async move {
             let (base, current) = agent.session(&params.session_id).await?.change_base(&params.path).await?;
             Ok(json!({ "base": base, "current": current }))

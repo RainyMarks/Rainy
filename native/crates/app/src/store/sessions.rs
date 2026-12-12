@@ -16,6 +16,7 @@ const MAX_PENDING_EVENTS: usize = 512;
 
 /// Maximum number of inactive chats kept loaded in memory simultaneously.
 const MAX_CACHED_CHATS: usize = 24;
+const HISTORY_CACHE_BYTES: usize = 48 << 20;
 
 /// A live Host event that arrived for a chat whose snapshot has not returned yet.
 #[derive(Clone)]
@@ -42,6 +43,17 @@ impl PendingChatEvent {
     }
 }
 
+fn buffer_event(pending: &mut Option<Vec<PendingChatEvent>>, event: &PendingChatEvent) {
+    if let Some(queue) = pending {
+        if queue.len() < MAX_PENDING_EVENTS {
+            queue.push(event.clone());
+        } else {
+            // Never advance the reconnect anchor past a hole in the event stream.
+            *pending = None;
+        }
+    }
+}
+
 /// Replay real-time events buffered while `sessions.get` was in flight without reviving pre-snapshot streams/tools
 /// or regressing a settled (`idle`/`error`) snapshot back to stale live state.
 fn replay_pending_events(view: &mut ChatView, pending: Vec<PendingChatEvent>) {
@@ -54,7 +66,7 @@ fn replay_pending_events(view: &mut ChatView, pending: Vec<PendingChatEvent>) {
         .iter()
         .rposition(|event| matches!(event, PendingChatEvent::Entry(ev) if view.has_entry(ev.entry.id())))
         .map_or(0, |idx| idx + 1);
-    let snapshot_terminal = !view.busy() && view.snapshot.streaming.is_none();
+    let snapshot_terminal = !view.busy() && view.streaming().is_none();
     let mut resumed = !snapshot_terminal;
     for event in pending.into_iter().skip(start) {
         match event {
@@ -73,7 +85,8 @@ fn replay_pending_events(view: &mut ChatView, pending: Vec<PendingChatEvent>) {
                 }
             }
             PendingChatEvent::State(ev) => {
-                if resumed {
+                // A model or permission change while idle does not append a transcript entry.
+                if resumed || ev.status == view.snapshot.summary.status {
                     view.apply_state(ev);
                 }
             }
@@ -84,6 +97,18 @@ fn replay_pending_events(view: &mut ChatView, pending: Vec<PendingChatEvent>) {
             }
         }
     }
+}
+
+/// The previous snapshot may already include events received during the request. Only keep the
+/// prefix the Host acknowledged, then replay pending events against its authoritative tail.
+fn resume_snapshot(snapshot: &mut SessionSnapshot, previous: &mut ChatView) {
+    let Some(anchor) = snapshot.resumed_after.take() else { return };
+    let Some(index) = previous.snapshot.entries.iter().rposition(|entry| entry.id() == anchor) else { return };
+    let mut entries = std::mem::take(&mut previous.snapshot.entries);
+    entries.truncate(index + 1);
+    entries.append(&mut snapshot.entries);
+    snapshot.entries = entries;
+    snapshot.has_earlier = Some(previous.truncated);
 }
 
 /// Insert or replace `summary` in-place while maintaining descending `updated_at` order without cloning the list.
@@ -115,6 +140,10 @@ fn upsert_summary_in_place(summaries: &mut Vec<SessionSummary>, summary: Session
 
 impl Store {
     pub(super) fn set_summaries(&mut self, mut summaries: Vec<SessionSummary>, cx: &mut Context<Self>) {
+        if let Some(edits) = self.pending_summary_edits.take().filter(|ids| !ids.is_empty()) {
+            summaries.retain(|s| !edits.contains(&s.id));
+            summaries.extend(self.summaries.iter().filter(|s| edits.contains(&s.id)).cloned());
+        }
         summaries.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
         self.summaries = Rc::new(summaries);
         cx.emit(StoreEvent::SummariesChanged);
@@ -122,12 +151,18 @@ impl Store {
     }
 
     pub(super) fn upsert_summary(&mut self, summary: SessionSummary, cx: &mut Context<Self>) {
+        if let Some(edits) = &mut self.pending_summary_edits {
+            edits.insert(summary.id.clone());
+        }
         upsert_summary_in_place(Rc::make_mut(&mut self.summaries), summary);
         cx.emit(StoreEvent::SummariesChanged);
         self.mark_read(cx);
     }
 
     pub(super) fn remove_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(edits) = &mut self.pending_summary_edits {
+            edits.insert(id.to_owned());
+        }
         Rc::make_mut(&mut self.summaries).retain(|s| s.id != id);
         self.chats.remove(id);
         self.chat_used.remove(id);
@@ -176,12 +211,10 @@ impl Store {
     /// replaces the view gets it too.
     pub(super) fn deliver_chat_event(&mut self, id: &str, event: PendingChatEvent, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.get(id) else { return };
+        let settled = matches!(&event, PendingChatEvent::State(state) if matches!(state.status.as_str(), "idle" | "error"));
         chat.update(cx, |chat, cx| {
-            if chat.fetching || chat.view.is_none() {
-                if chat.pending_events.len() >= MAX_PENDING_EVENTS {
-                    chat.pending_events.remove(0);
-                }
-                chat.pending_events.push(event.clone());
+            if chat.fetching {
+                buffer_event(&mut chat.pending_events, &event);
             }
             if let Some(view) = chat.view.as_mut()
                 && event.apply(view)
@@ -189,6 +222,9 @@ impl Store {
                 cx.notify();
             }
         });
+        if settled {
+            self.evict_lru_chats("", cx);
+        }
     }
 
     fn touch_chat(&mut self, id: &str) {
@@ -197,7 +233,9 @@ impl Store {
     }
 
     fn evict_lru_chats(&mut self, keep_id: &str, cx: &App) {
-        while self.chats.len() > MAX_CACHED_CHATS {
+        let budget = if rainy_carrier::diagnostics::low_memory() { HISTORY_CACHE_BYTES / 4 } else { HISTORY_CACHE_BYTES };
+        let mut bytes: usize = self.chats.values().filter_map(|chat| chat.read(cx).view.as_ref().map(|v| v.entry_bytes)).sum();
+        while self.chats.len() > MAX_CACHED_CHATS || bytes > budget {
             let victim = self
                 .chats
                 .iter()
@@ -206,7 +244,7 @@ impl Store {
                         return false;
                     }
                     let pinned = self.summaries.iter().any(|s| s.id == **id && s.pinned);
-                    if pinned {
+                    if pinned && bytes <= budget {
                         return false;
                     }
                     let active = model.read(cx).view.as_ref().is_some_and(|v| v.busy() || !v.snapshot.approvals.is_empty());
@@ -215,7 +253,9 @@ impl Store {
                 .min_by_key(|(id, _)| self.chat_used.get(id.as_str()).copied().unwrap_or(0))
                 .map(|(id, _)| id.clone());
             let Some(victim) = victim else { break };
-            self.chats.remove(&victim);
+            if let Some(chat) = self.chats.remove(&victim) {
+                bytes = bytes.saturating_sub(chat.read(cx).view.as_ref().map_or(0, |v| v.entry_bytes));
+            }
             self.chat_used.remove(&victim);
             self.reading.remove(&victim);
             self.clear_team(&victim);
@@ -232,12 +272,11 @@ impl Store {
             id: id.to_owned(),
             view: None,
             error: None,
-            whole: false,
-            loading_whole: false,
+            loading_older: false,
             loaded: 0,
             load: 0,
             fetching: false,
-            pending_events: Vec::new(),
+            pending_events: None,
         });
         self.chats.insert(id.to_owned(), chat.clone());
         self.load_chat(id, false, cx);
@@ -245,52 +284,130 @@ impl Store {
         chat
     }
 
-    /// Load (or reload) a chat, its last `INITIAL_ENTRIES` entries or, once asked for, all of them; a newer load
-    /// replaces an older one that finishes later.
-    pub fn load_chat(&mut self, id: &str, whole: bool, cx: &mut Context<Self>) {
-        let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else { return };
-        let (load, whole) = chat.update(cx, |chat, cx| {
-            chat.load += 1;
-            chat.fetching = true;
-            chat.whole |= whole;
-            chat.loading_whole = chat.whole;
-            cx.notify();
-            (chat.load, chat.whole)
-        });
-        let mut params = json!({ "sessionId": id });
-        if !whole {
-            params["limit"] = json!(INITIAL_ENTRIES);
+    /// Inactive cached views are cheap to reopen on demand. Keep live work, approvals and the
+    /// current conversation during reconnect, including any pages the reader already loaded.
+    pub(super) fn resume_chats(&mut self, cx: &mut Context<Self>) {
+        let mut ids: Vec<_> = self.chats.keys().cloned().collect();
+        ids.sort_by_key(|id| self.selected.as_ref() != Some(id));
+        for id in ids {
+            let active = self.chats[&id].read(cx).view.as_ref().is_some_and(|v| v.busy() || !v.snapshot.approvals.is_empty());
+            if self.selected.as_ref() == Some(&id) || active {
+                self.load_chat(&id, false, cx);
+            } else {
+                self.chats.remove(&id);
+                self.chat_used.remove(&id);
+                self.clear_team(&id);
+            }
         }
-        let request = rpc.request::<SessionSnapshot>("sessions.get", params);
+    }
+
+    /// An earlier page never takes over a live snapshot. An older Host without paging can still
+    /// answer an explicit request for the complete history.
+    pub fn load_older(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else { return };
+        let state = chat.read(cx);
+        let Some(view) = state.view.as_ref() else { return };
+        if state.fetching || state.loading_older || !view.truncated {
+            return;
+        }
+        if view.snapshot.has_earlier.is_none() {
+            return self.load_chat(id, true, cx);
+        }
+        let Some(first) = view.snapshot.entries.first() else { return };
+        let params = rainy_protocol::HistoryRequest { session_id: id.to_owned(), before: first.id().to_owned(), limit: INITIAL_ENTRIES };
+        let request = rpc.request::<rainy_protocol::HistoryPage>("sessions.history", json!(params));
+        let load = chat.update(cx, |chat, cx| {
+            chat.load += 1;
+            chat.loading_older = true;
+            cx.notify();
+            chat.load
+        });
         let locale = self.locale();
-        cx.spawn(async move |_, cx: &mut AsyncApp| {
-            let result = request.await;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = cx.background_spawn(request).await;
             chat.update(cx, |chat, cx| {
                 if chat.load != load {
                     return;
                 }
-                chat.fetching = false;
-                chat.loading_whole = false;
+                chat.loading_older = false;
                 match result {
-                    Ok(snapshot) => {
+                    Ok(page) => {
+                        if let Some(view) = &mut chat.view {
+                            view.prepend(page);
+                            chat.loaded += 1;
+                        }
+                        chat.error = None;
+                    }
+                    Err(error) => chat.error = Some(crate::i18n::format(locale, "chat.loadOlderFailed", &[("message", &crate::i18n::error_text(locale, &error))]).into()),
+                }
+                cx.notify();
+            });
+            let _ = this.update(cx, |store, cx| store.evict_lru_chats("", cx));
+        }).detach();
+    }
+
+    fn load_chat(&mut self, id: &str, whole: bool, cx: &mut Context<Self>) {
+        let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else { return };
+        let (load, after) = chat.update(cx, |chat, cx| {
+            // A failed or interrupted sync may already have appended live events beyond an unseen gap.
+            let reliable = !chat.fetching && chat.error.is_none();
+            let after = if reliable { chat.view.as_ref().and_then(|v| v.snapshot.entries.last()).map(|entry| entry.id().to_owned()) } else { None };
+            chat.load += 1;
+            chat.fetching = true;
+            chat.loading_older = whole;
+            chat.pending_events = Some(Vec::new());
+            cx.notify();
+            (chat.load, after)
+        });
+        let mut params = json!({ "sessionId": id });
+        if !whole {
+            params["limit"] = json!(INITIAL_ENTRIES);
+            params["after"] = json!(after);
+        }
+        let request = rpc.request::<SessionSnapshot>("sessions.get", params);
+        let locale = self.locale();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = cx.background_spawn(request).await;
+            let overflow = chat.update(cx, |chat, cx| {
+                if chat.load != load {
+                    return false;
+                }
+                if result.is_ok() && chat.pending_events.is_none() {
+                    // Keep fetching set so the retry requests an authoritative tail without 'after'.
+                    return true;
+                }
+                chat.fetching = false;
+                chat.loading_older = false;
+                let pending = chat.pending_events.take().unwrap_or_default();
+                match result {
+                    Ok(mut snapshot) => {
+                        if let Some(previous) = &mut chat.view {
+                            resume_snapshot(&mut snapshot, previous);
+                        }
                         let mut view = ChatView::new(snapshot, whole);
-                        let pending = std::mem::take(&mut chat.pending_events);
                         replay_pending_events(&mut view, pending);
                         chat.view = Some(view);
                         chat.loaded += 1;
                         chat.error = None;
                     }
                     Err(error) => {
-                        chat.pending_events.clear();
                         // A failed whole load leaves the window shown and can be asked for again.
                         let key = if whole && chat.view.is_some() { "chat.loadOlderFailed" } else { "chat.chatLoadFailed" };
-                        if chat.view.is_some() {
-                            chat.whole = false;
-                        }
                         chat.error = Some(crate::i18n::format(locale, key, &[("message", &crate::i18n::error_text(locale, &error))]).into());
                     }
                 }
                 cx.notify();
+                false
+            });
+            let _ = this.update(cx, |store, cx| {
+                if overflow {
+                    let id = chat.read(cx).id.clone();
+                    if store.chats.get(&id) == Some(&chat) {
+                        log::warn!("Snapshot event buffer filled, reloading chat history");
+                        store.load_chat(&id, whole, cx);
+                    }
+                }
+                store.evict_lru_chats("", cx);
             });
         })
         .detach();
@@ -305,10 +422,14 @@ impl Store {
                 self.fetch_team(id.clone(), cx);
             }
         }
-        if self.selected != id {
+        let changed = self.selected != id;
+        if changed {
             self.selections += 1;
         }
         self.selected = id;
+        if changed {
+            self.evict_lru_chats("", cx);
+        }
         cx.emit(StoreEvent::SelectionChanged);
         self.mark_read(cx);
         cx.notify();
@@ -379,6 +500,53 @@ mod tests {
             "archived": false, "pinned": false, "status": "idle"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn permission_changes_while_loading_an_idle_chat_survive_the_snapshot() {
+        let snapshot = serde_json::from_value(json!({
+            "summary": summary("s", 1.0), "entries": [], "permission": "ask"
+        })).unwrap();
+        let state = serde_json::from_value(json!({
+            "sessionId": "s", "status": "idle", "permission": "read-only"
+        })).unwrap();
+        let mut view = ChatView::new(snapshot, false);
+        replay_pending_events(&mut view, vec![PendingChatEvent::State(state)]);
+        assert_eq!(view.snapshot.permission, "read-only");
+        assert!(!view.busy());
+    }
+
+    #[test]
+    fn overflowing_snapshot_invalidates_replay_instead_of_discarding_entries() {
+        let mut pending = Some(Vec::new());
+        let entry = PendingChatEvent::Entry(serde_json::from_value(json!({
+            "sessionId":"s", "entry":{"id":"u1", "kind":"user", "text":"start"}
+        })).unwrap());
+        buffer_event(&mut pending, &entry);
+        let update = PendingChatEvent::Summary(summary("s", 1.0));
+        for _ in 1..MAX_PENDING_EVENTS {
+            buffer_event(&mut pending, &update);
+        }
+        assert_eq!(pending.as_ref().unwrap().len(), MAX_PENDING_EVENTS);
+        buffer_event(&mut pending, &update);
+        buffer_event(&mut pending, &entry);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn reconnect_keeps_loaded_history_without_duplicating_in_flight_events() {
+        let mut snapshot: SessionSnapshot = serde_json::from_value(json!({
+            "summary": summary("s", 1.0),
+            "entries": [{"id":"u1","kind":"user","text":"start"}, {"id":"u2","kind":"user","text":"next"}],
+            "hasEarlier": true
+        })).unwrap();
+        let mut previous = ChatView::new(snapshot.clone(), false);
+        snapshot.entries.remove(0);
+        snapshot.resumed_after = Some("u1".into());
+        snapshot.has_earlier = Some(false);
+        resume_snapshot(&mut snapshot, &mut previous);
+        assert_eq!(snapshot.entries.iter().map(|entry| entry.id()).collect::<Vec<_>>(), ["u1", "u2"]);
+        assert_eq!(snapshot.has_earlier, Some(true));
     }
 
     #[test]
@@ -454,7 +622,7 @@ mod tests {
             PendingChatEvent::Entry(dup_entry),
         ]);
         assert_eq!(view.snapshot.entries.len(), 2);
-        assert!(view.snapshot.streaming.is_none(), "pre-snapshot stream must not resurrect after duplicate entry");
+        assert!(view.streaming().is_none(), "pre-snapshot stream must not resurrect after duplicate entry");
     }
 
     #[test]
@@ -489,7 +657,7 @@ mod tests {
             PendingChatEvent::State(stale_state),
         ]);
         assert_eq!(view.snapshot.summary.status, "idle");
-        assert!(view.snapshot.streaming.is_none());
+        assert!(view.streaming().is_none());
         assert!(view.tools.is_empty());
 
         // Once a genuinely newer entry arrives after the idle snapshot, subsequent running state and stream apply normally.

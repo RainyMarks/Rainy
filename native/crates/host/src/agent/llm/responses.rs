@@ -277,20 +277,22 @@ impl ResponsesReader {
     }
 
     fn append(output: &mut AssistantMessage, slot: Option<Slot>, delta: &str, emit: &mut dyn FnMut(Event, &AssistantMessage)) {
-        match (slot, delta) {
+        let index = match (slot, delta) {
             (Some(Slot::Thinking(index)), delta) => {
                 if let AssistantBlock::Thinking { thinking, .. } = &mut output.content[index] {
                     thinking.push_str(delta);
                 }
+                index
             }
             (Some(Slot::Text(index)), delta) => {
                 if let AssistantBlock::Text { text, .. } = &mut output.content[index] {
                     text.push_str(delta);
                 }
+                index
             }
             _ => return,
-        }
-        emit(Event::Updated, output);
+        };
+        emit(Event::Updated(index), output);
     }
 
     fn finalize(&mut self, response: &Value, output: &mut AssistantMessage) {
@@ -372,7 +374,7 @@ impl Reader for ResponsesReader {
                 if let AssistantBlock::ToolCall { arguments, .. } = &mut output.content[index] {
                     *arguments = input_arguments(partial);
                 }
-                emit(Event::Updated, output);
+                emit(Event::Updated(index), output);
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let Some(Slot::Call(index)) = self.slots.get(&at).copied() else { return Ok(()) };
@@ -385,7 +387,7 @@ impl Reader for ResponsesReader {
                 if let AssistantBlock::ToolCall { arguments, .. } = &mut output.content[index] {
                     *arguments = preview_arguments(partial);
                 }
-                emit(Event::Updated, output);
+                emit(Event::Updated(index), output);
             }
             "response.output_item.done" => {
                 let item = &event["item"];

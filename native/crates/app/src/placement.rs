@@ -92,9 +92,9 @@ impl Opening {
     }
 }
 
-/// Whether this is a test run that must not take the focus (`RAINY_QA_BACKGROUND`, debug builds only).
+/// Keep isolated debug and profiling runs from taking focus.
 pub fn background() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("RAINY_QA_BACKGROUND").is_some()
+    cfg!(any(debug_assertions, feature = "perf")) && std::env::var_os("RAINY_QA_BACKGROUND").is_some()
 }
 
 /// The placement on displays with these work areas (logical pixels, the primary one's index if known), the display it

@@ -392,7 +392,7 @@ impl Reader for AnthropicReader {
                     }
                     _ => return Ok(()),
                 }
-                emit(Event::Updated, output);
+                emit(Event::Updated(index), output);
             }
             "content_block_stop" => {
                 let Some(index) = self.blocks.remove(&number(&event["index"])) else { return Ok(()) };

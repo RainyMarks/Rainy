@@ -210,8 +210,8 @@ pub enum Event {
     Started,
     /// A content block was added at this index.
     BlockStarted(usize),
-    /// A block grew.
-    Updated,
+    /// This block grew by appending text/thinking, or its tool preview or signature changed.
+    Updated(usize),
     /// The block at this index is complete.
     BlockEnded(usize),
 }

@@ -7,11 +7,12 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Size
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_carrier::modules::{ModuleError, Phase, State, Status};
+use rainy_carrier::ssh::InstallProgress;
 
 use super::heading;
 use super::models_extra::{card, notice};
 use super::runtime::file_size_text;
-use crate::store::modules::OFFERED;
+use crate::store::modules::{LinuxTools, OFFERED};
 use crate::store::{Store, StoreEvent};
 use crate::ui::{motion, tr, trf};
 
@@ -19,17 +20,26 @@ use crate::ui::{motion, tr, trf};
 #[derive(Clone, PartialEq, Eq)]
 struct ModulesFingerprint {
     busy: bool,
+    linux_tools: LinuxTools,
+    target: Option<String>,
     state: State,
     statuses: Option<Result<Vec<Status>, ModuleError>>,
 }
 
 impl ModulesFingerprint {
     fn capture(store: &Store) -> Self {
-        Self { busy: store.modules.busy, state: store.modules.state.clone(), statuses: store.modules.statuses.clone() }
+        Self {
+            busy: store.modules.busy,
+            linux_tools: store.modules.linux_tools.clone(),
+            target: store.linux_target().map(|target| target.id().to_owned()),
+            state: store.modules.state.clone(),
+            statuses: store.modules.statuses.clone(),
+        }
     }
 
     fn matches(&self, store: &Store) -> bool {
         self.busy == store.modules.busy && self.state == store.modules.state && self.statuses == store.modules.statuses
+            && self.linux_tools == store.modules.linux_tools && self.target.as_deref() == store.linux_target().map(|target| target.id())
     }
 }
 
@@ -50,14 +60,59 @@ impl ToolsPage {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+            cx.subscribe(&store, |_, store, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::PrefsChanged) {
                     cx.notify();
                 }
+                if matches!(event, StoreEvent::HostReconnected(_)) {
+                    store.update(cx, |store, cx| store.check_linux_tools(false, cx));
+                }
             }),
         ];
-        store.update(cx, |store, cx| store.refresh_modules(cx));
+        store.update(cx, |store, cx| {
+            store.refresh_modules(cx);
+            store.check_linux_tools(false, cx);
+        });
         Self { store, fingerprint, _subscriptions: subscriptions }
+    }
+
+    fn linux_tools(&self, cx: &App) -> Option<AnyElement> {
+        let state = self.store.read(cx);
+        let target = state.linux_target()?;
+        let modules = &state.modules;
+        let mut line = h_flex().gap_2().items_center().child(div().flex_1().text_sm().child(target.label().to_owned()));
+        let mut body = Vec::new();
+        match &modules.linux_tools {
+            LinuxTools::Checking => line = line.child(motion::spinner(Size::Small, cx)),
+            LinuxTools::Ready => line = line.child(div().text_sm().text_color(cx.theme().success).child(tr(cx, "settings.linuxToolsReady"))),
+            LinuxTools::Missing | LinuxTools::Failed(_) => {
+                let store = self.store.clone();
+                line = line.child(
+                    Button::new("install-linux-tools")
+                        .primary()
+                        .small()
+                        .disabled(modules.busy || modules.running() || state.rpc.is_none())
+                        .label(tr(cx, "settings.linuxToolsInstall"))
+                        .on_click(move |_, _, cx| store.update(cx, |store, cx| store.install_linux_tools(cx))),
+                );
+            }
+            LinuxTools::Installing(progress) => {
+                let progress = match progress {
+                    Some(InstallProgress::Downloading { done, total } | InstallProgress::Uploading { done, total }) if done < total => {
+                        let percentage = done.saturating_mul(100) / total;
+                        let key = if matches!(progress, Some(InstallProgress::Uploading { .. })) { "settings.linuxToolsUploading" } else { "settings.modulesProgress" };
+                        trf(cx, key, &[("progress", &percentage)])
+                    }
+                    _ => tr(cx, "settings.linuxToolsInstalling"),
+                };
+                line = line.child(motion::spinner(Size::Small, cx)).child(div().text_xs().child(progress));
+            }
+        }
+        body.push(line.into_any_element());
+        if let LinuxTools::Failed(error) = &modules.linux_tools {
+            body.push(notice(cx, error.clone().into(), true));
+        }
+        Some(card(cx, "settings.linuxToolsTitle", Some("settings.linuxToolsHint"), body))
     }
 
     /// The optional components: each offered module with its size and state, and download, cancel or remove.
@@ -89,7 +144,8 @@ impl ToolsPage {
         {
             body.push(notice(cx, crate::boot::module_message(locale, error).into(), true));
         }
-        card(cx, "settings.modulesTitle", Some("settings.modulesNote"), body)
+        let title = if self.store.read(cx).linux_target().is_some() { "settings.localToolsTitle" } else { "settings.modulesTitle" };
+        card(cx, title, Some("settings.modulesNote"), body)
     }
 
     fn render_module(&self, status: &Status, state: &State, running: bool, busy: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -162,6 +218,6 @@ impl ToolsPage {
 
 impl Render for ToolsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().gap_4().child(heading(cx, "settings.navTools", "settings.toolsLead")).child(self.render_modules(cx))
+        v_flex().gap_4().child(heading(cx, "settings.navTools", "settings.toolsLead")).children(self.linux_tools(cx)).child(self.render_modules(cx))
     }
 }

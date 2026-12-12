@@ -51,6 +51,11 @@ opt-level = "s"
 [profile.release.package.rainy]
 opt-level = 3
 
+# The launch, installer and platform integration code is largely I/O bound. Workspace crates
+# do not inherit the dependency wildcard above.
+[profile.release.package.rainy-carrier]
+opt-level = "s"
+
 [profile.release.package.gpui-pre]
 opt-level = 3
 

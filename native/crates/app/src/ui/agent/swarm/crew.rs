@@ -2,14 +2,11 @@
 //! worker chats talking over one board) or the team an external agent runs (an Antigravity swarm or teamwork, Codex
 //! sub-agents). The coordinator is drawn as the pet herself and every member as one of her kittens.
 
-use gpui_kit::Hsla;
+use gpui_kit::{Hsla, SharedString};
 use gpui_kit::component::Theme;
 use rainy_protocol::{ExternalTeam, SessionSummary, TeamPost};
 
 use crate::ui::optics::pet::{Look, Mood};
-
-/// Posts of a board drawn at most (the latest, or the latest that match a search); every post is searched.
-pub const POSTS_SHOWN: usize = 150;
 
 /// What a member does now, for its eyes, its label and the group it is listed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,9 +120,53 @@ pub struct Note {
     pub key: u64,
     pub from: String,
     pub to: Vec<String>,
-    pub text: String,
+    pub text: SharedString,
     pub time: String,
     pub auto: bool,
+}
+
+impl Note {
+    pub fn from_post(index: usize, post: &Post) -> Self {
+        Self { key: (index + 1) as u64, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: clock(post.ts), auto: post.auto }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        matches(&self.text, query) || matches(&self.from, query) || self.to.iter().any(|to| matches(to, query))
+    }
+}
+
+/// Search the whole board once per query and only appended posts while the query stays put.
+#[derive(Default)]
+pub struct BoardFilter {
+    pub rows: Vec<usize>,
+    query: String,
+    scanned: usize,
+}
+
+impl BoardFilter {
+    /// The external CLI's bounded history can roll forward while the reader is scrolled up.
+    /// Return the visible prefix length so the list can keep the same post and pixel offset.
+    pub fn remove_prefix(&mut self, count: usize) -> usize {
+        let removed = self.rows.partition_point(|&index| index < count);
+        self.rows.drain(..removed);
+        for index in &mut self.rows {
+            *index -= count;
+        }
+        self.scanned = self.scanned.saturating_sub(count);
+        removed
+    }
+
+    pub fn sync(&mut self, notes: &[Note], query: String) -> bool {
+        let reset = self.query != query || self.scanned > notes.len();
+        if reset {
+            self.rows.clear();
+            self.scanned = 0;
+            self.query = query;
+        }
+        self.rows.extend((self.scanned..notes.len()).filter(|&index| notes[index].matches(&self.query)));
+        self.scanned = notes.len();
+        reset
+    }
 }
 
 /// A part of the work and who does it, for the graph.
@@ -143,7 +184,7 @@ pub struct Crew {
     pub goal: Option<String>,
     /// The coordinator first.
     pub mates: Vec<Mate>,
-    /// Every post of the board, oldest first; the board draws the latest [`POSTS_SHOWN`].
+    /// Every post, oldest first. Only visible posts are laid out.
     pub notes: Vec<Note>,
     pub groups: Vec<Group>,
     /// An external agent's team, which the pane only shows.
@@ -209,9 +250,20 @@ pub struct Post {
     pub ts: f64,
     pub from: String,
     pub to: Vec<String>,
-    pub text: String,
+    pub text: SharedString,
     #[serde(default)]
     pub auto: bool,
+}
+
+/// Keep live events that overtook a snapshot. A reordered prefix invalidates cached rows and
+/// expansion keys, which are ordinal positions on Rainy's own board.
+pub fn merge_snapshot(snapshot: &mut Vec<Post>, live: &[Post], before: usize) -> bool {
+    for post in live.iter().skip(before) {
+        if !snapshot.iter().any(|known| known.id == post.id) {
+            snapshot.push(post.clone());
+        }
+    }
+    !snapshot.starts_with(live)
 }
 
 /// Whether the member `handle` posted after the last post that asked something of it: its report is in.
@@ -224,7 +276,7 @@ fn reported(posts: &[Post], handle: &str) -> bool {
 
 /// Rainy's swarm of `coordinator`: its chats in `summaries`, its board `posts`; `coordinator_name` and `untitled`
 /// name the coordinator and a chat without a title.
-pub fn of_swarm(coordinator: &str, summaries: &[SessionSummary], posts: &[Post], coordinator_name: &str, untitled: &str) -> Crew {
+pub fn of_swarm(coordinator: &str, summaries: &[SessionSummary], posts: &[Post], coordinator_name: &str, untitled: &str, mut notes: Vec<Note>) -> Crew {
     let mut chats: Vec<&SessionSummary> = summaries.iter().filter(|summary| summary.swarm.as_ref().is_some_and(|link| link.coordinator == coordinator)).collect();
     chats.sort_by(|left, right| (left.id != coordinator).cmp(&(right.id != coordinator)).then(left.created_at.total_cmp(&right.created_at)));
     let state_of = |chat: &SessionSummary| {
@@ -276,11 +328,7 @@ pub fn of_swarm(coordinator: &str, summaries: &[SessionSummary], posts: &[Post],
         .filter(|(_, mate)| !mate.lead)
         .map(|(index, mate)| Group { title: mate.now.clone().unwrap_or_else(|| mate.name.clone()), mates: vec![index] })
         .collect();
-    let notes = posts
-        .iter()
-        .enumerate()
-        .map(|(index, post)| Note { key: (index + 1) as u64, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: clock(post.ts), auto: post.auto })
-        .collect();
+    notes.extend(posts.iter().enumerate().skip(notes.len()).map(|(index, post)| Note::from_post(index, post)));
     Crew { title, goal: None, mates, notes, groups, external: false, stop: Some(coordinator.to_owned()) }
 }
 
@@ -309,7 +357,7 @@ fn post_time(post: &TeamPost) -> String {
 
 /// The team of an external agent's chat; `running` whether the chat itself works now, `lead_name` and `fallback_title`
 /// name the chat's own agent and a team without a title, `others` the graph's group of members in no thread.
-pub fn of_team(team: &ExternalTeam, running: bool, lead_name: &str, fallback_title: &str, others: &str) -> Crew {
+pub fn of_team(team: &ExternalTeam, running: bool, lead_name: &str, fallback_title: &str, others: &str, mut notes: Vec<Note>) -> Crew {
     let mut member_index = 0;
     let mates: Vec<Mate> = team
         .members
@@ -373,10 +421,9 @@ pub fn of_team(team: &ExternalTeam, running: bool, lead_name: &str, fallback_tit
     } else if !loose.is_empty() {
         groups.push(Group { title: others.to_owned(), mates: loose });
     }
-    let notes = team.posts
-        .iter()
-        .map(|post| Note { key: post.seq, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: post_time(post), auto: false })
-        .collect();
+    notes.extend(team.posts.iter().skip(notes.len()).map(|post| Note {
+        key: post.seq, from: post.from.clone(), to: post.to.clone(), text: post.text.clone().into(), time: post_time(post), auto: false,
+    }));
     Crew {
         title: team.title.clone().unwrap_or_else(|| fallback_title.to_owned()),
         goal: team.goal.clone(),
@@ -408,7 +455,7 @@ mod tests {
     fn a_rainy_swarm_has_her_first_and_a_kitten_for_each_worker() {
         let summaries = vec![chat("w2", "c", "beta", "idle", 3.0), chat("c", "c", "coordinator", "running", 1.0), chat("w1", "c", "alpha", "running", 2.0)];
         let posts: Vec<Post> = (0..3).map(|i| Post { id: i.to_string(), ts: 0.0, from: "coordinator".into(), to: vec!["alpha".into()], text: "go".into(), auto: false }).collect();
-        let crew = of_swarm("c", &summaries, &posts, "Coordinator", "New chat");
+        let crew = of_swarm("c", &summaries, &posts, "Coordinator", "New chat", Vec::new());
         assert_eq!(crew.mates.iter().map(|mate| mate.handle.as_str()).collect::<Vec<_>>(), ["coordinator", "alpha", "beta"]);
         assert_eq!(crew.mates.iter().map(|mate| mate.look).collect::<Vec<_>>(), [Look::Lead, Look::Member(0), Look::Member(1)]);
         assert_eq!((crew.mates[1].state, crew.mates[2].state), (State::Working, State::Idle));
@@ -421,10 +468,42 @@ mod tests {
         // A worker that reported after its last brief is done, until it is asked again.
         let mut posts = posts;
         posts.push(Post { id: "r".into(), ts: 0.0, from: "beta".into(), to: vec!["coordinator".into()], text: "done".into(), auto: true });
-        let crew = of_swarm("c", &summaries, &posts, "Coordinator", "New chat");
+        let crew = of_swarm("c", &summaries, &posts, "Coordinator", "New chat", crew.notes);
         assert_eq!(crew.mates[2].state, State::Done);
         posts.push(Post { id: "again".into(), ts: 0.0, from: "coordinator".into(), to: vec!["@all".into()], text: "more".into(), auto: false });
-        assert_eq!(of_swarm("c", &summaries, &posts, "Coordinator", "New chat").mates[2].state, State::Idle);
+        assert_eq!(of_swarm("c", &summaries, &posts, "Coordinator", "New chat", crew.notes).mates[2].state, State::Idle);
+    }
+
+    #[test]
+    fn late_snapshot_keeps_live_posts_once_and_detects_shifted_row_keys() {
+        let post = |id: &str| Post {
+            id: id.into(), ts: 0.0, from: "parser".into(), to: vec!["coordinator".into()], text: "done".into(), auto: true,
+        };
+        let mut snapshot = vec![post("a"), post("b")];
+        let live = vec![post("b"), post("c")];
+        assert!(merge_snapshot(&mut snapshot, &live, 0));
+        assert_eq!(snapshot, [post("a"), post("b"), post("c")]);
+        let live = snapshot.clone();
+        snapshot.pop();
+        assert!(!merge_snapshot(&mut snapshot, &live, 2));
+        assert_eq!(snapshot, live);
+    }
+
+    #[test]
+    fn board_search_finds_old_posts_and_only_adds_matching_updates() {
+        let mut filter = BoardFilter::default();
+        let mut notes: Vec<_> = (0..500).map(|i| Note {
+            key: i, from: "a".into(), to: vec!["lead".into()], text: format!("Item-{i}").into(), time: String::new(), auto: false,
+        }).collect();
+        assert!(filter.sync(&notes, "item-0".into()));
+        assert_eq!(filter.rows, [0]);
+        notes.push(Note { key: 500, from: "Item-0".into(), ..notes[1].clone() });
+        assert!(!filter.sync(&notes, "item-0".into()));
+        assert_eq!(filter.rows, [0, 500]);
+        assert!(filter.sync(&notes, "lead".into()));
+        assert_eq!(filter.rows.len(), 501);
+        assert!(filter.sync(&notes[..3], "lead".into()));
+        assert_eq!(filter.rows, [0, 1, 2]);
     }
 
     #[test]
@@ -447,13 +526,13 @@ mod tests {
             threads: vec![TeamThread { id: "t".into(), title: "Parse".into(), goal: None, members: vec!["parser".into(), "check".into()] }],
             revision: 1,
         };
-        let crew = of_team(&team, false, "Lead", "Team", "Others");
+        let crew = of_team(&team, false, "Lead", "Team", "Others", Vec::new());
         assert_eq!(crew.mates[0].state, State::Idle, "the lead runs only while the chat does");
         assert_eq!(crew.groups.len(), 2);
         assert_eq!((crew.groups[1].title.as_str(), crew.groups[1].mates.clone()), ("Others", vec![3]));
         assert_eq!(crew.done_of(&crew.groups[0]), (1, 2));
         assert_eq!(crew.notes[0].time, "06:09");
         assert_eq!(crew.mates[2].kind, Some("agent.kindVerifier"));
-        assert!(of_team(&team, true, "Lead", "Team", "Others").mates[0].state == State::Working);
+        assert!(of_team(&team, true, "Lead", "Team", "Others", crew.notes).mates[0].state == State::Working);
     }
 }

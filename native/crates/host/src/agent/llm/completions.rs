@@ -355,7 +355,7 @@ impl Reader for CompletionsReader {
             if let AssistantBlock::Text { text: held, .. } = &mut output.content[index] {
                 held.push_str(text);
             }
-            emit(Event::Updated, output);
+            emit(Event::Updated(index), output);
         }
         if let Some((field, text)) = ["reasoning_content", "reasoning", "reasoning_text"].iter().find_map(|field| delta.get(*field).and_then(Value::as_str).filter(|text| !text.is_empty()).map(|text| (*field, text))) {
             let index = match self.thinking {
@@ -371,7 +371,7 @@ impl Reader for CompletionsReader {
             if let AssistantBlock::Thinking { thinking, .. } = &mut output.content[index] {
                 thinking.push_str(text);
             }
-            emit(Event::Updated, output);
+            emit(Event::Updated(index), output);
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
             let stream_index = call.get("index").and_then(Value::as_u64);
@@ -409,7 +409,7 @@ impl Reader for CompletionsReader {
                 }
                 *arguments = preview_arguments(partial);
             }
-            emit(Event::Updated, output);
+            emit(Event::Updated(index), output);
         }
         Ok(())
     }

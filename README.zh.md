@@ -143,7 +143,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - AI、终端、运行调试和语言服务都在服务器上处理文件，界面留在这台电脑上。
 - **科研工作台**：每台主机独立配置（持久化 `RAINY_HOME`、常用目录书签、预设环境变量与主机备注）、断线不断跑的**后台实验**（`CUDA_VISIBLE_DEVICES` 与实时日志跟踪）、自动发现监听端口的一键 **`-L` 端口转发**、状态栏实时 **GPU / cgroup 资源监控**，以及文件树直接上传下载（单文件最高 512 MB）。
 - 使用 Windows 自带的 OpenSSH 客户端，密钥、ssh-agent 和 ProxyJump 照常可用。
-- 首次连接在服务器的 `~/.rainy-agent` 安装约 37 MB 的运行环境（之后的版本只下载 10 MB 的应用层），之后几秒就能进入工作台。
+- 首次连接只需传输约 10 MB 的应用层，安装在服务器的 `~/.rainy-agent`。聊天、终端和脚本可以直接用。需要代码补全、格式化或调试时，在**设置 → 工具 → Linux 编程工具**里安装。
 
 ![设置里的 SSH 远程开发卡片，列出了 ~/.ssh/config 中的主机](assets/zh/ssh.png)
 
@@ -212,14 +212,14 @@ Rainy 会在后台下载稳定版更新，下载完成后可选择 **稍后** �
 | 操作系统 | Windows 10 / 11 x64 |
 | 磁盘空间 | 安装后约 53 MB |
 | WSL（可选） | WSL2；随附的 Ubuntu 开发工具向导适用于 Ubuntu 26.04 |
-| SSH 服务器（可选） | x86_64 Linux，装有 `python3`，glibc 2.17 或更新；运行环境约占 110 MB |
+| SSH 服务器（可选） | x86_64 Linux，装有 `python3`，glibc 2.17 或更新。装齐编程工具后运行环境约占 110 MB |
 | WebView2 | 预览 PDF、Office 和 Markdown 时使用；Windows 11 自带，Windows 10 上没有时按提示安装 |
 
 ### 按需下载的组件
 
 | 组件 | 大小 | 何时下载 |
 |---|---|---|
-| Linux 运行环境 | 约 37 MB（底座 27 MB + 每个版本 10 MB） | 第一次使用 WSL 或 SSH 主机时自动下载；更新时底座没变就只下载 10 MB |
+| Linux 运行环境 | 应用层约 10 MB，编程工具另约 27 MB | 每个版本首次使用 WSL 或 SSH 时按需下载应用层。已安装的相同版本编程工具可复用 |
 | Python 编程工具 | 约 26 MB | **设置 → 工具**：Ruff、ty、debugpy，编辑和调试 Python 时 |
 | JavaScript / TypeScript 编程工具 | 约 11 MB | **设置 → 工具**：TypeScript 7、js-debug |
 | Ubuntu 开发工具包 | 约 165 MB | 在“准备开发工具”中点击安装时，装好后自动删除 |

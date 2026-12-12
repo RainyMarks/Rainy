@@ -49,10 +49,8 @@ pub struct ChatModel {
     pub id: String,
     pub view: Option<ChatView>,
     pub error: Option<SharedString>,
-    /// The whole chat was asked for; later reloads (after a reconnect) keep loading all of it.
-    pub whole: bool,
-    /// A load of the whole chat is under way.
-    pub loading_whole: bool,
+    /// A request to prepend one earlier page is under way.
+    pub loading_older: bool,
     /// Bumped each time a load replaces `view`, so views can tell a new snapshot from an update of the old one.
     pub loaded: u64,
     pub(super) load: u64,
@@ -60,7 +58,8 @@ pub struct ChatModel {
     pub(super) fetching: bool,
     /// Real-time events received while a `sessions.get` is in flight, replayed onto the snapshot it brings (they are
     /// also applied at once when a view is shown, so a reload never loses what arrived during it).
-    pending_events: Vec<PendingChatEvent>,
+    /// None means the in-flight request overflowed and needs a fresh snapshot.
+    pending_events: Option<Vec<PendingChatEvent>>,
 }
 
 impl ChatModel {
@@ -239,6 +238,10 @@ pub struct Store {
     /// Every chat, most recently updated first. Shared, so a view takes the list for a frame without copying it;
     /// a change copies it only while a view still holds the old one.
     pub summaries: Rc<Vec<SessionSummary>>,
+    /// IDs edited while the sidebar's initial list is in flight (including removals).
+    pending_summary_edits: Option<HashSet<String>>,
+    bootstrap: u64,
+    models_updated: bool,
     pub chats: HashMap<String, Entity<ChatModel>>,
     /// Monotonic access counter per cached chat for bounded LRU eviction.
     pub(super) chat_used: HashMap<String, u64>,
@@ -381,6 +384,9 @@ impl Store {
                 team_used: HashMap::new(),
                 team_tick: 0,
                 summaries: Rc::default(),
+                pending_summary_edits: None,
+                bootstrap: 0,
+                models_updated: false,
                 chats: HashMap::new(),
                 chat_used: HashMap::new(),
                 chat_tick: 0,

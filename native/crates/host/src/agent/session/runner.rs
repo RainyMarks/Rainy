@@ -539,6 +539,7 @@ impl Session {
             let (hub, chat) = (self.services.swarm.clone(), self.chat());
             tokio::spawn(async move { hub.turn_ended(&chat, turn_end).await });
         }
+        let _ = self.services.trim_history.try_send(());
         None
     }
 

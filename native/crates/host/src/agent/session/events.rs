@@ -170,7 +170,7 @@ impl Session {
             }
             _ => {}
         }
-        inner.streaming = Some(reply.clone());
+        stream::update(&mut inner.streaming, event, reply);
         if !inner.stream_armed {
             inner.stream_armed = true;
             let session = self.this.clone();
@@ -188,22 +188,25 @@ impl Session {
     fn emit_stream(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.stream_armed = false;
-        let Some(message) = inner.streaming.clone() else { return };
+        let Some(message) = inner.streaming.as_ref() else { return };
         let now = now_ms();
-        if let Some((baseline, whole_at)) = &inner.stream_sent
-            && now.saturating_sub(*whole_at) < STREAM_WHOLE_MS
-        {
-            let whole_at = *whole_at;
-            if let (Some(patch), next) = stream::patch(baseline, &message) {
-                inner.stream_sent = Some((next, whole_at));
-                drop(inner);
-                if patch.as_object().is_some_and(|patch| !patch.is_empty()) {
-                    self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "patch": patch }));
-                }
-                return;
+        let (patch, next, whole_at) = match &inner.stream_sent {
+            Some((baseline, whole_at)) if now.saturating_sub(*whole_at) < STREAM_WHOLE_MS => {
+                let (patch, next) = stream::patch(baseline, message);
+                (patch, next, *whole_at)
             }
+            _ => (None, stream::baseline(message), now),
+        };
+        if let Some(patch) = patch {
+            inner.stream_sent = Some((next, whole_at));
+            drop(inner);
+            if patch.as_object().is_some_and(|patch| !patch.is_empty()) {
+                self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "patch": patch }));
+            }
+            return;
         }
-        inner.stream_sent = Some((stream::baseline(&message), now));
+        let message = message.clone();
+        inner.stream_sent = Some((next, now));
         drop(inner);
         self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "message": message }));
     }

@@ -23,8 +23,9 @@ use gpui_kit::*;
 use rainy_protocol::{SessionSummary, TeamActivity};
 use serde_json::{Value, json};
 
-use self::crew::{Crew, Post};
+use self::crew::{BoardFilter, Crew, Post};
 use crate::store::{Store, StoreEvent};
+use crate::ui::motion::{self, Axis, BarEdge, BarStyle};
 use crate::ui::optics::pet::{self, Look, Mood};
 use crate::ui::tr;
 
@@ -41,6 +42,9 @@ pub struct SwarmView {
     /// The coordinator whose board is shown.
     coordinator: Option<String>,
     posts: Vec<Post>,
+    crew: Option<Crew>,
+    board_filter: BoardFilter,
+    board_load: u64,
     /// The external agent's chat whose team is shown instead.
     team: Option<String>,
     /// The team member whose latest steps are open, and those steps once read.
@@ -52,10 +56,8 @@ pub struct SwarmView {
     steps_signature: Option<(String, Option<String>, Option<String>, usize)>,
     /// Long posts the user opened.
     open_posts: HashSet<u64>,
-    /// Frames left that scroll the board to its newest post: a pane that just opened lays out more than once.
-    settle: u8,
     tab: Tab,
-    scroll: ScrollHandle,
+    scroll: ListState,
     board_search: Entity<InputState>,
     member_search: Entity<InputState>,
     /// The graph page's size at its last layout, which places its cells.
@@ -73,14 +75,14 @@ impl SwarmView {
         let board_search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "agent.swarmSearchBoard")).clean_on_escape());
         let member_search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "agent.swarmSearchMembers")).clean_on_escape());
         let subscriptions = vec![
-            cx.subscribe(&store, |this, _, event: &StoreEvent, cx| match event {
-                StoreEvent::SelectionChanged | StoreEvent::SummariesChanged => this.follow(cx),
-                StoreEvent::HostReconnected(_) => this.reload(cx),
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
+                StoreEvent::SelectionChanged | StoreEvent::SummariesChanged | StoreEvent::PrefsChanged => this.follow(window, cx),
+                StoreEvent::HostReconnected(_) => this.reload(window, cx),
                 StoreEvent::TeamChanged(id) => {
-                    if this.team.as_deref() == Some(id.as_str()) {
+                    if this.team.as_deref() == Some(id.as_str()) && this.store.read(cx).has_team(id) {
                         this.team_changed(cx);
                     } else {
-                        this.follow(cx);
+                        this.follow(window, cx);
                     }
                 }
                 StoreEvent::Host { name, data } if name == "swarm.post" => this.received(data, cx),
@@ -101,21 +103,23 @@ impl SwarmView {
             store,
             coordinator: None,
             posts: Vec::new(),
+            crew: None,
+            board_filter: BoardFilter::default(),
+            board_load: 0,
             team: None,
             open_member: None,
             steps: None,
             steps_seq: 0,
             steps_signature: None,
             open_posts: HashSet::new(),
-            settle: 0,
             tab: Tab::Overview,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             board_search,
             member_search,
             hive_size: Rc::new(Cell::new((0.0, 0.0))),
             _subscriptions: subscriptions,
         };
-        view.follow(cx);
+        view.follow(window, cx);
         view
     }
 
@@ -133,78 +137,76 @@ impl SwarmView {
     }
 
     /// Show the swarm of the selected chat, reading its board when it changed.
-    fn follow(&mut self, cx: &mut Context<Self>) {
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let team = self.selected_team(cx);
-        if team != self.team {
-            self.team = team.clone();
-            self.open_member = None;
-            self.steps = None;
-            self.steps_seq = self.steps_seq.wrapping_add(1);
-            self.steps_signature = None;
-            self.open_posts.clear();
-            // Another team opens on its overview.
-            self.tab = Tab::Overview;
-            self.scroll.scroll_to_bottom();
-            self.settle = 3;
-        }
-        if team.is_some() {
-            self.coordinator = None;
-            self.posts.clear();
-            cx.notify();
-            return;
-        }
         let coordinator = self.selected_coordinator(cx);
-        if coordinator == self.coordinator {
-            cx.notify();
+        if team == self.team && coordinator == self.coordinator {
+            self.refresh_crew(cx);
             return;
         }
-        if coordinator.is_some() {
-            self.tab = Tab::Overview;
-            self.open_posts.clear();
+        // A worker and coordinator share one board. Only reset filters when leaving that board.
+        for search in [&self.board_search, &self.member_search] {
+            if !search.read(cx).value().is_empty() {
+                search.update(cx, |state, cx| state.set_value("", window, cx));
+            }
         }
+        self.team = team;
+        self.open_member = None;
+        self.steps = None;
+        self.steps_seq = self.steps_seq.wrapping_add(1);
+        self.steps_signature = None;
+        self.tab = Tab::Overview;
         self.coordinator = coordinator.clone();
         self.posts.clear();
-        cx.notify();
+        self.reset_board();
+        self.refresh_crew(cx);
         if let Some(coordinator) = coordinator {
             self.load_board(coordinator, cx);
         }
     }
 
     /// Re-sync after a Host reconnect so posts sent while disconnected are backfilled even if the selected coordinator did not change.
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_coordinator(cx) != self.coordinator || self.selected_team(cx) != self.team {
+            self.follow(window, cx);
+            return;
+        }
         if let Some(member) = self.open_member.clone()
             && self.team.is_some()
         {
             self.steps_signature = None;
             self.read_steps(member, cx);
-            cx.notify();
-            return;
         }
-        let coordinator = self.selected_coordinator(cx);
-        self.coordinator = coordinator.clone();
-        if let Some(coordinator) = coordinator {
+        if let Some(coordinator) = self.coordinator.clone() {
             self.load_board(coordinator, cx);
         } else {
-            self.posts.clear();
-            cx.notify();
+            self.refresh_crew(cx);
         }
     }
 
     fn load_board(&mut self, coordinator: String, cx: &mut Context<Self>) {
+        self.board_load = self.board_load.wrapping_add(1);
+        let load = self.board_load;
+        let before = self.posts.len();
         let call = self.store.read(cx).call("swarm.get", json!({ "sessionId": coordinator }));
         cx.spawn(async move |this, cx| {
-            let Ok(value) = call.await else { return };
-            let posts: Vec<Post> = serde_json::from_value(value["posts"].clone()).unwrap_or_default();
-            let _ = this.update(cx, |this, cx| {
-                if this.coordinator.as_deref() == Some(coordinator.as_str()) {
-                    let follow = this.posts.is_empty() || this.board_at_bottom();
-                    this.posts = posts;
-                    if follow {
-                        this.scroll.scroll_to_bottom();
-                        this.settle = 2;
-                    }
-                    cx.notify();
+            let Ok(mut value) = call.await else { return };
+            let mut posts: Vec<Post> = match serde_json::from_value(value["posts"].take()) {
+                Ok(posts) => posts,
+                Err(error) => {
+                    log::warn!("[swarm] reading board: {error}");
+                    return;
                 }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.board_load != load || this.coordinator.as_deref() != Some(coordinator.as_str()) {
+                    return;
+                }
+                if crew::merge_snapshot(&mut posts, &this.posts, before) {
+                    this.reset_board();
+                }
+                this.posts = posts;
+                this.refresh_crew(cx);
             });
         })
         .detach();
@@ -218,22 +220,13 @@ impl SwarmView {
         if self.posts.iter().any(|known| known.id == post.id) {
             return;
         }
-        let follow = self.tab == Tab::Board && self.board_at_bottom();
         self.posts.push(post);
-        if follow {
-            self.scroll.scroll_to_bottom();
-            self.settle = 2;
-        }
-        cx.notify();
+        self.refresh_crew(cx);
     }
 
     /// The shown team changed: new posts scroll into view unless the user scrolled up to read, an open member's
     /// steps are read again when its activity signature changed.
     fn team_changed(&mut self, cx: &mut Context<Self>) {
-        if self.tab == Tab::Board && self.board_at_bottom() {
-            self.scroll.scroll_to_bottom();
-            self.settle = 2;
-        }
         if self.tab == Tab::Members
             && let Some(member) = self.open_member.clone()
             && let Some(session) = self.team.as_deref()
@@ -250,13 +243,16 @@ impl SwarmView {
                 self.read_steps(member, cx);
             }
         }
-        cx.notify();
+        self.refresh_crew(cx);
     }
 
-    /// Whether the board shows its newest post.
-    fn board_at_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        max <= px(1.) || self.scroll.offset().y <= -max + px(32.)
+    fn reset_board(&mut self) {
+        self.crew = None;
+        self.open_posts.clear();
+        self.board_filter = BoardFilter::default();
+        self.scroll.reset(0);
+        self.scroll.set_follow_mode(FollowMode::Tail);
+        self.board_load = self.board_load.wrapping_add(1);
     }
 
     fn read_steps(&mut self, member: String, cx: &mut Context<Self>) {
@@ -309,25 +305,45 @@ impl SwarmView {
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        if tab == Tab::Board {
-            self.scroll.scroll_to_bottom();
-            self.settle = 2;
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
         }
-        cx.notify();
     }
 
-    /// The swarm shown now, as the pages draw it.
-    fn crew(&self, cx: &App) -> Option<Crew> {
+    /// Materialize board rows on data changes, never on animation frames.
+    fn refresh_crew(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        if let Some(session) = &self.team {
-            let team = store.teams.get(session)?;
+        let mut notes = self.crew.take().map(|crew| crew.notes).unwrap_or_default();
+        self.crew = if let Some(session) = &self.team {
             let running = store.summaries.iter().any(|summary| summary.id == *session && (summary.status == "running" || summary.status == "compacting"));
-            let fallback = tr(cx, if team.source == "codex" { "agent.teamTitleCodex" } else { "agent.teamTitleAntigravity" });
-            return Some(crew::of_team(team, running, &tr(cx, "agent.teamLead"), &fallback, &tr(cx, "agent.swarmOthers")));
-        }
-        let coordinator = self.coordinator.as_ref()?;
-        Some(crew::of_swarm(coordinator, &store.summaries, &self.posts, &tr(cx, "agent.swarmCoordinator"), &tr(cx, "chat.newChat")))
+            store.teams.get(session).map(|team| {
+                let fallback = tr(cx, if team.source == "codex" { "agent.teamTitleCodex" } else { "agent.teamTitleAntigravity" });
+                if let Some(first) = team.posts.first()
+                    && let Ok(dropped) = notes.binary_search_by_key(&first.seq, |note| note.key)
+                    && dropped > 0
+                {
+                    notes.drain(..dropped);
+                    self.open_posts.retain(|&key| key >= first.seq);
+                    let rows = self.board_filter.remove_prefix(dropped);
+                    self.scroll.splice(0..rows, 0);
+                }
+                // A new swarm in the same CLI session can reuse old sequence numbers.
+                if notes.len() > team.posts.len() || notes.iter().zip(&team.posts).any(|(old, post)| {
+                    old.key != post.seq || old.text.as_ref() != post.text.as_str() || old.from != post.from || old.to != post.to
+                }) {
+                    self.open_posts.clear();
+                    notes.clear();
+                    self.board_filter = BoardFilter::default();
+                    self.scroll.reset(0);
+                    self.scroll.set_follow_mode(FollowMode::Tail);
+                }
+                crew::of_team(team, running, &tr(cx, "agent.teamLead"), &fallback, &tr(cx, "agent.swarmOthers"), notes)
+            })
+        } else {
+            self.coordinator.as_ref().map(|id| crew::of_swarm(id, &store.summaries, &self.posts, &tr(cx, "agent.swarmCoordinator"), &tr(cx, "chat.newChat"), notes))
+        };
+        cx.notify();
     }
 
     fn render_steps(&self, cx: &App) -> AnyElement {
@@ -368,7 +384,7 @@ impl SwarmView {
     }
 
     /// The title, whether it runs, Stop, and the page tabs.
-    fn render_header(&self, crew: &Crew, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, crew: &Crew, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let live = crew.live();
         let status = h_flex()
@@ -394,9 +410,7 @@ impl SwarmView {
                 .gap_1()
                 .items_center()
                 .pt_1()
-                .pb_1p5()
-                .border_b_2()
-                .border_color(if selected { theme.foreground } else { gpui_kit::transparent_black() })
+                .pb_2()
                 .text_sm()
                 .text_color(if selected { theme.foreground } else { theme.muted_foreground })
                 .when(selected, |this| this.font_medium())
@@ -405,15 +419,16 @@ impl SwarmView {
                 .child(label)
                 .children(count.map(|count| div().text_xs().text_color(theme.muted_foreground).child(count.to_string())))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(value, cx)))
+                .into_any_element()
         };
-        let tabs = h_flex()
-            .px_3()
-            .gap_4()
-            .overflow_x_hidden()
-            .child(tab("swarm-tab-overview", Tab::Overview, tr(cx, "agent.swarmOverview"), None, cx))
-            .child(tab("swarm-tab-board", Tab::Board, tr(cx, "agent.swarmBoard"), Some(crew.notes.len()), cx))
-            .child(tab("swarm-tab-members", Tab::Members, tr(cx, "agent.swarmMembersLabel"), Some(members), cx))
-            .child(tab("swarm-tab-graph", Tab::Graph, tr(cx, "agent.swarmGraph"), None, cx));
+        let items = vec![
+            tab("swarm-tab-overview", Tab::Overview, tr(cx, "agent.swarmOverview"), None, cx),
+            tab("swarm-tab-board", Tab::Board, tr(cx, "agent.swarmBoard"), Some(crew.notes.len()), cx),
+            tab("swarm-tab-members", Tab::Members, tr(cx, "agent.swarmMembersLabel"), Some(members), cx),
+            tab("swarm-tab-graph", Tab::Graph, tr(cx, "agent.swarmGraph"), None, cx),
+        ];
+        let style = BarStyle { axis: Axis::Horizontal, edge: BarEdge::Bottom, thickness: px(2.), inset: px(0.), gap: px(16.), color: theme.foreground };
+        let tabs = div().px_3().overflow_x_hidden().child(motion::sliding_bar("swarm-tabs", self.tab as usize, items, style, window, cx));
         v_flex()
             .flex_none()
             .border_b_1()
@@ -477,15 +492,15 @@ fn render_none(cx: &App) -> AnyElement {
 
 impl Render for SwarmView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(crew) = self.crew(cx) else {
+        let Some(crew) = self.crew.as_ref() else {
             return render_none(cx);
         };
-        let header = self.render_header(&crew, cx);
+        let header = self.render_header(crew, window, cx);
         let body = match self.tab {
-            Tab::Overview => self.render_overview(&crew, cx),
-            Tab::Board => self.render_board(&crew, window, cx),
-            Tab::Members => self.render_members(&crew, cx),
-            Tab::Graph => self.render_hive(&crew, cx),
+            Tab::Overview => self.render_overview(crew, cx),
+            Tab::Board => self.render_board(cx),
+            Tab::Members => self.render_members(crew, cx),
+            Tab::Graph => self.render_hive(crew, cx),
         };
         v_flex().size_full().child(header).child(div().flex_1().min_h_0().child(body)).into_any_element()
     }

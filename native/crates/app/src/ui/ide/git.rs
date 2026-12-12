@@ -82,6 +82,14 @@ impl GitView {
     pub fn new(ide: Entity<Ide>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.poll = None;
+                    this.loading = false;
+                } else if this.visible || this.polling {
+                    this.refresh(window, cx);
+                }
+            }),
             cx.subscribe_in(&ide, window, |this, _, event: &IdeEvent, window, cx| match event {
                 IdeEvent::WorkspaceChanged => {
                     this.set_status(None);
@@ -195,7 +203,7 @@ impl GitView {
     }
 
     fn refresh_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.polling && !self.visible {
+        if !window.is_window_active() || (!self.polling && !self.visible) {
             return;
         }
         self.poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -206,6 +214,9 @@ impl GitView {
 
     /// Read the status now, then again after a while when background polling is active.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
         let Some(workspace) = self.workspace_id(cx) else {
             self.poll = None;
             return;

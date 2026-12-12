@@ -1,10 +1,10 @@
 """Verify and unpack the Host into Rainy's private directory on a WSL distribution or an SSH server.
 
-The runtime comes in two layers. The base (`linux-runtime.tar.xz`: the IDE tools in `app/resources/ide`) is downloaded
-and changes only when those change; it is identified by the digest of its content. The application layer
+The runtime comes in two layers. The base (`linux-runtime.tar.xz`: the IDE tools in `app/resources/ide`) can be
+installed after the Host starts. It is identified by the digest of its content. The application layer
 (`linux-app.tar.gz`: the Rust Host `rainy-host`, the viewer page and the small resources) is downloaded too, for each
 desktop version, only when that version is not installed yet. A version installs as `<application digest>/`, which holds the application layer and links to `base-<id>/`, so
-an update whose base did not change unpacks a few megabytes and downloads nothing.
+an update whose base did not change reuses the same tools.
 
 `install-runtime.py [--home DIR] BASE APP METADATA` installs this version; BASE may be missing when the base is already installed,
 and APP when this version is (`{"needsApp": true}` otherwise).
@@ -16,6 +16,8 @@ runtimes on the same connection when already installed.
 standard input and the base downloaded there when needed.
 `install-runtime.py [--home DIR] --receive METADATA [--prune]` installs on an SSH server from the application layer followed by the
 base archive on standard input.
+`--tools BASE METADATA`, `--fetch-tools METADATA PIECES` and `--receive-tools METADATA` attach the verified IDE
+tools to an already installed Host without re-downloading or replacing its application layer.
 
 `--home DIR` (or the `RAINY_HOME` environment variable) overrides the default `~/.rainy-agent` parent of `runtime/`.
 
@@ -164,7 +166,11 @@ def prune(owned, metadata):
         except BlockingIOError:
             return removed
         busy = running_runtimes(owned)
+        # A requested tool installation can overlap the delayed startup prune. Keep resumable
+        # pieces for the pinned base, as well as uploads within the carrier's transfer timeout.
         keep = {current, 'base-' + metadata['content']} | busy
+        if not (owned / ('base-' + metadata['content']) / '.complete').is_file():
+            keep.add('.download-' + metadata['sha256'])
         for name in list(busy):
             base = base_of(owned / name) if DIGEST.fullmatch(name) else None
             if base:
@@ -174,7 +180,8 @@ def prune(owned, metadata):
             if entry.is_symlink() or not entry.is_dir() or name in keep:
                 continue
             earlier = (DIGEST.fullmatch(name) or (name.startswith('base-') and DIGEST.fullmatch(name[5:]))) and (entry / '.complete').is_file()
-            if earlier or name.startswith('.install-') or name.startswith('.download-'):
+            stale_transfer = name.startswith('.download-') and entry.stat().st_mtime < time.time() - 3600
+            if earlier or name.startswith('.install-') or stale_transfer:
                 entry.rename(Path(tempfile.mkdtemp(prefix='.trash-', dir=owned)) / name)
                 removed.append(name)
     # Deleting hundreds of megabytes per runtime happens outside the lock, so a new start is not held up.
@@ -288,26 +295,40 @@ def matches(archive, expected):
     return archive is not None and archive.is_file() and archive.stat().st_size == expected['bytes'] and file_digest(archive) == expected['sha256']
 
 
-def install(owned, base_archive, app_archive, metadata):
+def link_tools(runtime, base):
+    """Attach a complete base under the install lock. A running Host looks up its tools at each use."""
+    for kept in BASE_IN_APP:
+        link = runtime / kept
+        destination = '../' * len(kept.split('/')) + f'{base.name}/{kept}'
+        if link.is_symlink() and os.readlink(link) == destination:
+            continue
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(destination)
+
+
+def install(owned, base_archive, app_archive, metadata, tools_only=False):
     app = metadata['app']
     identity = metadata['content']
     target = owned / app['sha256']
     base = owned / ('base-' + identity)
     with (owned / '.install.lock').open('a', encoding='utf-8') as lock:
         _flock_ex(lock)
-        if (target / '.complete').is_file():
-            return installed(target)
-        if target.exists():
+        ready = (target / '.complete').is_file()
+        if target.exists() and not ready:
             raise RuntimeError('Incomplete runtime directory; preserved for diagnosis')
-        if not app_archive or not app_archive.is_file():
-            # The carrier downloads the application layer only when this version is not installed.
-            return {'needsApp': True}
-        if not matches(app_archive, app):
+        if not ready:
+            if tools_only:
+                raise RuntimeError('Install the Rainy application before installing its tools')
+            if not app_archive or not app_archive.is_file():
+                return {'needsApp': True}
+        if app_archive is not None and app_archive.is_file() and not matches(app_archive, app):
             raise RuntimeError('The Rainy application files do not match this version')
-        if not (base / '.complete').is_file():
-            if base.exists():
-                base.rename(Path(tempfile.mkdtemp(prefix='.trash-', dir=owned)) / base.name)
+        # Old descriptors require a complete runtime. An explicitly supplied offline archive is always checked.
+        want_tools = tools_only or metadata.get('deferTools') is not True or (base_archive and base_archive.is_file())
+        if not (base / '.complete').is_file() and want_tools:
             if matches(base_archive, metadata):
+                if base.exists():
+                    base.rename(Path(tempfile.mkdtemp(prefix='.trash-', dir=owned)) / base.name)
                 staging = Path(tempfile.mkdtemp(prefix='.install-', dir=owned))
                 try:
                     extract(base_archive, staging)
@@ -319,19 +340,19 @@ def install(owned, base_archive, app_archive, metadata):
                     shutil.rmtree(staging, ignore_errors=True)
                     raise
             else:
-                # The carrier downloads the base only when no installed one has this content.
                 return {'needsArchive': True}
+        have_tools = (base / '.complete').is_file()
+        if ready:
+            if have_tools:
+                link_tools(target, base)
+            return installed(target)
         staging = Path(tempfile.mkdtemp(prefix='.install-', dir=owned))
         try:
             extract(app_archive, staging)
             if not (staging / 'rainy-host').is_file():
                 raise RuntimeError('Rainy runtime is missing its Host')
-            # The application layer links to the base parts.
-            for kept in BASE_IN_APP:
-                if (base / kept).exists() or (base / kept).is_symlink():
-                    link = staging / kept
-                    link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to('../' * len(kept.split('/')) + f'{base.name}/{kept}')
+            if have_tools:
+                link_tools(staging, base)
             (staging / '.complete').write_text(app['sha256'] + '\n', encoding='utf-8')
             staging.rename(target)
         except Exception:
@@ -422,7 +443,7 @@ def probe(owned, metadata, do_prune=False):
         elif target.exists():
             raise RuntimeError('Incomplete runtime directory; preserved for diagnosis')
         else:
-            return {'needsApp': True, 'needsBase': not (base / '.complete').is_file()}
+            return {'needsApp': True, 'needsBase': metadata.get('deferTools') is not True and not (base / '.complete').is_file()}
     if do_prune:
         try:
             prune(owned, metadata)
@@ -432,25 +453,27 @@ def probe(owned, metadata, do_prune=False):
 
 
 def remote(owned, mode, metadata, pieces, do_prune=False):
-    """Install on an SSH server. Standard input starts with the application layer; with --receive the base follows."""
+    """Install on an SSH server. A tools-only request never sends the application layer again."""
     if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'amd64'):
         _drain_stdin()
         return {'unsupported': f'{platform.system()} {platform.machine()}'}
     folder = Path(tempfile.mkdtemp(prefix='.download-', dir=owned))
     try:
-        app_archive = folder / 'linux-app.tar.gz'
-        read_exactly(sys.stdin.buffer, metadata['app']['bytes'], app_archive)
+        tools_only = mode in ('--fetch-tools', '--receive-tools')
+        receive = mode in ('--receive', '--receive-tools')
+        app_archive = None
+        if not tools_only:
+            app_archive = folder / 'linux-app.tar.gz'
+            read_exactly(sys.stdin.buffer, metadata['app']['bytes'], app_archive)
         base_archive = None
-        if mode == '--receive':
+        if receive:
             base_archive = folder / 'linux-runtime.base'
             # Cap reads to declared size + 1 byte so an oversized stream cannot exhaust disk before digest checking.
             read_exactly(sys.stdin.buffer, int(metadata['bytes']) + 1, base_archive)
         else:
             _drain_stdin()
-        if not matches(app_archive, metadata['app']):
-            return {'needsArchive': True, 'error': 'the application layer did not arrive intact'}
-        result = install(owned, base_archive, app_archive, metadata)
-        if mode == '--receive' or 'needsArchive' not in result:
+        result = install(owned, base_archive, app_archive, metadata, tools_only)
+        if receive or 'needsArchive' not in result:
             if do_prune and 'host' in result:
                 try:
                     prune(owned, metadata)
@@ -464,7 +487,7 @@ def remote(owned, mode, metadata, pieces, do_prune=False):
         except Exception as error:  # Any network failure leaves the upload from the desktop.
             return {'needsArchive': True, 'error': f'{type(error).__name__}: {error}'}
         try:
-            result = install(owned, base_archive, app_archive, metadata)
+            result = install(owned, base_archive, app_archive, metadata, tools_only)
         finally:
             shutil.rmtree(download, ignore_errors=True)
         if do_prune and 'host' in result:
@@ -539,7 +562,11 @@ if __name__ == '__main__':
             raise RuntimeError('Usage: install-runtime.py --probe METADATA [--prune]')
         do_prune = '--prune' in args[2:]
         print(json.dumps(probe(owned, read_metadata(args[1]), do_prune)))
-    elif args[0] in ('--fetch', '--receive'):
+    elif args[0] == '--tools':
+        if len(args) != 3:
+            raise RuntimeError('Usage: install-runtime.py --tools BASE METADATA')
+        print(json.dumps(install(owned, Path(args[1]).resolve(), None, read_metadata(args[2]), tools_only=True)))
+    elif args[0] in ('--fetch', '--receive', '--fetch-tools', '--receive-tools'):
         if len(args) < 2:
             raise RuntimeError(f'Usage: install-runtime.py {args[0]} METADATA [PIECES] [--prune]')
         extra = [arg for arg in args[2:] if arg != '--prune']

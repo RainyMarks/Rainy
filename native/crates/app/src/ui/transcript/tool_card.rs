@@ -1,6 +1,6 @@
-//! Tool, sub-agent, diff, and plan card rendering with synced low-fps status animations and zero-reclip output.
+//! Tool, sub-agent, diff, and plan card rendering with lazy previews.
 
-use std::time::Duration;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use crate::i18n::{self, Locale};
 use crate::store::Store;
 use crate::store::ide::Ide;
+use crate::ui::motion::OnBounds as _;
 use crate::ui::{tr, trf};
 
+use super::builder::{ResultPreview, prepare_preview};
 use super::model::{Exit, LineKind, Refusal, SubagentView, Toggle, ToolRow, ToolState, TurnStyle, live_click};
 use super::{animated_chevron, apply_reveal, limited_spinner, readable, reveal_progress};
 
@@ -43,17 +45,7 @@ fn state_mark(call_id: &SharedString, state: ToolState, cx: &App) -> Option<AnyE
             if cx.reduce_motion() {
                 Some(dot.into_any_element())
             } else {
-                Some(
-                    dot.with_animation(
-                        ElementId::Name(format!("tool-wait-{call_id}").into()),
-                        Animation::new(Duration::from_millis(1600))
-                            .repeat_synced()
-                            .with_max_fps(24.0)
-                            .with_easing(pulsating_between(0.45, 1.0)),
-                        |dot, delta| dot.opacity(delta),
-                    )
-                    .into_any_element(),
-                )
+                Some(crate::ui::motion::pulse(ElementId::Name(format!("tool-wait-{call_id}").into()), dot))
             }
         }
         ToolState::Failed => Some(div().size(px(6.)).flex_shrink_0().rounded_full().bg(theme.danger).into_any_element()),
@@ -157,12 +149,11 @@ pub(super) fn live_tail(text: &str) -> String {
 }
 
 /// A `task` card's body: the sub-agent's steps, then what it is writing, or the report it handed back.
-fn subagent_body(tool: &ToolRow, agent: &SubagentView, cx: &App) -> AnyElement {
+fn subagent_body(tool: &ToolRow, agent: &SubagentView, text: &str, animate_stream: bool, cx: &App) -> AnyElement {
     let (danger, foreground, muted_foreground) = {
         let theme = cx.theme();
         (theme.danger, theme.foreground, theme.muted_foreground)
     };
-    let text = tool.output.as_deref().unwrap_or_default();
     let mut body = v_flex().w_full().gap_1();
     if let Some(model) = &agent.model {
         body = body.child(div().child(trf(cx, "chat.subagentModel", &[("model", model)])));
@@ -190,7 +181,8 @@ fn subagent_body(tool: &ToolRow, agent: &SubagentView, cx: &App) -> AnyElement {
             let tail = live_tail(text);
             if !tail.trim().is_empty() {
                 let id = ElementId::Name(format!("task-live-{}", tool.call_id).into());
-                body = body.child(div().w_full().pt_1().text_sm().child(crate::ui::markdown::markdown_live(id, &SharedString::from(tail), true)));
+                let fade = animate_stream && tail.len() <= 192 && !tail.contains("```") && !tail.contains("~~~");
+                body = body.child(div().w_full().pt_1().text_sm().child(crate::ui::markdown::markdown_live(id, &SharedString::from(tail), fade)));
             } else if agent.steps.is_empty() {
                 body = body.child(div().child(tr(cx, "chat.subagentStarting")));
             }
@@ -242,7 +234,20 @@ pub(super) fn render_tool(
     let title = tool.command.clone().filter(|command| !command.is_empty() && tool.title == *command).unwrap_or(tool.title.clone());
     let result = tool.result.as_deref();
     let refused = result.and_then(|result| result.refused);
-    let diff = result.and_then(|result| result.diff.as_ref());
+    // The list also lays out overdraw rows, and a single turn may span multiple screens.
+    // Keep a preview only while GPUI retains this card, dropping the body on collapse.
+    let cache = tool.result.as_ref().and_then(|result| {
+        if !result.has_diff && !(open && (result.has_images || result.text.is_none())) {
+            return None;
+        }
+        let session = style.session.clone()?;
+        let id = ElementId::Name(format!("tool-preview-{session}-{}-{open}-{locale:?}", result.entry).into());
+        let state = window.use_keyed_state(id, cx, |_, _| None::<Rc<ResultPreview>>);
+        Some((state, session, result.clone()))
+    });
+    let preview = cache.as_ref().and_then(|(state, _, _)| state.read(cx).clone());
+    let pending = cache.filter(|_| preview.is_none());
+    let output = tool.clipped_output.as_ref().or_else(|| preview.as_ref()?.output.as_ref());
     let exit = result.and_then(|result| result.exit.as_ref()).map(|exit| exit_label(exit, locale));
     let badge = |text: SharedString, color: Hsla| div().flex_shrink_0().text_xs().text_color(color).child(text);
     let chevron = animated_chevron(SharedString::from(format!("tool-chev-{}", tool.call_id)), open, window, cx);
@@ -321,9 +326,12 @@ pub(super) fn render_tool(
                             .child(text.clone()),
                     )
             })));
+        } else if pending.is_some() {
+            body = body.child(div().h_4());
         } else if let Some(agent) = tool.subagent.as_deref() {
-            body = body.child(subagent_body(tool, agent, cx));
-        } else if let Some(diff) = diff {
+            let text = tool.output.as_deref().or_else(|| output.map(|(text, _)| text.as_ref())).unwrap_or_default();
+            body = body.child(subagent_body(tool, agent, text, style.animate_stream, cx));
+        } else if let Some(diff) = preview.as_ref().and_then(|preview| preview.diff.as_ref()) {
             body = body.child(v_flex().w_full().font_family(mono.clone()).children(diff.lines.iter().map(|(kind, text)| {
                 let tint = match kind {
                     LineKind::Added => Some(success.opacity(0.16)),
@@ -341,7 +349,7 @@ pub(super) fn render_tool(
                 body = body.child(div().text_color(muted).child(trf(cx, "chat.linesHidden", &[("count", &diff.hidden)])));
             }
         } else {
-            let (output, hidden) = match &tool.clipped_output {
+            let (output, hidden) = match output {
                 Some((clipped, hidden)) => (clipped.clone(), *hidden),
                 None => (SharedString::default(), 0),
             };
@@ -356,8 +364,8 @@ pub(super) fn render_tool(
                 body = body.child(div().text_color(muted).child(trf(cx, "chat.linesHidden", &[("count", &hidden)])));
             }
         }
-        if let Some(result) = result {
-            body = body.children(result.images.iter().map(|image| img(image.clone()).max_w_full().max_h(px(240.)).object_fit(ObjectFit::ScaleDown)));
+        if let Some(preview) = &preview {
+            body = body.children(preview.images.iter().map(|image| img(image.clone()).max_w_full().max_h(px(240.)).object_fit(ObjectFit::ScaleDown)));
         }
         if let Some((label, notable)) = exit.clone() {
             body = body.child(div().text_color(if notable { bad } else { muted }).child(label));
@@ -368,6 +376,26 @@ pub(super) fn render_tool(
     v_flex()
         .w_full()
         .gap_1()
+        .when_some(pending, |this, (state, session, result)| {
+            this.relative().on_bounds(move |bounds, window, cx| {
+                if !window.is_visible() || !window.content_mask().bounds.intersects(&bounds) {
+                    return;
+                }
+                cx.defer(move |cx| {
+                    if state.read(cx).is_some() {
+                        return;
+                    }
+                    let store = Store::global(cx);
+                    let Some(view) = store.read(cx).chats.get(session.as_ref()).and_then(|chat| chat.read(cx).view.as_ref()) else { return };
+                    if let Some(preview) = prepare_preview(view, row, &result, open, locale) {
+                        state.update(cx, |state, cx| {
+                            *state = Some(Rc::new(preview));
+                            cx.notify();
+                        });
+                    }
+                });
+            })
+        })
         .child(
             h_flex()
                 .id(ElementId::Name(format!("tool-head-{}", tool.call_id).into()))
@@ -398,14 +426,14 @@ pub(super) fn render_tool(
                 .when(tool.state == ToolState::Waiting, |this| this.child(badge(tr(cx, "chat.approvalWaiting"), crate::theme::warning_text(cx))))
                 .when(refused.is_some(), |this| this.child(badge(tr(cx, "chat.toolDenied"), muted)))
                 .when(tool.reverted, |this| this.child(badge(tr(cx, "chat.undone"), muted)))
-                .when_some(diff, |this, diff| {
+                .when_some(preview.as_ref().and_then(|preview| preview.counts), |this, (added, removed)| {
                     this.child(
                         h_flex()
                             .flex_shrink_0()
                             .gap_1()
                             .text_xs()
-                            .child(div().text_color(good).child(format!("+{}", diff.added)))
-                            .child(div().text_color(bad).child(format!("−{}", diff.removed))),
+                            .child(div().text_color(good).child(format!("+{added}")))
+                            .child(div().text_color(bad).child(format!("−{removed}"))),
                     )
                 })
                 .when_some(exit.filter(|(_, notable)| *notable), |this, (label, _)| this.child(badge(label.into(), bad)))

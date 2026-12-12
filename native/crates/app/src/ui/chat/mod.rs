@@ -39,7 +39,7 @@ use crate::store::{ChatModel, Store, StoreEvent};
 use crate::ui::optics::backdrop::PetActivity;
 use crate::ui::optics::pet::{self, MiniPet};
 use crate::ui::tr;
-use crate::ui::transcript::{Expanded, Fork, Toggle, TurnRender, TurnRow, TurnStyle, rebuild_rows, render_turn};
+use crate::ui::transcript::{Expanded, Fork, Toggle, TurnRender, TurnRow, TurnStyle, rebuild_rows, render_turn, update_stream_tail};
 
 /// Minimum viewport dimensions for showing the compact active-chat companion without crowding narrow windows.
 const MINI_PET_MIN_WIDTH: f32 = 640.;
@@ -69,15 +69,14 @@ pub(super) fn pet_turn_signal(view: Option<&ChatView>, creating: bool) -> PetTur
         "compacting" => PetTurnSignal { activity: PetActivity::Thinking, clean_idle: false },
         "running" => {
             let streaming_thinking = view.thinking_since.is_some()
-                || snapshot
-                    .streaming
-                    .as_ref()
+                || view
+                    .streaming()
                     .and_then(|msg| msg.content.last())
                     .is_some_and(|block| matches!(block, AssistantBlock::Thinking { .. }));
             let activity = if streaming_thinking {
                 PetActivity::Thinking
             } else if !view.tools.is_empty()
-                || snapshot.streaming.as_ref().is_some_and(|msg| !msg.content.is_empty())
+                || view.streaming().is_some_and(|msg| !msg.content.is_empty())
             {
                 PetActivity::Responding
             } else {
@@ -120,12 +119,10 @@ pub(super) fn should_celebrate_pet(
         && next.clean_idle
 }
 
-/// Where the reader was: a turn by key and how far into it. `previous` stands for the turn before it, which the
-/// loaded window had cut short and only becomes whole once older entries arrive.
+/// A real entry id survives prepending a page even when the first visible turn was incomplete.
 struct Anchor {
     key: SharedString,
     offset: Pixels,
-    previous: bool,
 }
 
 /// The row above the turns of a chat whose older entries are not loaded.
@@ -175,7 +172,10 @@ pub struct ChatPane {
     store: Entity<Store>,
     changes: Entity<crate::ui::changes::ChangesBar>,
     chat: Option<Entity<ChatModel>>,
+    #[cfg(feature = "perf")]
+    selection_started: Option<Instant>,
     rows: Rc<Vec<TurnRow>>,
+    rows_revision: u64,
     /// Items of the list: the turns, after the load-older row when there is one (`header`).
     row_count: usize,
     header: usize,
@@ -234,11 +234,17 @@ impl ChatPane {
         list.set_follow_mode(FollowMode::Tail);
         // The jump-to-latest button shows while the reader is scrolled up; only notify when that flag flips.
         let weak = cx.weak_entity();
-        list.set_scroll_handler(move |_, _, cx| {
+        list.set_scroll_handler(move |event, _, cx| {
+            let near_top = !event.is_following_tail && event.visible_range.start <= 1;
             let weak = weak.clone();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
                     let next = this.compute_scrolled_up();
+                    if this.older.as_ref().is_some_and(|row| row.loading) {
+                        this.anchor = this.reading_position();
+                    } else if near_top && next && this.older.as_ref().is_some_and(|row| row.error.is_none()) {
+                        this.load_older(cx);
+                    }
                     if this.scrolled_up != next {
                         this.scrolled_up = next;
                         cx.notify();
@@ -351,7 +357,10 @@ impl ChatPane {
             changes,
             store,
             chat: None,
+            #[cfg(feature = "perf")]
+            selection_started: None,
             rows: Rc::default(),
+            rows_revision: 0,
             row_count: 0,
             header: 0,
             older: None,
@@ -491,6 +500,10 @@ impl ChatPane {
         if self.chat.as_ref().map(|chat| chat.read(cx).id.clone()) == selected {
             return;
         }
+        #[cfg(feature = "perf")]
+        if crate::PERF_START.get().is_some() {
+            self.selection_started = selected.as_ref().map(|_| Instant::now());
+        }
         self.swap_draft(selected.clone(), window, cx);
         let chat = selected.map(|id| self.store.update(cx, |store, cx| store.chat(&id, cx)));
         self.chat_subscription = chat.as_ref().map(|chat| cx.observe(chat, |this, _, cx| this.rebuild(cx)));
@@ -559,7 +572,7 @@ impl ChatPane {
         let (loaded, older) = self.chat.as_ref().map_or((0, None), |chat| {
             let chat = chat.read(cx);
             let truncated = chat.view.as_ref().is_some_and(|view| view.truncated);
-            (chat.loaded, truncated.then(|| OlderRow { loading: chat.loading_whole, error: chat.error.clone() }))
+            (chat.loaded, truncated.then(|| OlderRow { loading: chat.loading_older, error: chat.error.clone() }))
         });
         let old = self.row_count;
         // A new snapshot (older messages, a reload after a reconnect) replaces every row; the reader stays at the
@@ -570,14 +583,20 @@ impl ChatPane {
             // Rows of an older snapshot are not reused: the turn its window cut short is whole in the new one.
             self.rows = Rc::default();
         }
-        let rows = self.chat.as_ref().and_then(|chat| chat.read(cx).view.as_ref().map(|view| rebuild_rows(view, locale, &self.rows))).unwrap_or_default();
-        let older = older.filter(|_| !rows.is_empty());
+        if let Some(view) = self.chat.as_ref().and_then(|chat| chat.read(cx).view.as_ref()) {
+            if !update_stream_tail(view, locale, self.rows_revision, &mut self.rows) {
+                self.rows = Rc::new(rebuild_rows(view, locale, &self.rows));
+            }
+            self.rows_revision = view.revision;
+        } else {
+            self.rows = Rc::default();
+        }
+        let older = older.filter(|_| !self.rows.is_empty());
         let header = usize::from(older.is_some());
-        let count = rows.len() + header;
+        let count = self.rows.len() + header;
         let older_changed = older != self.older;
         self.loaded = loaded;
         self.older = older;
-        self.rows = Rc::new(rows);
         self.header = header;
         self.row_count = count;
         if replaced {
@@ -609,35 +628,28 @@ impl ChatPane {
         cx.notify();
     }
 
-    /// The turn at the top of the transcript and how far into it. The load-older row, or a turn the loaded window
-    /// cut short, gives the first whole turn after it, marked to show the one before it once that one is complete.
+    /// Prefer the first message of the visible turn, even for a single long turn split over pages.
     fn reading_position(&self) -> Option<Anchor> {
         let top = self.list.logical_scroll_top();
-        let index = top.item_ix.checked_sub(self.header);
-        if let Some(row) = index.and_then(|index| self.rows.get(index))
-            && row.key != "lead"
-        {
-            return Some(Anchor { key: row.key.clone(), offset: top.offset_in_item, previous: false });
-        }
-        let (at, row) = self.rows.iter().enumerate().skip(index.unwrap_or(0)).find(|(_, row)| row.key != "lead")?;
-        Some(Anchor { key: row.key.clone(), offset: px(0.), previous: at > 0 && self.rows[at - 1].key == "lead" })
+        let row = self.rows.get(top.item_ix.saturating_sub(self.header))?;
+        let offset = if top.item_ix >= self.header { top.offset_in_item } else { px(0.) };
+        Some(Anchor { key: row.source.entries.first()?.clone(), offset })
     }
 
     /// Where `anchor` is in the current rows.
     fn offset_of(&self, anchor: &Anchor) -> Option<ListOffset> {
-        let index = self.rows.iter().position(|row| row.key == anchor.key)?;
-        let index = if anchor.previous { index.saturating_sub(1) } else { index };
+        let index = self.rows.iter().position(|row| row.source.entries.contains(&anchor.key))?;
         Some(ListOffset { item_ix: index + self.header, offset_in_item: anchor.offset })
     }
 
-    /// Load the whole chat; the reader stays at the turn they were at.
+    /// Prepend one older page, keeping the reader at the same turn.
     fn load_older(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.session_id(cx) else { return };
         if self.older.as_ref().is_some_and(|older| older.loading) {
             return;
         }
         self.anchor = self.reading_position();
-        self.store.update(cx, |store, cx| store.load_chat(&id, true, cx));
+        self.store.update(cx, |store, cx| store.load_older(&id, cx));
     }
 
     fn toggle(&mut self, key: SharedString, row: usize, cx: &mut Context<Self>) {
@@ -711,7 +723,7 @@ impl ChatPane {
     fn is_blank(&self, cx: &App) -> bool {
         match &self.chat {
             None => !self.creating_here(),
-            Some(chat) => chat.read(cx).view.as_ref().is_some_and(|view| view.snapshot.entries.is_empty() && view.snapshot.streaming.is_none() && !view.busy()),
+            Some(chat) => chat.read(cx).view.as_ref().is_some_and(|view| view.snapshot.entries.is_empty() && view.streaming().is_none() && !view.busy()),
         }
     }
 
@@ -809,6 +821,14 @@ impl Render for ChatPane {
         }
         let locale = self.store.read(cx).locale();
         let show_usage = self.store.read(cx).prefs.show_usage;
+        #[cfg(feature = "perf")]
+        if self.selection_started.is_some() && self.chat.as_ref().is_some_and(|chat| chat.read(cx).view.is_some())
+            && let (Some(start), Some(selected)) = (crate::PERF_START.get(), self.selection_started.take())
+        {
+            window.on_next_frame(move |_, _| {
+                log::info!("Rainy chat frame startup_ms={} selection_us={}", start.elapsed().as_millis(), selected.elapsed().as_micros());
+            });
+        }
         let failed = self.chat.as_ref().and_then(|chat| chat.read(cx).error.clone());
         // Only the parts drawn here are copied out of the chat, never its entries.
         let (approval, queue, retry, run_error, background) = self
@@ -847,6 +867,7 @@ impl Render for ChatPane {
         let style = TurnStyle {
             locale,
             show_usage,
+            animate_stream: !self.scrolled_up && window.is_window_active() && crate::ui::motion::allowed(cx),
             live_details: self.store.read(cx).prefs.live_details,
             step_detail: self.store.read(cx).prefs.step_detail.clone().into(),
             session: self.session_id(cx).map(SharedString::from),

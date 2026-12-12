@@ -5,8 +5,22 @@ import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { SHIPPED_LICENSE_FILES, carriedKeys, compareHistory, deletablePath, linkedCrates, parseHistory, payloadPaths, releaseMismatches,
+import { SHIPPED_LICENSE_FILES, carriedKeys, coffSymbols, compareHistory, deletablePath, linkedCrates, parseHistory, payloadPaths, releaseMismatches,
   tarMember, uninstallList, versionStrings, windowsToolchainTarget } from '../../scripts/package-native.mjs'
+
+test('reads the COFF symbol count only from a complete Windows x64 header', () => {
+  const image = Buffer.alloc(152)
+  image.write('MZ')
+  image.writeUInt32LE(128, 60)
+  image.write('PE', 128)
+  image.writeUInt16LE(0x8664, 132)
+  assert.equal(coffSymbols(image), 0)
+  image.writeUInt32LE(41, 144)
+  assert.equal(coffSymbols(image), 41)
+  assert.throws(() => coffSymbols(image.subarray(0, 142)), /Windows x64/)
+  image.writeUInt16LE(0x14c, 132)
+  assert.throws(() => coffSymbols(image), /Windows x64/)
+})
 
 /** A VERSIONINFO node: wLength, wValueLength, wType, the key, and the value and children on 32-bit boundaries. */
 function versionNode(key, value, children = []) {

@@ -1,6 +1,7 @@
-//! Incremental turn-row builder: reuses unchanged turns, finished tool cards, decoded results, and pre-normalized text.
+//! Incremental turn-row builder. Large result bodies are prepared only for visible, expanded cards.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,6 +9,7 @@ use base64::Engine as _;
 use gpui_kit::*;
 use rainy_protocol::{AssistantBlock, AssistantMessage, ResultContent, TranscriptEntry};
 use serde_json::{Map, Value};
+use similar::DiffableStr as _;
 
 use crate::i18n::{self, Locale};
 use crate::store::chat::{ChatView, RunningTool, TurnRange, assistant_text};
@@ -19,6 +21,8 @@ use super::model::{
     Block, DIFF_CONTEXT, DIFF_TIMEOUT, Diff, Exit, Footer, LINE_CHARS, LineKind, OUTPUT_LINES, Refusal, ResultView, RowSource, SubagentView, SwarmRun,
     ToolRow, ToolState, TurnRow,
 };
+
+const INLINE_BYTES: usize = 4096;
 
 fn result_text(content: &[ResultContent]) -> String {
     content
@@ -54,14 +58,40 @@ fn clip_line(text: &str) -> String {
     }
 }
 
-pub(super) fn clip_output(text: &str) -> (String, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= OUTPUT_LINES {
-        return (text.to_owned(), 0);
+fn clip_output(text: &SharedString) -> (SharedString, usize) {
+    let count = text.lines().count();
+    if count <= OUTPUT_LINES {
+        return (text.clone(), 0);
     }
-    let head = lines[..OUTPUT_LINES / 2].join("\n");
-    let tail = lines[lines.len() - OUTPUT_LINES / 2..].join("\n");
-    (format!("{head}\n…\n{tail}"), lines.len() - OUTPUT_LINES)
+    let head = text.lines().take(OUTPUT_LINES / 2).collect::<Vec<_>>().join("\n");
+    let mut tail = text.lines().rev().take(OUTPUT_LINES / 2).collect::<Vec<_>>();
+    tail.reverse();
+    (format!("{head}\n…\n{}", tail.join("\n")).into(), count - OUTPUT_LINES)
+}
+
+/// Historical results have no line counts. Count common lines without building an edit script,
+/// grouping context, or formatting lines for a collapsed card.
+fn line_counts(before: &str, after: &str) -> (usize, usize) {
+    struct Matches(usize);
+    impl similar::algorithms::DiffHook for Matches {
+        type Error = std::convert::Infallible;
+
+        fn equal(&mut self, _: usize, _: usize, len: usize) -> Result<(), Self::Error> {
+            self.0 += len;
+            Ok(())
+        }
+    }
+
+    if before == after {
+        return (0, 0);
+    }
+    let (old, new) = (before.tokenize_lines(), after.tokenize_lines());
+    let mut matched = Matches(0);
+    if !old.is_empty() && !new.is_empty() {
+        let deadline = Some(Instant::now() + DIFF_TIMEOUT);
+        let Ok(()) = similar::algorithms::myers::diff_deadline(&mut matched, &old, 0..old.len(), &new, 0..new.len(), deadline);
+    }
+    (new.len() - matched.0, old.len() - matched.0)
 }
 
 fn diff_of(before: &str, after: &str) -> Diff {
@@ -146,7 +176,7 @@ fn patch_diff(files: &[Value], locale: Locale) -> Option<Diff> {
     (!combined.lines.is_empty() || combined.added + combined.removed > 0).then_some(combined)
 }
 
-fn result_view(result: &ResultEntry<'_>, locale: Locale) -> ResultView {
+fn result_view(result: &ResultEntry<'_>) -> ResultView {
     let details = result.details.and_then(Value::as_object);
     let field = |key: &str| details.and_then(|details| details.get(key));
     let string = |key: &str| field(key).and_then(Value::as_str);
@@ -156,11 +186,11 @@ fn result_view(result: &ResultEntry<'_>, locale: Locale) -> ResultView {
         _ => None,
     };
     let files: &[Value] = field("files").and_then(Value::as_array).map_or(&[], Vec::as_slice);
-    let diff = match (result.tool_name, string("after")) {
-        _ if result.is_error || refused.is_some() => None,
-        ("write" | "edit", Some(after)) => Some(diff_of(string("before").unwrap_or_default(), after)),
-        ("apply_patch", _) => patch_diff(files, locale),
-        _ => None,
+    let has_diff = match result.tool_name {
+        _ if result.is_error || refused.is_some() => false,
+        "write" | "edit" => string("after").is_some(),
+        "apply_patch" => files.iter().any(|file| file["after"].is_string()),
+        _ => false,
     };
     let undoable_field = field("undoable").and_then(Value::as_bool) == Some(true);
     let (changes, undo): (Vec<SharedString>, Vec<SharedString>) = match result.tool_name {
@@ -192,20 +222,19 @@ fn result_view(result: &ResultEntry<'_>, locale: Locale) -> ResultView {
             _ => Exit::Unknown,
         }
     });
-    let engine = base64::engine::general_purpose::STANDARD;
-    let images = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ResultContent::Image { data, mime_type } => Some(Arc::new(Image::from_bytes(image_format(mime_type), engine.decode(data).ok()?))),
-            ResultContent::Text { .. } => None,
-        })
-        .collect();
+    let mut bytes = 0;
+    let mut has_images = false;
+    for block in result.content {
+        match block {
+            ResultContent::Text { text } => bytes += text.len() + 1,
+            ResultContent::Image { .. } => has_images = true,
+        }
+    }
     ResultView {
         entry: result.id.to_owned().into(),
-        text: result_text(result.content).into(),
-        diff,
-        images,
+        text: (bytes <= INLINE_BYTES + 1).then(|| result_text(result.content).into()),
+        has_diff,
+        has_images,
         exit,
         refused,
         undoable: !undo.is_empty(),
@@ -214,6 +243,60 @@ fn result_view(result: &ResultEntry<'_>, locale: Locale) -> ResultView {
         plan,
         failed: result.is_error,
     }
+}
+
+#[derive(Default)]
+pub(super) struct ResultPreview {
+    pub counts: Option<(usize, usize)>,
+    pub diff: Option<Diff>,
+    pub images: Vec<Arc<Image>>,
+    pub output: Option<(SharedString, usize)>,
+}
+
+/// The chat keeps the only copy of base64 and diff sources. Check the immutable entry id
+/// within the rendered turn, accounting for the extra "load older" row.
+pub(super) fn prepare_preview(view: &ChatView, row: usize, result: &ResultView, open: bool, locale: Locale) -> Option<ResultPreview> {
+    let turn = view.turn_ranges().get(row.checked_sub(usize::from(view.truncated))?)?;
+    let entry = view.snapshot.entries.get(turn.items.clone())?.iter().find(|entry| entry.id() == result.entry.as_ref())?;
+    let TranscriptEntry::ToolResult { tool_name, content, details, .. } = entry else { return None };
+    let mut preview = ResultPreview::default();
+    if result.has_diff {
+        let details = details.as_ref()?;
+        let patch = tool_name == "apply_patch";
+        let files = if patch { details["files"].as_array()?.as_slice() } else { std::slice::from_ref(details) };
+        if open {
+            preview.diff = if patch {
+                patch_diff(files, locale)
+            } else {
+                Some(diff_of(details["before"].as_str().unwrap_or_default(), details["after"].as_str()?))
+            };
+            preview.counts = preview.diff.as_ref().map(|diff| (diff.added, diff.removed));
+        } else {
+            let mut counts = (0, 0);
+            for file in files {
+                let Some(after) = file["after"].as_str() else { continue };
+                let (added, removed) = line_counts(file["before"].as_str().unwrap_or_default(), after);
+                counts.0 += added;
+                counts.1 += removed;
+            }
+            preview.counts = (!patch || files.len() > 1 || counts != (0, 0)).then_some(counts);
+        }
+    }
+    if open && result.has_images {
+        let engine = base64::engine::general_purpose::STANDARD;
+        preview.images = content
+            .iter()
+            .filter_map(|block| match block {
+                ResultContent::Image { data, mime_type } => Some(Arc::new(Image::from_bytes(image_format(mime_type), engine.decode(data).ok()?))),
+                ResultContent::Text { .. } => None,
+            })
+            .collect();
+    }
+    if open && result.text.is_none() && preview.diff.is_none() && result.plan.is_none() && result.refused.is_none() {
+        let text = result_text(content).into();
+        preview.output = Some(if tool_name == "task" { (text, 0) } else { clip_output(&text) });
+    }
+    Some(preview)
 }
 
 /// A path inside the chat's folder as the line shows it, relative to the folder; others as they are.
@@ -274,7 +357,7 @@ struct BuildContext<'a> {
 }
 
 /// Parts of an earlier build of a turn that come out the same: finished text/thinking blocks,
-/// finished `ToolRow`s, decoded `ResultView`s, and already-settled preceding blocks inside a live stream.
+/// finished `ToolRow`s, immutable `ResultView`s, and already-settled preceding blocks inside a live stream.
 #[derive(Default)]
 struct Reuse<'a> {
     blocks: HashMap<&'a str, &'a Block>,
@@ -442,16 +525,13 @@ fn tool_row(
     });
     let result = result.map(|result| match reuse.and_then(|reuse| reuse.results.get(result.id)) {
         Some(view) => Arc::clone(view),
-        None => Arc::new(result_view(result, ctx.locale)),
+        None => Arc::new(result_view(result)),
     });
     let output: Option<SharedString> = match &result {
-        Some(result) => Some(result.text.clone()),
+        Some(result) => result.text.clone(),
         None => running.and_then(|tool| tool.partial.clone()).map(Into::into),
     };
-    let clipped_output = output.as_deref().map(|text| {
-        let (clipped, hidden) = clip_output(text);
-        (SharedString::from(clipped), hidden)
-    });
+    let clipped_output = output.as_ref().map(clip_output);
     let command = is_command(name).then(|| arguments.get("command").and_then(Value::as_str).unwrap_or_default().to_owned().into());
     let patched = (name == "apply_patch").then(|| patch_files(arguments.get("input").and_then(Value::as_str).unwrap_or_default())).filter(|files| files.len() == 1);
     let file = arguments
@@ -799,7 +879,7 @@ fn rows_from(view: &ChatView, locale: Locale, previous: &[TurnRow]) -> Vec<TurnR
     for (index, range) in ranges.iter().enumerate() {
         let last = index + 1 == count;
         let live = busy && last;
-        let stream = snapshot.streaming.as_ref().filter(|_| last);
+        let stream = view.streaming().filter(|_| last);
         let key = turn_key(&snapshot.entries, range);
         // Rows stay at their index while a chat grows; loading older messages shifts them.
         let prior = previous
@@ -817,7 +897,7 @@ fn rows_from(view: &ChatView, locale: Locale, previous: &[TurnRow]) -> Vec<TurnR
         rows.push(build_turn(TurnBuildInput { ctx: &ctx, chat: &chat, user_entry, items, key, live, stream, reuse: reuse.as_ref() }));
     }
     if rows.is_empty()
-        && let Some(stream) = &snapshot.streaming
+        && let Some(stream) = view.streaming()
     {
         rows.push(build_turn(TurnBuildInput {
             ctx: &ctx,
@@ -842,6 +922,44 @@ pub fn build_rows(view: &ChatView, locale: Locale) -> Vec<TurnRow> {
 /// while only the live turn changed.
 pub fn rebuild_rows(view: &ChatView, locale: Locale, previous: &[TurnRow]) -> Vec<TurnRow> {
     if previous.is_empty() { build_rows(view, locale) } else { rows_from(view, locale, previous) }
+}
+
+/// A run of pure tail appends can change only the last rendered block. Whole snapshots, tool
+/// events, a newly visible block (initially whitespace) or a locale switch use the regular builder.
+pub fn update_stream_tail(view: &ChatView, locale: Locale, revision: u64, rows: &mut Rc<Vec<TurnRow>>) -> bool {
+    if !view.only_tail_grew_since(revision) || view.snapshot.summary.status != "running" {
+        return false;
+    }
+    let Some(row) = rows.last() else { return false };
+    if !row.live || row.source.locale != locale || row.source.chat.as_ref() != view.snapshot.summary.id {
+        return false;
+    }
+    let Some(message) = view.streaming() else { return false };
+    let Some(index) = message.content.len().checked_sub(1) else { return false };
+    let updated = match (&message.content[index], row.blocks.last()) {
+        (AssistantBlock::Text { text, .. }, Some(Block::Text { key, .. })) if key.as_ref() == format!("stream:{index}") => text,
+        (AssistantBlock::Thinking { thinking, .. }, Some(Block::Thinking { key, live: true, .. })) => {
+            let expected = if message.timestamp > 0.0 { format!("think:{}:{index}", message.timestamp) } else { format!("stream:{index}") };
+            if key.as_ref() != expected {
+                return false;
+            }
+            thinking
+        }
+        _ => return false,
+    };
+    let Some(row) = Rc::make_mut(rows).last_mut() else { return false };
+    let (text, prepared) = match Arc::make_mut(&mut row.blocks).last_mut() {
+        Some(Block::Text { text, prepared, .. }) => (text, prepared),
+        Some(Block::Thinking { text, prepared, started_at, .. }) => {
+            // A snapshot opened mid-thought gets its timer with the first append.
+            *started_at = view.thinking_since.as_ref().map(|(_, since)| *since);
+            (text, prepared)
+        }
+        _ => return false,
+    };
+    *text = updated.clone().into();
+    *prepared = prepare_block_markdown(text);
+    true
 }
 
 #[cfg(test)]
@@ -886,6 +1004,77 @@ mod tests {
 
     fn tools(row: &TurnRow) -> Vec<&ToolRow> {
         row.blocks.iter().filter_map(|block| if let Block::Tool(tool) = block { Some(tool) } else { None }).collect()
+    }
+
+    fn append(index: usize, at: usize, text: &str) -> rainy_protocol::StreamUpdate {
+        rainy_protocol::StreamUpdate::Patch(rainy_protocol::StreamPatch {
+            append: vec![rainy_protocol::PatchAppend { index, at, text: text.to_owned() }],
+            blocks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn pure_stream_appends_only_replace_the_last_visible_block() {
+        let stream = assistant("a", json!([{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "你😀"}]), "pending")["message"].clone();
+        let mut chat = view(json!([{"id": "u", "kind": "user", "text": "x"}]), stream, "running");
+        let mut rows = Rc::new(build_rows(&chat, Locale::Zh));
+        let original = rows.clone();
+        let revision = chat.revision;
+        assert!(chat.apply_stream(append(1, 3, "好")));
+        assert!(chat.apply_stream(append(1, 4, "!")));
+        assert!(!chat.apply_stream(append(1, 4, "stale")));
+        assert!(!update_stream_tail(&chat, Locale::En, revision, &mut rows));
+        assert!(update_stream_tail(&chat, Locale::Zh, revision, &mut rows));
+        assert_eq!(*rows, build_rows(&chat, Locale::Zh));
+        assert!(matches!(&original[0].blocks[1], Block::Text { text, .. } if text == "你😀"));
+        assert!(Arc::ptr_eq(&original[0].source.entries, &rows[0].source.entries));
+        let revision = chat.revision;
+        assert!(chat.apply_stream(append(0, 4, " adjusted")));
+        assert!(chat.apply_stream(append(1, 5, "好")));
+        assert!(!update_stream_tail(&chat, Locale::Zh, revision, &mut rows));
+        let whole = chat.streaming().unwrap().clone();
+        assert!(chat.apply_stream(rainy_protocol::StreamUpdate::Whole(Some(Box::new(whole)))));
+        assert!(!update_stream_tail(&chat, Locale::Zh, revision, &mut rows));
+    }
+
+    #[test]
+    #[ignore = "manual A/B timing of transcript row updates without a window or model"]
+    fn stream_performance() {
+        let mut entries = Vec::new();
+        for i in 0..120 {
+            entries.push(json!({"id": format!("u{i}"), "kind": "user", "text": "question"}));
+            entries.push(assistant(&format!("a{i}"), json!([{"type": "text", "text": "answer"}]), "stop"));
+        }
+        entries.push(json!({"id": "last", "kind": "user", "text": "run"}));
+        for i in 0..80 {
+            let id = format!("c{i}");
+            entries.push(assistant(&format!("step{i}"), json!([call(&id, "read", json!({"file_path": "a.txt"}))]), "toolUse"));
+            entries.push(result(&format!("r{i}"), &id, "read", json!([{"type": "text", "text": "tool output"}]), false, Value::Null));
+        }
+        let stream = assistant("a", json!([{"type": "text", "text": "答"}]), "pending")["message"].clone();
+        let initial = view(Value::from(entries), stream, "running");
+        let delta = "一段中文和 emoji 😀 ";
+        let replay = |fast: bool| {
+            let mut chat = initial.clone();
+            let mut rows = Rc::new(build_rows(&chat, Locale::Zh));
+            let mut at = 1;
+            let start = Instant::now();
+            for _ in 0..512 {
+                let revision = chat.revision;
+                assert!(chat.apply_stream(append(0, at, delta)));
+                at += delta.encode_utf16().count();
+                if fast {
+                    assert!(update_stream_tail(&chat, Locale::Zh, revision, &mut rows));
+                } else {
+                    rows = Rc::new(rebuild_rows(&chat, Locale::Zh, &rows));
+                }
+                std::hint::black_box(&rows);
+            }
+            let time = start.elapsed();
+            assert_eq!(*rows, build_rows(&chat, Locale::Zh));
+            time
+        };
+        eprintln!("row update, 401 entries / 512 chunks: rebuild {:?}, tail {:?}", replay(false), replay(true));
     }
 
     #[test]
@@ -1099,19 +1288,53 @@ mod tests {
             result("r5", "q", "bash", json!([{"type": "text", "text": "[j1 is running]"}]), false, json!({"exitCode": null, "signal": null, "jobId": "j1"})),
             {"id": "x1", "kind": "context", "ts": 4, "label": "notice", "text": "undone", "reverted": ["w"]}
         ]);
-        let rows = build_rows(&view(entries, Value::Null, "idle"), Locale::Zh);
+        let chat = view(entries, Value::Null, "idle");
+        let rows = build_rows(&chat, Locale::Zh);
         let tools = tools(&rows[0]);
         let write = tools[0].result.as_ref().unwrap();
-        let diff = write.diff.as_ref().unwrap();
+        let closed = prepare_preview(&chat, 0, write, false, Locale::Zh).unwrap();
+        assert_eq!(closed.counts, Some((2, 1)));
+        assert!(closed.diff.is_none());
+        let diff = prepare_preview(&chat, 0, write, true, Locale::Zh).unwrap().diff.unwrap();
         assert_eq!((diff.added, diff.removed, diff.hidden), (2, 1, 0));
         assert!(diff.lines.iter().any(|(kind, text)| *kind == LineKind::Removed && text == "- b"));
         assert!(write.undoable && tools[0].reverted);
         assert_eq!(tools[0].file.as_ref().unwrap().1, "C:\\p\\b.txt");
         assert_eq!(tools[1].result.as_ref().unwrap().exit, Some(Exit::Code(1)));
         assert_eq!((tools[2].state, tools[2].result.as_ref().unwrap().refused), (ToolState::Failed, Some(Refusal::User)));
-        assert_eq!(tools[3].result.as_ref().unwrap().images[0].bytes, b"hello");
+        let screenshot = tools[3].result.as_ref().unwrap();
+        assert!(screenshot.has_images);
+        assert!(prepare_preview(&chat, 0, screenshot, false, Locale::Zh).unwrap().images.is_empty());
+        assert_eq!(prepare_preview(&chat, 0, screenshot, true, Locale::Zh).unwrap().images[0].bytes, b"hello");
         assert_eq!(tools[4].result.as_ref().unwrap().exit, Some(Exit::Background));
         assert!(matches!(rows[0].blocks.last(), Some(Block::Muted { text }) if text == "已撤销 1 处文件修改"));
+    }
+
+    #[test]
+    fn large_results_stay_in_the_chat_until_opened() {
+        let text = "一行很长的输出\n".repeat(500);
+        let entries = json!([
+            {"id": "u1", "kind": "user", "ts": 1, "text": "读"},
+            assistant("a1", json!([call("r", "read", json!({})), call("t", "task", json!({}))]), "toolUse"),
+            result("r1", "r", "read", json!([{"type": "text", "text": text}]), false, Value::Null),
+            result("r2", "t", "task", json!([{"type": "text", "text": text}]), false, Value::Null)
+        ]);
+        let mut chat = view(entries, Value::Null, "idle");
+        let rows = build_rows(&chat, Locale::Zh);
+        let tools = tools(&rows[0]);
+        for tool in &tools {
+            assert!(tool.output.is_none() && tool.clipped_output.is_none());
+            let result = tool.result.as_ref().unwrap();
+            assert!(result.text.is_none());
+            assert!(prepare_preview(&chat, 0, result, false, Locale::Zh).unwrap().output.is_none());
+        }
+        let read = tools[0].result.as_ref().unwrap();
+        let report = tools[1].result.as_ref().unwrap();
+        let (clipped, hidden) = prepare_preview(&chat, 0, read, true, Locale::Zh).unwrap().output.unwrap();
+        assert_eq!((clipped.lines().count(), hidden), (OUTPUT_LINES + 1, 500 - OUTPUT_LINES));
+        chat.truncated = true;
+        assert!(prepare_preview(&chat, 0, report, true, Locale::Zh).is_none());
+        assert_eq!(prepare_preview(&chat, 1, report, true, Locale::Zh).unwrap().output, Some((text.into(), 0)));
     }
 
     #[test]
@@ -1130,10 +1353,14 @@ mod tests {
             result("r2", "t", "update_plan", json!([{"type": "text", "text": "Plan updated"}]), false, json!({"plan": [{"text": "Read", "status": "completed"}, {"text": "Fix", "status": "in_progress"}]})),
             {"id": "x1", "kind": "context", "ts": 4, "label": "notice", "text": "undone", "reverted": ["p#0"]}
         ]);
-        let rows = build_rows(&view(entries.clone(), Value::Null, "idle"), Locale::Zh);
+        let chat = view(entries.clone(), Value::Null, "idle");
+        let rows = build_rows(&chat, Locale::Zh);
         let tools = tools(&rows[0]);
         let patched = tools[0].result.as_ref().unwrap();
-        let diff = patched.diff.as_ref().unwrap();
+        let closed = prepare_preview(&chat, 0, patched, false, Locale::Zh).unwrap();
+        assert_eq!(closed.counts, Some((2, 1)));
+        assert!(closed.diff.is_none());
+        let diff = prepare_preview(&chat, 0, patched, true, Locale::Zh).unwrap().diff.unwrap();
         assert_eq!((diff.added, diff.removed), (2, 1));
         assert_eq!(diff.lines[0], (LineKind::File, SharedString::from("a.txt")));
         assert!(diff.lines.iter().any(|(kind, text)| *kind == LineKind::File && text == "n.txt · 新建"));
@@ -1247,7 +1474,7 @@ mod tests {
     #[test]
     fn clips_long_output() {
         let text = (0..100).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-        let (clipped, hidden) = clip_output(&text);
+        let (clipped, hidden) = clip_output(&text.into());
         assert_eq!(hidden, 40);
         assert!(clipped.starts_with("0\n") && clipped.ends_with("\n99"));
     }

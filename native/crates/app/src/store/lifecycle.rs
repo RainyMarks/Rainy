@@ -330,18 +330,24 @@ impl Store {
         }
     }
 
-    /// The socket opened (first time or after a reconnect): load core state concurrently; `external.status` runs
-    /// asynchronously in the background so scanning PATH never delays `Phase::Ready`.
+    /// Only app.info and preferences gate the composer. Models, summaries and external discovery
+    /// may take longer, especially over SSH.
     fn on_open(&mut self, cx: &mut Context<Self>) {
         let Some(rpc) = self.rpc.clone() else { return };
+        self.bootstrap = self.bootstrap.wrapping_add(1);
+        let bootstrap = self.bootstrap;
+        self.pending_summary_edits = Some(Default::default());
+        self.models_updated = false;
         let generation = self.host_generation;
+        // Pin the last known entry before any event from this connection can overtake the snapshot.
+        self.resume_chats(cx);
         let rpc_external = rpc.clone();
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             match rpc_external.request::<ExternalStatusResponse>("external.status", json!({})).await {
                 Ok(external) => {
                     let payload = serde_json::to_value(&external).unwrap_or(Value::Null);
                     let _ = this.update(cx, |store, cx| {
-                        if store.host_generation != generation {
+                        if store.host_generation != generation || store.bootstrap != bootstrap {
                             return;
                         }
                         store.external_agents = external.agents;
@@ -373,29 +379,21 @@ impl Store {
                 let rpc = rpc.clone();
                 async move { rpc.request::<Vec<SessionSummary>>("sessions.list", json!({})).await }
             });
-            let (info, prefs, models, summaries) = (info_task.await, prefs_task.await, models_task.await, summaries_task.await);
-            for (method, error) in [
-                ("app.info", info.as_ref().err()),
-                ("prefs.get", prefs.as_ref().err()),
-                ("models.status", models.as_ref().err()),
-                ("sessions.list", summaries.as_ref().err()),
-            ] {
-                if let Some(error) = error {
-                    log::warn!("{method} failed: {} {}", error.code, error.message);
-                }
-            }
+            let (info, prefs) = (info_task.await, prefs_task.await);
             let _ = this.update(cx, |store, cx| {
-                if store.host_generation != generation {
+                if store.host_generation != generation || store.bootstrap != bootstrap {
                     return;
                 }
                 match (&info, &prefs) {
                     (Ok(_), Ok(_)) => {
                         store.phase = Phase::Ready;
+                        log::info!("Workbench ready");
                         store.schedule_maintenance(cx);
                         store.schedule_shell(cx);
                         store.schedule_update_check(cx);
                     }
                     (Err(error), _) | (_, Err(error)) => {
+                        log::warn!("Workbench startup failed: {} {}", error.code, error.message);
                         store.phase = Phase::Failed(crate::i18n::error_text(boot::saved_locale(&store.paths.user_data), error).into());
                     }
                 }
@@ -405,19 +403,40 @@ impl Store {
                 if let Ok(prefs) = prefs {
                     store.set_prefs(prefs, cx);
                 }
-                if let Ok(models) = models {
-                    store.models = Some(models);
-                    cx.emit(StoreEvent::Host { name: "models.changed".to_owned(), data: Value::Null });
-                }
-                if let Ok(summaries) = summaries {
-                    store.set_summaries(summaries, cx);
-                }
-                // Chats open before a reconnect may have missed events.
-                let open: Vec<String> = store.chats.keys().cloned().collect();
-                for id in open {
-                    store.load_chat(&id, false, cx);
-                }
                 cx.notify();
+            });
+            let target = this.clone();
+            cx.spawn(async move |cx| {
+                let models = models_task.await;
+                let _ = target.update(cx, |store, cx| {
+                    if store.host_generation != generation || store.bootstrap != bootstrap || store.models_updated {
+                        return;
+                    }
+                    match models {
+                        Ok(models) => {
+                            store.models = Some(models);
+                            cx.emit(StoreEvent::Host { name: "models.changed".to_owned(), data: Value::Null });
+                            cx.notify();
+                        }
+                        Err(error) => log::warn!("models.status failed: {} {}", error.code, error.message),
+                    }
+                });
+            }).detach();
+            let summaries = summaries_task.await;
+            let _ = this.update(cx, |store, cx| {
+                if store.host_generation != generation || store.bootstrap != bootstrap {
+                    return;
+                }
+                match summaries {
+                    Ok(summaries) => {
+                        store.set_summaries(summaries, cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        store.pending_summary_edits = None;
+                        log::warn!("sessions.list failed: {} {}", error.code, error.message);
+                    }
+                }
             });
         })
         .detach();
@@ -452,6 +471,9 @@ impl Store {
                     if let Some(summary) = std::rc::Rc::make_mut(&mut self.summaries).iter_mut().find(|s| s.id == id) {
                         summary.status = status;
                         summary.awaiting_approval = awaiting.then_some(true);
+                        if let Some(edits) = &mut self.pending_summary_edits {
+                            edits.insert(id);
+                        }
                         cx.emit(StoreEvent::SummariesChanged);
                         cx.notify();
                     }
@@ -478,6 +500,7 @@ impl Store {
             }
             "models.changed" => {
                 if let Ok(models) = serde_json::from_value::<ModelsStatus>(data.clone()) {
+                    self.models_updated = true;
                     self.models = Some(models);
                     cx.emit(StoreEvent::Host { name: name.to_owned(), data });
                     cx.notify();

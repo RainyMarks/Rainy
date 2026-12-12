@@ -3,9 +3,6 @@
 //! IDE mode is the workbench of 4.2. The window switches between the two at any time; both show the same entities, so
 //! the chat, its draft, running work, open files and terminals carry over.
 
-use std::time::Duration;
-
-use gpui_kit::base::motion::{Spring, Transition, spring, transition};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex};
@@ -13,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::store::ide::Ide;
-use crate::ui::motion::OnBounds as _;
+use crate::ui::motion::{self, OnBounds as _};
 use crate::ui::workbench::WorkbenchHandle;
 use crate::ui::{tr, trf};
 
@@ -125,9 +122,8 @@ impl RenderOnce for ModeSwitch {
             let target_w = f32::from(active.size.width);
             let target_y = f32::from(active.origin.y - container.origin.y);
             let target_h = f32::from(active.size.height);
-            let policy = Spring::new(Duration::from_millis(180)).with_damping(0.92).with_epsilon(0.25);
-            let left = spring(("agent-mode-pill", "x"), target_x, policy, window, cx);
-            let width = spring(("agent-mode-pill", "w"), target_w, policy, window, cx);
+            let left = motion::spring_value(("agent-mode-pill", "x"), target_x, motion::SPRING_INDICATOR, window, cx);
+            let width = motion::spring_value(("agent-mode-pill", "w"), target_w, motion::SPRING_INDICATOR, window, cx);
             div()
                 .absolute()
                 .left(px(left))
@@ -141,8 +137,8 @@ impl RenderOnce for ModeSwitch {
         let active_variant = if has_pill {
             ButtonCustomVariant::new(cx)
                 .color(Hsla::transparent_black())
-                .hover(Hsla::transparent_black())
-                .active(Hsla::transparent_black())
+                .hover(pill_fg.opacity(0.05))
+                .active(pill_fg.opacity(0.12))
                 .foreground(pill_fg)
         } else {
             crate::theme::selected_button(cx)
@@ -264,9 +260,8 @@ pub fn usage_ring(fraction: f32, color: Hsla, track: Hsla) -> impl IntoElement {
     let target = fraction.clamp(0., 1.);
     canvas(
         move |_, window, cx| {
-            let policy = Spring::new(Duration::from_millis(220)).with_damping(1.0).with_epsilon(0.002);
-            let shown = spring("agent-usage-ring-fraction", target, policy, window, cx).clamp(0., 1.);
-            let tinted = transition("agent-usage-ring-color", color, Transition::new(Duration::from_millis(220)), window, cx);
+            let shown = motion::spring_value("agent-usage-ring-fraction", target, motion::SPRING_VALUE, window, cx).clamp(0., 1.);
+            let tinted = motion::transition_value("agent-usage-ring-color", color, motion::SETTLE, window, cx);
             (shown, tinted)
         },
         move |bounds, (shown, tinted), window, _| {

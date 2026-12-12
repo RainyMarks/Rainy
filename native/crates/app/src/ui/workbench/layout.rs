@@ -230,13 +230,13 @@ impl Workbench {
             .then(|| self.side_tab("side-swarm", Icon::new(gpui_kit::assets::IconName::Users), tr(cx, "agent.toolSwarm"), None, Side::Swarm, draw_inline_bar, cx));
 
         let content: AnyView = match self.side {
-            Side::Swarm => self.swarm.clone().into(),
+            Side::Swarm => self.swarm_view(window, cx).into(),
             Side::Files => self.files.clone().into(),
-            Side::Search => self.search.clone().into(),
+            Side::Search => self.search_view(window, cx).into(),
             Side::Git => self.git.clone().into(),
             Side::History => self.history.clone().into(),
             Side::Outline => self.outline.clone().into(),
-            Side::Relations => self.relations.clone().into(),
+            Side::Relations => self.relations.get_or_init(|| cx.new(|cx| super::RelationsView::new(self.ide.clone(), cx))).clone().into(),
         };
         let bar_tracker = self.side_tab_bounds.clone();
         let theme = cx.theme();
@@ -403,12 +403,12 @@ impl Workbench {
         });
         if let Some(sidebar) = fit.sidebar {
             panes = panes.child(
-                resizable_panel().size(px(sidebar)).size_range(px(agent::SIDEBAR_MIN)..px(agent::SIDEBAR_MAX)).fixed().child(self.render_agent_sidebar(cx)),
+                resizable_panel().size(px(sidebar)).size_range(px(agent::SIDEBAR_MIN)..px(agent::SIDEBAR_MAX)).fixed().child(self.render_agent_sidebar(window, cx)),
             );
         }
         let panel = fit.panel.map(|panel| {
             let most = (width - fit.sidebar.unwrap_or(0.) - agent::CONVERSATION_MIN).max(agent::PANEL_MIN);
-            let content = self.render_tool_panel(panel, cx);
+            let content = self.render_tool_panel(panel, window, cx);
             resizable_panel().size(px(panel)).size_range(px(agent::PANEL_MIN)..px(most)).fixed().child(content)
         });
         let rest = width - fit.sidebar.unwrap_or(0.) - fit.panel.unwrap_or(0.);
@@ -472,16 +472,16 @@ impl Workbench {
                         .w(px(drawer_w))
                         .occlude()
                         .when(t > 0.5, |this| this.shadow_lg())
-                        .child(self.render_agent_sidebar(cx)),
+                        .child(self.render_agent_sidebar(window, cx)),
                 )
         });
         div().relative().size_full().child(panes).children(peek).into_any_element()
     }
 
     /// The chat sidebar: the list (`HistoryPanel`), then settings and the execution environment at the bottom.
-    fn render_agent_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_agent_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (dot, target) = self.render_target("sidebar-target", cx);
-        let is_ssh = self.store.read(cx).is_ssh();
+        let tunnels = self.tunnel_view(window, cx);
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -507,7 +507,7 @@ impl Workbench {
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(Section::General, window, cx))),
                     )
                     .child(div().flex_1())
-                    .when(is_ssh, |this| this.child(self.tunnels.clone()))
+                    .children(tunnels)
                     .child(
                         h_flex()
                             .min_w_0()
@@ -522,7 +522,7 @@ impl Workbench {
     }
 
     /// Agent mode's panel beside the conversation, `width` wide.
-    fn render_tool_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool_panel(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(tool) = self.tool else { return div().into_any_element() };
         let (icon, label) = match tool {
             Tool::Files => (Icon::new(IconName::FolderOpen), "agent.toolFiles"),
@@ -577,7 +577,7 @@ impl Workbench {
                 .into_any_element(),
             Tool::Terminal => self.terminals.clone().into_any_element(),
             Tool::Changes => self.chat.read(cx).changes().into_any_element(),
-            Tool::Swarm => self.swarm.clone().into_any_element(),
+            Tool::Swarm => self.swarm_view(window, cx).into_any_element(),
         };
         v_flex()
             .size_full()

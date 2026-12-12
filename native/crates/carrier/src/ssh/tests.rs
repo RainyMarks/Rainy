@@ -14,6 +14,21 @@ use crate::HostCommand;
 use crate::targets::SshHostProfile;
 
 #[test]
+fn installer_command_fits_windows_and_preserves_the_script() {
+    use std::io::Read as _;
+    let script = include_str!("../../../../../scripts/install-runtime.py");
+    let command = super::runtime::installer_command(script, &["--fetch-tools", "{}", "[]"]).unwrap();
+    // Leave space for ssh.exe, the per-host options and a real runtime descriptor.
+    assert!(command.join(" ").len() < 24_000);
+    let decode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.decode(bytes).unwrap();
+    let compressed = decode(&decode(command[4].as_bytes()));
+    let mut source = String::new();
+    flate2::read::ZlibDecoder::new(compressed.as_slice()).read_to_string(&mut source).unwrap();
+    assert_eq!(source, script);
+    assert_eq!(decode(command[5].as_bytes()), b"--fetch-tools");
+}
+
+#[test]
 fn destinations() {
     assert_eq!(parse_destination("ssh dev@example.com:2222", None).unwrap(), Destination { destination: "dev@example.com".into(), port: Some(2222) });
     assert_eq!(parse_destination("SSH dev@example.com", None).unwrap(), Destination { destination: "dev@example.com".into(), port: None });

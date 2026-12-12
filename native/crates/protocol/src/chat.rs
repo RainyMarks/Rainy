@@ -326,6 +326,39 @@ pub enum TranscriptEntry {
 }
 
 impl TranscriptEntry {
+    /// Approximate retained payload for the two history caches. Count large text, images and tool JSON
+    /// without serializing entries or allocating a second copy.
+    pub fn estimated_bytes(&self) -> usize {
+        fn value_bytes(value: &Value) -> usize {
+            match value {
+                Value::String(text) => text.len(),
+                Value::Array(items) => items.iter().map(value_bytes).sum(),
+                Value::Object(map) => map_bytes(map),
+                _ => 0,
+            }
+        }
+        fn map_bytes(map: &Map<String, Value>) -> usize {
+            map.iter().map(|(key, value)| key.len() + value_bytes(value)).sum()
+        }
+        let payload = match self {
+            Self::User { text, images, .. } => text.len() + images.iter().flatten().map(|image| image.data.len()).sum::<usize>(),
+            Self::Assistant { message, .. } => map_bytes(&message.rest) + message.content.iter().map(|block| match block {
+                AssistantBlock::Text { text, text_signature, rest } => text.len() + text_signature.as_ref().map_or(0, String::len) + map_bytes(rest),
+                AssistantBlock::Thinking { thinking, thinking_signature, rest, .. } => thinking.len() + thinking_signature.as_ref().map_or(0, String::len) + map_bytes(rest),
+                AssistantBlock::ToolCall { arguments, rest, .. } => map_bytes(arguments) + map_bytes(rest),
+            }).sum::<usize>(),
+            Self::ToolResult { content, details, .. } => details.as_ref().map_or(0, value_bytes) + content.iter().map(|part| match part {
+                ResultContent::Text { text } => text.len(),
+                ResultContent::Image { data, .. } => data.len(),
+            }).sum::<usize>(),
+            Self::Context { text, .. } | Self::Notice { text, .. } => text.len(),
+            Self::Compaction { summary, .. } => summary.len(),
+            Self::Cleared { entry_ids, .. } => entry_ids.iter().map(String::len).sum(),
+            Self::Turn { .. } => 0,
+        };
+        std::mem::size_of::<Self>() + self.id().len() + payload
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::User { id, .. }
@@ -801,11 +834,34 @@ pub struct RetryWait {
     pub reason: String,
 }
 
+/// Earlier entries in chronological order, excluding the requested anchor.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRequest {
+    pub session_id: String,
+    pub before: String,
+    pub limit: usize,
+}
+
+/// A slice of an existing chat, in chronological order.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub entries: Vec<TranscriptEntry>,
+    pub has_earlier: bool,
+}
+
 /// Everything needed to show one chat.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
     pub summary: SessionSummary,
+    /// Absent on older Hosts which only supported a count limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_earlier: Option<bool>,
+    /// Present when all entries after this id fit in a reconnect response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_after: Option<String>,
     #[serde(default)]
     pub entries: Vec<TranscriptEntry>,
     #[serde(default)]

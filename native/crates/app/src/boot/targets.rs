@@ -213,6 +213,64 @@ pub fn ssh_profile(paths: &Paths, target: &ExecutionTarget) -> Option<targets::S
     (!profile.is_empty()).then_some(profile)
 }
 
+/// Install just the current target's toolset. The running Host and its application archive are independent.
+pub fn install_linux_tools(
+    paths: &Paths,
+    target: &ExecutionTarget,
+    askpass: Option<&Arc<Askpass>>,
+    modules: &Modules,
+    progress: &(dyn Fn(InstallProgress) + Sync),
+) -> Result<()> {
+    let mut files = runtime_files(paths, modules);
+    let locale = saved_locale(&paths.user_data);
+    let local_base = || -> Result<PathBuf> {
+        modules.install(LINUX_RUNTIME, &|done, total| progress(InstallProgress::Downloading { done, total }))
+            .map_err(|error| anyhow!(module_message(locale, &error)))?;
+        Ok(modules.path(LINUX_RUNTIME)?)
+    };
+    match target {
+        ExecutionTarget::Wsl { distro, .. } => {
+            let base = match &files.base {
+                Some(base) => base.clone(),
+                None => local_base()?,
+            };
+            if !matches!(wsl::install_tools(distro, &files, &base)?, Installed::Ready { .. }) {
+                bail!(i18n::text(locale, "native.linuxMismatch"));
+            }
+        }
+        ExecutionTarget::Ssh { .. } => {
+            let destination = ssh::destination_of(target)?;
+            let profile = ssh_profile(paths, target);
+            let askpass = askpass.with_context(|| i18n::text(locale, "native.sshAskpassFailed"))?;
+            let pieces = if std::env::var("RAINY_SSH_NO_FETCH").as_deref() == Ok("1") { json!([]) } else { modules.pieces(LINUX_RUNTIME) };
+            let install = |files: &RuntimeFiles| -> Result<ServerRuntime> {
+                let session = askpass.session(&ssh::askpass_scope(&destination));
+                let transfer = ssh::install_tools_with_profile(&destination, files, &pieces, session.env(), profile.as_ref(), progress, &|line| log::info!("{line}"))?;
+                transfer.map_err(|output| {
+                    if ssh::login_refused(&output.stderr) {
+                        session.failed();
+                    }
+                    ssh::failure(&destination, output.code, &output.stderr)
+                })
+            };
+            let mut answer = install(&files)?;
+            if files.base.is_none() && let ServerRuntime::NeedsArchive { error } = &answer {
+                if let Some(error) = error {
+                    log::warn!("SSH target could not fetch its IDE tools: {error}");
+                }
+                files.base = Some(local_base()?);
+                answer = install(&files)?;
+            }
+            ssh::installed_paths(&destination, answer, files.base.is_some())?;
+        }
+        ExecutionTarget::Windows { .. } => bail!(i18n::text(locale, "native.linuxMismatch")),
+    }
+    if paths.packaged() && let Err(error) = modules.remove(LINUX_RUNTIME) {
+        log::warn!("The Linux tools archive was not removed: {error}");
+    }
+    Ok(())
+}
+
 /// Start the Host for a specific `target` (Windows, WSL, or SSH).
 pub fn start_target(
     paths: &Paths,

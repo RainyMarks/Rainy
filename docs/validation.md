@@ -1,5 +1,23 @@
 # Rainy 验收记录
 
+## 开发版性能检查（2026-12-12）
+
+在 Windows 上使用隔离配置和合成对话。以下为开发阶段测量，发行安装包沿用下方各版本的验收记录。
+
+- 调试构建中，读取 1 万条记录的最后 400 条，交替执行 6 次，全量读取中位数为 100.03 ms，反向读取为 15.58 ms。每次都核对返回的 400 条内容。Host 镜像处理 4096 次追加用时从 105.51 ms 降到 0.90 ms。界面处理 401 条记录和 512 次追加从 132.07 ms 降到 7.79 ms。这些测试只计对应函数用时。
+- 未签名 Release 中间构建的 Windows 主程序有 37,954 个 COFF 符号。清理后从 34,555,308 字节减至 28,619,776 字节，产品名和版本资源保留。这里只比较同一份 EXE 的暂存前后大小。
+- 隔离窗口里载入 8 名模拟成员和 210 条看板留言，新旧两种回报显示为一行“蜂群协作”，看板能搜到第 1 条。215 轮对话从末尾滚到第 10 轮，跨过首次加载的 400 条边界。文件打开流程能显示 1200 页测试 PDF 的第一页和总页数。
+
+在 `native` 目录中运行 `cargo test --locked -p rainy -p rainy-host performance -- --ignored --nocapture --test-threads=1` 可以复测三个局部对照。要测窗口，在现有开发构建环境中使用以下 PowerShell 命令。开发资源目录应包含配套的 Host 和预览页面。
+
+```powershell
+cargo build --locked -p rainy -p rainy-host --features rainy/perf
+.\scripts\measure-ui.ps1 -Resources ..\tmp\dev-resources -Capture -SwitchPairs 4
+.\scripts\measure-ui.ps1 -Resources ..\tmp\dev-resources -Windows 3 -SoakSeconds 28800 -SampleSeconds 30
+```
+
+脚本为每个进程新建独立的 `tmp/perf-ui` 配置。可传 `-Exe` 指向启用 `rainy/perf` 的优化构建，或传 `-Pdf` 打开指定文档的副本。`readyMs` 从启动进程计到检测到工作台就绪日志。`firstChatMs` 从进入程序主函数计到恢复对话绘制后的下一帧回调。`switchUs` 从界面处理会话选择计到对应回调。GPUI 绘制和输入 P95 覆盖窗口整个生命周期，输入样本按含输入的呈现次数统计。内存是 UI 和 Windows Host 的进程私有字节，另起的 WebView2 和工具进程不计入。空闲 CPU 以一个逻辑核为 100%。
+
 ## 5.0.18（2026-12-12）
 
 被测产物为 `Rainy-5.0.18-windows-x64-setup.exe`（16,813,502 字节，比 5.0.17 大 15,214 字节，SHA-256 `c51ab12969a819f86516a462d9d872d2621c8e6332a04499c7ce40cf3bec289a`），构建自提交 `752a10914a`（修复在 `c51fd50a06`、`90de7e4a39`、`64608af573`、`3e16873d3f`，`752a10914a` 是版本号和更新日志）。七个可选分片已上传到 `v5.0.18-resources`；除每版都会变的 Linux 应用层和 autosci 外，其余四个模块的压缩包与 5.0.17 逐字节相同，Linux 底座的内容摘要也相同（`ceb190296cbf…`），升级时不会重新下载。

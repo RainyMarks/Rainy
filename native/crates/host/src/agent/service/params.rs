@@ -103,6 +103,7 @@ pub(super) struct BranchParams {
 pub(super) struct GetParams {
     pub(super) session_id: String,
     pub(super) limit: Option<usize>,
+    pub(super) after: Option<String>,
 }
 
 #[derive(Deserialize)]

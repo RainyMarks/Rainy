@@ -18,13 +18,13 @@ use super::look::{GLYPH_GAIN, Look};
 use super::{GLOW_BREATH_MAX, GLOW_BREATH_MIN, GLOW_PARALLAX_MAX};
 
 /// Frames a second while the field calmly drifts.
-pub const FPS: u32 = 10;
+pub const FPS: u32 = crate::ui::motion::OPTICS_IDLE_FPS as u32;
 /// Frames a second during short interactive bursts (pointer motion, ripples, pet hop).
-pub const BURST_FPS: u32 = 20;
-const FRAME: Duration = Duration::from_millis(1000 / FPS as u64);
-const BURST_FRAME: Duration = Duration::from_millis(1000 / BURST_FPS as u64);
+pub const BURST_FPS: u32 = crate::ui::motion::OPTICS_BURST_FPS as u32;
+const FRAME: Duration = Duration::from_micros(1_000_000 / FPS as u64);
+const BURST_FRAME: Duration = Duration::from_micros(1_000_000 / BURST_FPS as u64);
 /// How long an interactive burst keeps [`BURST_FPS`] before easing back to [`FPS`].
-const BURST_HOLD: Duration = Duration::from_millis(1500);
+const BURST_HOLD: Duration = Duration::from_millis(520);
 /// The field stops this long after the last interaction.
 pub const IDLE: Duration = Duration::from_secs(30);
 /// A page not painted for this long is no longer shown, and the clock stops.
@@ -152,8 +152,12 @@ pub struct Backdrop {
 impl Backdrop {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && this.awake_until.is_some() {
                 this.wake(window, cx);
+            } else if !window.is_window_active() {
+                this.ticker = None;
+                this.last_tick = None;
+                this.pointer_left();
             }
         });
         Self {
@@ -267,7 +271,7 @@ impl Backdrop {
     }
 
     pub fn pointer_moved(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if !motion_allowed() {
+        if !motion_allowed() || !window.is_window_active() {
             return;
         }
         self.pointer = Some(position);
@@ -278,7 +282,12 @@ impl Backdrop {
             self.parallax_target = norm * GLOW_PARALLAX_MAX;
         }
         self.note_burst();
-        self.wake(window, cx);
+        // Keep the latest pointer sample; a high-polling mouse must not drive the field clock.
+        if self.ticker.is_some() {
+            self.awake_until = Some(Instant::now() + IDLE);
+        } else {
+            self.wake(window, cx);
+        }
     }
 
     fn push_trail(&mut self, position: Point<Pixels>) {
@@ -315,6 +324,9 @@ impl Backdrop {
 
     /// Clears transient interaction artifacts (pointer, trail, ripples, parallax) when leaving the blank greeting page.
     pub fn reset_ephemeral(&mut self) {
+        self.ticker = None;
+        self.awake_until = None;
+        self.last_tick = None;
         self.pointer = None;
         self.trail = [None; TRAIL_CAP];
         self.ripples = [None; MAX_RIPPLES];
@@ -435,11 +447,11 @@ impl Backdrop {
         let recently_woken = self.woken_at.is_some_and(|at| at.elapsed() < UNSEEN);
         let shown = recently_painted || recently_woken;
         let awake = self.awake_until.is_some_and(|until| Instant::now() < until);
-        tick_rule(motion_allowed(), window.is_window_active(), shown, awake)
+        tick_rule(motion_allowed(), window.is_window_active() && window.is_visible(), shown, awake)
     }
 
     fn ensure_ticking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ticker.is_some() || !tick_rule(motion_allowed(), window.is_window_active(), true, self.awake_until.is_some_and(|until| Instant::now() < until)) {
+        if self.ticker.is_some() || !tick_rule(motion_allowed(), window.is_window_active() && window.is_visible(), true, self.awake_until.is_some_and(|until| Instant::now() < until)) {
             return;
         }
         let now = Instant::now();
@@ -515,6 +527,9 @@ pub(crate) fn glow_breath_at(clock: f64) -> f32 {
 
 impl Render for Backdrop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Visibility or the OS animation preference can settle after the activation callback.
+        // Resume an already awake page without extending its idle deadline on unrelated draws.
+        self.ensure_ticking(window, cx);
         let (family, look) = {
             let theme = cx.theme();
             (theme.mono_font_family.clone(), Look::of(theme))
