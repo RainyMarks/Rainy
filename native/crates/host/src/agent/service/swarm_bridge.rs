@@ -111,8 +111,4 @@ impl Chats for SwarmChats {
             None => ChatState { status: "idle".into(), awaiting_approval: false, user_waiting: false, has_pending: false },
         }
     }
-
-    fn last_reply(&self, id: &str) -> Option<String> {
-        self.0.upgrade().and_then(|agent| agent.live(id)).and_then(|session| session.last_reply())
-    }
 }

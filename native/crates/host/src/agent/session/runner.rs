@@ -19,16 +19,17 @@ use super::super::models::Resolved;
 use super::super::orchestrate::Phase;
 use super::super::retry::{self, AUTO_RETRIES, is_passing_failure};
 use super::super::run::{self, Blocked, Event, Hooks, State};
+use super::super::swarm::TurnEnd;
 use super::super::tools::ToolOutput;
 use super::messaging::settle_steering;
-use super::{Inner, Meta, RunInfo, Session, StartGuard, busy, fallback_title, is_busy, jitter, no_model, request_key, tool_style};
+use super::{Inner, Meta, RunInfo, Session, StartGuard, busy, fallback_title, is_busy, jitter, no_model, request_key, take_queued, tool_style};
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
 use crate::text::now_ms;
 
 impl Session {
     /// Compact the chat now (`/compact`); a message for the user.
-    pub async fn compact_now(&self) -> HostResult<String> {
+    pub async fn compact_now(self: &Arc<Self>) -> HostResult<String> {
         if self.chat().external_backend.is_some() {
             return Err(HostError::invalid(l(
                 "外部 Agent 对话的上下文压缩由外部 CLI 自行处理。",
@@ -53,15 +54,30 @@ impl Session {
         self.publish_state();
         self.services.rpc.emit("sessions.changed", self.summary());
         let result = self.compact(&resolved, "manual", Some(cancel.clone()), None).await;
-        {
+        // A message sent while compacting was queued; it starts now, claimed under the same lock as the status change.
+        let next = {
             let mut inner = self.inner.lock().unwrap();
             inner.compact_cancel = None;
             if inner.status == "compacting" {
                 inner.status = if previous_status == "error" && inner.error.is_some() { "error" } else { "idle" };
             }
-        }
+            let next = if inner.closing || is_busy(&inner) { None } else { take_queued(&mut inner) };
+            if next.is_some() {
+                inner.starting = true;
+            }
+            next
+        };
         self.publish_state();
         self.services.rpc.emit("sessions.changed", self.summary());
+        if let Some(prompts) = next {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let guard = StartGuard::new(&this);
+                if let Err(error) = this.start_run_claimed(prompts, guard).await {
+                    log::warn!("[chat {}] starting the message queued during compaction failed: {error}", this.id);
+                }
+            });
+        }
         let Some(TranscriptEntry::Compaction { tokens_before, .. }) = result? else {
             if cancel.is_cancelled() {
                 return Err(HostError::new("aborted", l("已取消压缩。", "Compaction cancelled.")));
@@ -434,13 +450,17 @@ impl Session {
             inner.stop_after_step = false;
             inner.refused.clear();
             let run = inner.run.take();
+            // Read now: once the next queued turn starts, the transcript's tail is no longer this turn's.
+            let (reply, failure) = run.as_ref().map(|run| turn_outcome(&inner.entries[run.from.min(inner.entries.len())..])).unwrap_or_default();
             let (steering, inner) = (std::mem::take(&mut inner.steering), &mut *inner);
             settle_steering(steering, &mut inner.queue, &mut inner.pending, run.as_ref().is_some_and(|run| run.aborted));
-            run
+            (run, reply, failure)
         };
+        let (run, reply, failure) = run;
         let aborted = run.as_ref().is_some_and(|run| run.aborted);
         // A stopped turn's requests were paid for too: the swarm's budget counts them.
         let turn_usage = run.as_ref().filter(|r| r.requests > 0).map(|r| r.usage.clone());
+        let turn_end = TurnEnd { aborted, usage: turn_usage, reply, failure };
         if let Some(run) = run {
             if run.aborted {
                 self.notice("stopped", l("已停止。", "Stopped.")).await;
@@ -490,15 +510,7 @@ impl Session {
         // before transitioning to `idle`/`error` under the same lock so no concurrent `send()` can be stranded.
         let (next, transitioned) = {
             let mut inner = self.inner.lock().unwrap();
-            let next = if inner.closing {
-                None
-            } else {
-                let next_id = inner.queue.iter().find(|item| inner.pending.contains_key(&item.id)).map(|item| item.id.clone());
-                next_id.and_then(|id| {
-                    inner.queue.retain(|item| item.id != id);
-                    inner.pending.remove(&id)
-                })
-            };
+            let next = if inner.closing { None } else { take_queued(&mut inner) };
             if next.is_some() {
                 inner.starting = true;
                 (next, false)
@@ -513,8 +525,8 @@ impl Session {
         if next.is_some() {
             self.publish_state();
             if self.chat().swarm.is_some() {
-                let (hub, chat, usage) = (self.services.swarm.clone(), self.chat(), turn_usage);
-                tokio::spawn(async move { hub.turn_ended(&chat, aborted, usage.as_ref()).await });
+                let (hub, chat) = (self.services.swarm.clone(), self.chat());
+                tokio::spawn(async move { hub.turn_ended(&chat, turn_end).await });
             }
             return next;
         }
@@ -524,8 +536,8 @@ impl Session {
             self.services.rpc.emit("sessions.changed", self.summary());
         }
         if self.chat().swarm.is_some() {
-            let (hub, chat, usage) = (self.services.swarm.clone(), self.chat(), turn_usage);
-            tokio::spawn(async move { hub.turn_ended(&chat, aborted, usage.as_ref()).await });
+            let (hub, chat) = (self.services.swarm.clone(), self.chat());
+            tokio::spawn(async move { hub.turn_ended(&chat, turn_end).await });
         }
         None
     }
@@ -758,5 +770,47 @@ impl Hooks for RunHooks {
 
     async fn prepare_request(&self, state: &mut State, cancel: &CancellationToken) {
         self.session.prepare_request(&self.resolved, state, cancel).await;
+    }
+}
+
+/// A turn's latest reply text and, when its last request failed, why: what a swarm worker reports for that turn.
+/// `entries` are the turn's own, so an earlier turn's reply is never taken for this one.
+pub(super) fn turn_outcome(entries: &[TranscriptEntry]) -> (String, Option<String>) {
+    let mut replies = entries.iter().rev().filter_map(|entry| if let TranscriptEntry::Assistant { message, .. } = entry { Some(message) } else { None });
+    let Some(last) = replies.next() else { return (String::new(), None) };
+    if last.stop_reason == "error" {
+        let reason = last.error_message.clone().filter(|text| !text.trim().is_empty()).unwrap_or_else(|| l("请求失败", "the request failed"));
+        return (String::new(), Some(reason));
+    }
+    let reply = std::iter::once(last).chain(replies).map(llm::reply_text).find(|text| !text.trim().is_empty()).unwrap_or_default();
+    (reply, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn assistant(text: &str, stop: &str, error: Option<&str>) -> TranscriptEntry {
+        serde_json::from_value(json!({
+            "kind": "assistant",
+            "id": uuid::Uuid::new_v4().to_string(),
+            "message": { "content": [{ "type": "text", "text": text }], "stopReason": stop, "errorMessage": error },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_turn_reports_only_its_own_reply() {
+        // This turn's entries hold a reply that ended with tool calls only: no reply, never an older turn's.
+        assert_eq!(turn_outcome(&[assistant("", "toolUse", None)]), (String::new(), None));
+        // The latest non-empty reply of the turn wins.
+        assert_eq!(turn_outcome(&[assistant("found it", "toolUse", None), assistant("", "stop", None)]).0, "found it");
+        // A turn whose last request failed reports why, even after an earlier reply.
+        let (reply, failure) = turn_outcome(&[assistant("halfway", "toolUse", None), assistant("", "error", Some("429 too many requests"))]);
+        assert!(reply.is_empty());
+        assert_eq!(failure.as_deref(), Some("429 too many requests"));
+        assert_eq!(turn_outcome(&[]), (String::new(), None));
     }
 }

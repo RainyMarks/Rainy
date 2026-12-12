@@ -307,6 +307,13 @@ pub(super) fn is_busy(inner: &Inner) -> bool {
     matches!(inner.status, "running" | "compacting") || inner.starting || inner.run.is_some()
 }
 
+/// Take the oldest queued message batch that still waits to be sent (not one already steered into the run).
+pub(super) fn take_queued(inner: &mut Inner) -> Option<Vec<(Message, Meta)>> {
+    let id = inner.queue.iter().find(|item| inner.pending.contains_key(&item.id)).map(|item| item.id.clone())?;
+    inner.queue.retain(|item| item.id != id);
+    inner.pending.remove(&id)
+}
+
 /// Releases `Inner::starting` automatically if run preparation exits early or is cancelled before spawning.
 pub(super) struct StartGuard<'a> {
     session: &'a Session,
@@ -343,8 +350,8 @@ pub struct Session {
     pub(super) observations: Arc<Observations>,
     /// Commands of this chat that keep running after their tool call.
     pub(super) jobs: Arc<Jobs>,
-    /// Keeps transcript appends in order.
-    pub(super) writer: tokio::sync::Mutex<()>,
+    /// Keeps transcript appends in order and holds the entries a failed write left unsaved; the next write retries them.
+    pub(super) writer: tokio::sync::Mutex<Vec<TranscriptEntry>>,
     pub(super) task: Mutex<Option<JoinHandle<()>>>,
     /// The chat's Claude message thread, continued by its next request within a few minutes.
     pub(super) thread: Arc<llm::thread::Slot>,
@@ -418,7 +425,7 @@ impl Session {
                 services,
                 observations: Arc::default(),
                 jobs,
-                writer: tokio::sync::Mutex::new(()),
+                writer: tokio::sync::Mutex::new(Vec::new()),
                 task: Mutex::new(None),
                 thread: Arc::default(),
                 this: this.clone(),
@@ -666,15 +673,6 @@ impl Session {
             .collect()
     }
 
-    /// The text of the latest reply.
-    pub fn last_reply(&self) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
-        inner.entries.iter().rev().find_map(|entry| match entry {
-            TranscriptEntry::Assistant { message, .. } => Some(llm::reply_text(message)).filter(|text| !text.trim().is_empty()),
-            _ => None,
-        })
-    }
-
     /// The run status, whether a call waits for approval, and whether the user wrote while it runs.
     pub fn swarm_state(&self) -> super::swarm::ChatState {
         let inner = self.inner.lock().unwrap();
@@ -826,6 +824,7 @@ impl Session {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.jobs.close().await;
+        self.write_unsaved(&mut *self.writer.lock().await).await;
         if self.chat().external_backend.is_some() {
             self.services.external.close_session(&self.id).await;
         }
@@ -837,12 +836,39 @@ impl Session {
     // ── persistence and events ──
 
     pub(super) async fn append(&self, entry: TranscriptEntry) {
-        let _writer = self.writer.lock().await;
+        let mut unsaved = self.writer.lock().await;
         self.inner.lock().unwrap().entries.push(entry.clone());
-        if let Err(error) = self.services.store.append(&self.id, std::slice::from_ref(&entry)).await {
-            log::error!("[chat {}] saving an entry failed: {error}", self.id);
-        }
         self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": entry }));
+        unsaved.push(entry);
+        self.write_unsaved(&mut unsaved).await;
+    }
+
+    /// Write the entries not on disk yet, oldest first. The first failure says so in the chat (shown, not saved), so a
+    /// person knows this part may be missing after a restart; the next write that gets through says it caught up.
+    async fn write_unsaved(&self, unsaved: &mut Vec<TranscriptEntry>) {
+        if unsaved.is_empty() {
+            return;
+        }
+        let failed_before = unsaved.len() > 1;
+        let (level, text) = match self.services.store.append(&self.id, unsaved).await {
+            Ok(()) => {
+                let count = std::mem::take(unsaved).len();
+                if !failed_before {
+                    return;
+                }
+                ("info", l(&format!("聊天记录已恢复保存，之前没写进去的 {count} 条已补存。"), &format!("Saving the chat works again; the {count} entries that were not saved before are now saved.")))
+            }
+            Err(error) => {
+                log::error!("[chat {}] saving {} entries failed: {error}", self.id, unsaved.len());
+                if failed_before {
+                    return;
+                }
+                ("error", l(&format!("聊天记录没能保存（{error}）。对话照常进行，Rainy 会在下一条消息时重试；在那之前退出，这部分可能丢失。"), &format!("The chat could not be saved ({error}). It goes on as usual and Rainy retries with the next entry; quitting before that may lose this part.")))
+            }
+        };
+        let notice = TranscriptEntry::Notice { id: uuid::Uuid::new_v4().to_string(), ts: now_ms() as f64, level: level.into(), text, code: Some("save-failed".into()) };
+        self.inner.lock().unwrap().entries.push(notice.clone());
+        self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": notice }));
     }
 
     pub(super) async fn notice(&self, code: &str, text: String) {
@@ -1204,6 +1230,42 @@ mod tests {
         assert!(inner.starting, "finish_run should hand off under starting reservation");
         assert!(inner.queue.is_empty());
         assert!(inner.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_transcript_write_is_told_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = test_services(dir.path());
+        let chat = services
+            .store
+            .create(super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session = Session::open(services.clone(), &chat.id).await.unwrap();
+        // A folder where the chat's file belongs makes every write fail.
+        let path = services.store.chat_path(&chat.id);
+        let aside = path.with_extension("aside");
+        let existed = path.exists();
+        if existed {
+            std::fs::rename(&path, &aside).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        session.notice("first", "first entry".into()).await;
+        session.notice("second", "second entry".into()).await;
+        let codes = |session: &Session| session.inner.lock().unwrap().entries.iter().filter_map(|entry| if let TranscriptEntry::Notice { code, level, .. } = entry { Some(format!("{}:{level}", code.clone().unwrap_or_default())) } else { None }).collect::<Vec<_>>();
+        // Told once, not for every entry that fails after it.
+        assert_eq!(codes(&session), ["first:info", "save-failed:error", "second:info"]);
+
+        std::fs::remove_dir(&path).unwrap();
+        if existed {
+            std::fs::rename(&aside, &path).unwrap();
+        }
+        session.notice("third", "third entry".into()).await;
+        assert_eq!(codes(&session).last().map(String::as_str), Some("save-failed:info"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        for text in ["first entry", "second entry", "third entry"] {
+            assert_eq!(saved.matches(text).count(), 1, "{text} is saved once");
+        }
+        assert!(!saved.contains("save-failed"), "the notices about saving are not saved");
     }
 
     #[tokio::test]

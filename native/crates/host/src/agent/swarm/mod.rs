@@ -101,8 +101,18 @@ pub trait Chats: Send + Sync {
     fn retire(&self, id: String, discard: bool) -> BoxFuture<'static, HostResult<()>>;
     fn abort(&self, id: &str);
     fn state(&self, id: &str) -> ChatState;
-    /// The text of the chat's latest reply.
-    fn last_reply(&self, id: &str) -> Option<String>;
+}
+
+/// How a swarm chat's turn ended, read from that turn's own entries when it finished.
+#[derive(Clone, Debug, Default)]
+pub struct TurnEnd {
+    pub aborted: bool,
+    /// What the turn's requests used; `None` when it made none.
+    pub usage: Option<UsageSummary>,
+    /// The turn's latest reply text (empty when it gave none).
+    pub reply: String,
+    /// Why the turn's last request failed.
+    pub failure: Option<String>,
 }
 
 /// Per-swarm circuit breaker tracking worker turns, tokens and reported cost.

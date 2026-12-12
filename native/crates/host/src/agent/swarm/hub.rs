@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use rainy_protocol::chat::UsageSummary;
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::{BudgetGuard, COORDINATOR, Chats, MAX_WORKERS, Member, Post, REPORT_CHARS, STARTING_GRACE, digest, excerpt, invalid, recipients, valid_name};
+use super::{BudgetGuard, COORDINATOR, Chats, MAX_WORKERS, Member, Post, REPORT_CHARS, STARTING_GRACE, TurnEnd, digest, excerpt, invalid, recipients, valid_name};
 use crate::agent::store::{ChatStore, StoredChat};
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
@@ -60,6 +59,9 @@ pub struct Hub {
     reserving: Mutex<HashMap<String, HashSet<String>>>,
     /// Workers recently spawned or delivered a message; prevents `swarm_wait` from exiting during async startup.
     starting: Mutex<HashMap<String, Instant>>,
+    /// Coordinators the user stopped (or whose turn was stopped): posts wait in the inbox instead of starting a turn,
+    /// until the user writes to the coordinator again or one of its turns ends normally.
+    halted: Mutex<HashSet<String>>,
     writing: Mutex<()>,
 }
 
@@ -74,6 +76,7 @@ impl Hub {
             guards: Mutex::default(),
             reserving: Mutex::default(),
             starting: Mutex::default(),
+            halted: Mutex::default(),
             writing: Mutex::default(),
         })
     }
@@ -145,8 +148,10 @@ impl Hub {
     }
 
     /// Reset the circuit breaker when the user explicitly sends a new turn to the coordinator.
+    /// The user's message also lifts a stop, so posts that waited reach the coordinator after this turn.
     pub fn reset_budget(&self, coordinator: &str) {
         self.guards.lock().unwrap().remove(coordinator);
+        self.halted.lock().unwrap().remove(coordinator);
     }
 
     /// Current circuit-breaker reason if tripped.
@@ -159,6 +164,7 @@ impl Hub {
         self.stop(coordinator);
         self.inboxes.lock().unwrap().remove(coordinator);
         self.guards.lock().unwrap().remove(coordinator);
+        self.halted.lock().unwrap().remove(coordinator);
         self.reserving.lock().unwrap().remove(coordinator);
         let _writing = self.writing.lock().unwrap();
         let _ = std::fs::remove_file(self.path(coordinator));
@@ -341,8 +347,11 @@ impl Hub {
         }
     }
 
-    /// Give an idle coordinator the posts it has not seen, as one message.
+    /// Give an idle coordinator the posts it has not seen, as one message; a stopped one keeps them until it runs again.
     async fn hand_over(&self, coordinator: &str) {
+        if self.halted.lock().unwrap().contains(coordinator) {
+            return;
+        }
         let Ok(chats) = self.chats() else { return };
         let state = chats.state(coordinator);
         if (state.status != "idle" && state.status != "error") || state.awaiting_approval {
@@ -377,8 +386,10 @@ impl Hub {
     /// A turn of a swarm chat ended: a worker's reply goes to the coordinator; a coordinator gets what came meanwhile.
     /// Every turn's usage counts toward the swarm's budget, the coordinator's own and stopped or removed workers'
     /// included. A worker's turn counts as a worker turn whether it finished or was stopped; only a finished one is
-    /// reported.
-    pub async fn turn_ended(&self, chat: &StoredChat, aborted: bool, usage: Option<&UsageSummary>) {
+    /// reported, with this turn's reply or why it failed. A stopped coordinator is not woken by posts.
+    pub async fn turn_ended(&self, chat: &StoredChat, end: TurnEnd) {
+        let TurnEnd { aborted, usage, reply, failure } = end;
+        let usage = usage.as_ref();
         let Some(link) = &chat.swarm else { return };
         self.clear_starting(&chat.id);
         let coordinator = link.coordinator == chat.id;
@@ -388,10 +399,21 @@ impl Hub {
             if coordinator { guard.record_usage(usage) } else { guard.record_turn(usage) }
         };
         if coordinator {
-            self.hand_over(&chat.id).await;
+            if aborted {
+                self.halted.lock().unwrap().insert(chat.id.clone());
+            } else {
+                self.halted.lock().unwrap().remove(&chat.id);
+                self.hand_over(&chat.id).await;
+            }
         } else if !aborted && !chat.archived {
-            let reply = self.chats().ok().and_then(|chats| chats.last_reply(&chat.id)).unwrap_or_default();
-            let text = if reply.trim().is_empty() { l("（这一轮结束了，没有回复）", "(finished its turn without a reply)") } else { excerpt(reply.trim(), REPORT_CHARS) };
+            let text = match failure {
+                Some(failure) => {
+                    let failure = excerpt(failure.trim(), REPORT_CHARS);
+                    l(&format!("（这一轮失败了：{failure}）"), &format!("(its turn failed: {failure})"))
+                }
+                None if reply.trim().is_empty() => l("（这一轮结束了，没有回复）", "(finished its turn without a reply)"),
+                None => excerpt(reply.trim(), REPORT_CHARS),
+            };
             if let Err(error) = self.post(&link.coordinator, &link.name, &[COORDINATOR.to_owned()], &text, true).await {
                 log::warn!("[swarm {}] reporting @{} failed: {}", link.coordinator, link.name, error.message);
             }
@@ -492,8 +514,9 @@ impl Hub {
         self.chats()?.retire(chat.id, discard).await
     }
 
-    /// Stop every running chat of the swarm (coordinator and workers).
+    /// Stop every running chat of the swarm (coordinator and workers); posts no longer wake the coordinator.
     pub fn stop(&self, coordinator: &str) {
+        self.halted.lock().unwrap().insert(coordinator.to_owned());
         let Ok(chats) = self.chats() else { return };
         chats.abort(coordinator);
         self.stop_workers(coordinator);
@@ -521,9 +544,38 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use rainy_protocol::chat::SwarmLink;
+    use futures::future::BoxFuture;
+    use rainy_protocol::chat::{SwarmLink, UsageSummary};
 
+    use super::super::ChatState;
     use super::*;
+
+    /// Chats that are always idle and only record what was delivered to whom.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(String, String)>>);
+
+    impl Chats for Recorder {
+        fn create_worker(&self, _: String, _: String, _: String, _: Option<ModelSelection>, _: bool) -> BoxFuture<'static, HostResult<String>> {
+            Box::pin(async { Err(invalid("no", "no")) })
+        }
+        fn deliver(&self, id: String, text: String) -> BoxFuture<'static, HostResult<()>> {
+            self.0.lock().unwrap().push((id, text));
+            Box::pin(async { Ok(()) })
+        }
+        fn resolve_model(&self, _: &str) -> HostResult<ModelSelection> {
+            Err(invalid("no", "no"))
+        }
+        fn land(&self, _: String) -> BoxFuture<'static, HostResult<usize>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn retire(&self, _: String, _: bool) -> BoxFuture<'static, HostResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn abort(&self, _: &str) {}
+        fn state(&self, _: &str) -> ChatState {
+            ChatState { status: "idle".into(), awaiting_approval: false, user_waiting: false, has_pending: false }
+        }
+    }
 
     fn chat(id: &str, coordinator: &str, name: &str, archived: bool) -> StoredChat {
         StoredChat {
@@ -558,8 +610,9 @@ mod tests {
         let usage = UsageSummary { input: 300.0, output: 100.0, ..UsageSummary::default() };
 
         // A worker stopped mid-turn, then one removed from the swarm: neither is reported, both are paid for.
-        hub.turn_ended(&chat("w1", "c", "w1", false), true, Some(&usage)).await;
-        hub.turn_ended(&chat("w2", "c", "w2", true), true, Some(&usage)).await;
+        let stopped = TurnEnd { aborted: true, usage: Some(usage.clone()), ..TurnEnd::default() };
+        hub.turn_ended(&chat("w1", "c", "w1", false), stopped.clone()).await;
+        hub.turn_ended(&chat("w2", "c", "w2", true), stopped).await;
         {
             let guards = hub.guards.lock().unwrap();
             let guard = &guards["c"];
@@ -569,7 +622,7 @@ mod tests {
         assert!(hub.posts("c").is_empty());
 
         // The coordinator's own turn adds tokens but no worker turn, and here trips the breaker.
-        hub.turn_ended(&chat("c", "c", COORDINATOR, false), false, Some(&usage)).await;
+        hub.turn_ended(&chat("c", "c", COORDINATOR, false), TurnEnd { usage: Some(usage), ..TurnEnd::default() }).await;
         let guards = hub.guards.lock().unwrap();
         let guard = &guards["c"];
         assert_eq!((guard.turns, guard.tokens), (2, 1200));
@@ -578,5 +631,52 @@ mod tests {
         let posts = hub.posts("c");
         assert_eq!(posts.len(), 1);
         assert!(posts[0].auto && posts[0].from == COORDINATOR);
+    }
+
+    fn reply(text: &str) -> TurnEnd {
+        TurnEnd { reply: text.into(), ..TurnEnd::default() }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_coordinator_is_not_woken_until_the_user_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::load(dir.path().join("chats")).unwrap();
+        let hub = Hub::new(dir.path().join("swarms"), store, Arc::new(RpcHub::default()));
+        let recorder = Arc::new(Recorder::default());
+        let chats: Arc<dyn Chats> = recorder.clone();
+        hub.set_chats(Arc::downgrade(&chats));
+        let worker = chat("w1", "c", "w1", false);
+
+        // An idle coordinator is woken by a worker's report.
+        hub.turn_ended(&worker, reply("first result")).await;
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+
+        // After "stop all", a report that still comes in waits, and so does one after the coordinator's stopped turn.
+        hub.stop("c");
+        hub.turn_ended(&worker, reply("late result")).await;
+        hub.turn_ended(&chat("c", "c", COORDINATOR, false), TurnEnd { aborted: true, ..TurnEnd::default() }).await;
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        assert_eq!(hub.inboxes.lock().unwrap()["c"].unseen.len(), 1);
+
+        // The user's next message lifts the stop; when that turn ends the waiting report is handed over.
+        hub.reset_budget("c");
+        hub.turn_ended(&chat("c", "c", COORDINATOR, false), TurnEnd::default()).await;
+        let delivered = recorder.0.lock().unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered[1].1.contains("late result"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_reports_its_failure_not_an_older_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::load(dir.path().join("chats")).unwrap();
+        let hub = Hub::new(dir.path().join("swarms"), store, Arc::new(RpcHub::default()));
+        let worker = chat("w1", "c", "w1", false);
+        hub.turn_ended(&worker, TurnEnd { failure: Some("429 rate limited".into()), ..TurnEnd::default() }).await;
+        hub.turn_ended(&worker, TurnEnd::default()).await;
+        let posts = hub.posts("c");
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0].text.contains("429 rate limited") && posts[0].from == "w1");
+        assert!(!posts[1].text.contains("429"));
     }
 }
