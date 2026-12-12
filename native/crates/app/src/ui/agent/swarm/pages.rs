@@ -131,7 +131,7 @@ impl SwarmView {
         let lead_state = crew.mates.iter().find(|mate| mate.lead).map(|mate| mate.state).unwrap_or(State::Idle);
         let members: Vec<&Mate> = crew.members().collect();
         let (working, waiting, done) = crew.counts();
-        let posts = crew.notes.len() + crew.older;
+        let posts = crew.notes.len();
         let headline = if crew.live() && members.is_empty() && posts == 0 {
             "agent.swarmHeadStarting"
         } else if crew.live() {
@@ -247,8 +247,10 @@ impl SwarmView {
                 .into_any_element();
         }
         let query = Self::query(&self.board_search, cx);
+        // The whole board is searched; the latest matches (or posts) are drawn.
         let shown: Vec<&Note> = crew.notes.iter().filter(|note| matches(&note.text, &query) || matches(&note.from, &query) || note.to.iter().any(|to| matches(to, &query))).collect();
-        let rows: Vec<AnyElement> = shown.iter().map(|note| self.render_note(crew, note, None, cx)).collect();
+        let older = shown.len().saturating_sub(super::crew::POSTS_SHOWN);
+        let rows: Vec<AnyElement> = shown[older..].iter().map(|note| self.render_note(crew, note, None, cx)).collect();
         let body = if rows.is_empty() {
             div().p_4().text_sm().text_color(muted).child(tr(cx, "agent.swarmNoMatch")).into_any_element()
         } else {
@@ -258,7 +260,7 @@ impl SwarmView {
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .pb_2()
-                .when(crew.older > 0 && query.is_empty(), |this| this.child(div().px_3().pt_2().text_xs().text_color(muted).child(format!("… +{}", crew.older))))
+                .when(older > 0, |this| this.child(div().px_3().pt_2().text_xs().text_color(muted).child(format!("… +{older}"))))
                 .children(rows)
                 .into_any_element()
         };

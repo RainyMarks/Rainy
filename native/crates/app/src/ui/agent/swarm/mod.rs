@@ -411,7 +411,7 @@ impl SwarmView {
             .gap_4()
             .overflow_x_hidden()
             .child(tab("swarm-tab-overview", Tab::Overview, tr(cx, "agent.swarmOverview"), None, cx))
-            .child(tab("swarm-tab-board", Tab::Board, tr(cx, "agent.swarmBoard"), Some(crew.notes.len() + crew.older), cx))
+            .child(tab("swarm-tab-board", Tab::Board, tr(cx, "agent.swarmBoard"), Some(crew.notes.len()), cx))
             .child(tab("swarm-tab-members", Tab::Members, tr(cx, "agent.swarmMembersLabel"), Some(members), cx))
             .child(tab("swarm-tab-graph", Tab::Graph, tr(cx, "agent.swarmGraph"), None, cx));
         v_flex()

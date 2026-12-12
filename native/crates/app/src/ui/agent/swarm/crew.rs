@@ -8,7 +8,7 @@ use rainy_protocol::{ExternalTeam, SessionSummary, TeamPost};
 
 use crate::ui::optics::pet::{Look, Mood};
 
-/// Posts of a board drawn at most; older ones stay in the store.
+/// Posts of a board drawn at most (the latest, or the latest that match a search); every post is searched.
 pub const POSTS_SHOWN: usize = 150;
 
 /// What a member does now, for its eyes, its label and the group it is listed in.
@@ -143,9 +143,8 @@ pub struct Crew {
     pub goal: Option<String>,
     /// The coordinator first.
     pub mates: Vec<Mate>,
-    /// The newest posts, oldest first, and how many older ones are not shown.
+    /// Every post of the board, oldest first; the board draws the latest [`POSTS_SHOWN`].
     pub notes: Vec<Note>,
-    pub older: usize,
     pub groups: Vec<Group>,
     /// An external agent's team, which the pane only shows.
     pub external: bool,
@@ -277,13 +276,12 @@ pub fn of_swarm(coordinator: &str, summaries: &[SessionSummary], posts: &[Post],
         .filter(|(_, mate)| !mate.lead)
         .map(|(index, mate)| Group { title: mate.now.clone().unwrap_or_else(|| mate.name.clone()), mates: vec![index] })
         .collect();
-    let skip = posts.len().saturating_sub(POSTS_SHOWN);
-    let notes = posts[skip..]
+    let notes = posts
         .iter()
         .enumerate()
-        .map(|(index, post)| Note { key: (skip + index + 1) as u64, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: clock(post.ts), auto: post.auto })
+        .map(|(index, post)| Note { key: (index + 1) as u64, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: clock(post.ts), auto: post.auto })
         .collect();
-    Crew { title, goal: None, mates, notes, older: skip, groups, external: false, stop: Some(coordinator.to_owned()) }
+    Crew { title, goal: None, mates, notes, groups, external: false, stop: Some(coordinator.to_owned()) }
 }
 
 /// The message key of an external member's kind.
@@ -375,8 +373,7 @@ pub fn of_team(team: &ExternalTeam, running: bool, lead_name: &str, fallback_tit
     } else if !loose.is_empty() {
         groups.push(Group { title: others.to_owned(), mates: loose });
     }
-    let skip = team.posts.len().saturating_sub(POSTS_SHOWN);
-    let notes = team.posts[skip..]
+    let notes = team.posts
         .iter()
         .map(|post| Note { key: post.seq, from: post.from.clone(), to: post.to.clone(), text: post.text.clone(), time: post_time(post), auto: false })
         .collect();
@@ -385,7 +382,6 @@ pub fn of_team(team: &ExternalTeam, running: bool, lead_name: &str, fallback_tit
         goal: team.goal.clone(),
         mates,
         notes,
-        older: skip,
         groups,
         external: true,
         stop: None,
