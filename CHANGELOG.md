@@ -4,6 +4,13 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.1.0 · 2026-12-12
+
+- **Scroll through the whole swarm board.** In 5.0.19 the board displayed up to 150 posts or matches. It now draws rows as you scroll, preserves your place when new reports arrive and resets filters when you switch teams.
+- **Open long chats a page at a time.** Scroll up to load older messages. Reconnects can resume from the last entry, and streaming text updates the last block as it grows. Tool images and full diffs load when you expand a card and bring it into view.
+- **Smoother interaction and less background work.** The sidebar reuses the project and worker order. Search, relations and tunnels load on first use. Home effects speed up during interaction and stop at rest. Background windows pause unnecessary refreshes while jobs keep running.
+- **About 10 MB for the first WSL or SSH transfer.** Chat and terminals need only the application layer. For completion, formatting and debugging, install the extra 27 MB under **Settings → Tools → Linux development tools** without reconnecting.
+
 ## 5.0.19 · 2026-12-12
 
 - **DOMPurify 3.5.0**: the rich Markdown editor and mermaid diagrams filter HTML with this library. 3.4.18 has a high advisory (GHSA-hrxw-jjj6-2g2j): with the `SAFE_FOR_TEMPLATES` option on, nested tags could reassemble template expressions when parsed again. Neither library turns that option on, so earlier versions were not affected; this update follows the fixed version. The behaviour changes in 3.5.0 (custom elements, DOM node input, `IN_PLACE`, sanitizing again from a hook) touch nothing either library uses.
