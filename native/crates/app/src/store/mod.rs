@@ -56,7 +56,10 @@ pub struct ChatModel {
     /// Bumped each time a load replaces `view`, so views can tell a new snapshot from an update of the old one.
     pub loaded: u64,
     pub(super) load: u64,
-    /// Real-time events received while `view` is still `None` (initial `sessions.get` in flight), replayed on arrival.
+    /// A `sessions.get` is under way; its snapshot may predate events that arrive meanwhile.
+    pub(super) fetching: bool,
+    /// Real-time events received while a `sessions.get` is in flight, replayed onto the snapshot it brings (they are
+    /// also applied at once when a view is shown, so a reload never loses what arrived during it).
     pending_events: Vec<PendingChatEvent>,
 }
 

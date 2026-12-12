@@ -17,7 +17,8 @@ const MAX_PENDING_EVENTS: usize = 512;
 /// Maximum number of inactive chats kept loaded in memory simultaneously.
 const MAX_CACHED_CHATS: usize = 24;
 
-/// A live Host event that arrived for a chat whose initial snapshot has not returned yet.
+/// A live Host event that arrived for a chat whose snapshot has not returned yet.
+#[derive(Clone)]
 pub(super) enum PendingChatEvent {
     Entry(SessionEntryEvent),
     Stream(StreamUpdate),
@@ -171,19 +172,21 @@ impl Store {
         })
     }
 
-    /// Apply a live Host event to a loaded chat, or buffer it while initial `sessions.get` is still in flight.
+    /// Apply a live Host event to a loaded chat, and keep it while a `sessions.get` is in flight so the snapshot that
+    /// replaces the view gets it too.
     pub(super) fn deliver_chat_event(&mut self, id: &str, event: PendingChatEvent, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.get(id) else { return };
         chat.update(cx, |chat, cx| {
-            if let Some(view) = chat.view.as_mut() {
-                if event.apply(view) {
-                    cx.notify();
-                }
-            } else {
+            if chat.fetching || chat.view.is_none() {
                 if chat.pending_events.len() >= MAX_PENDING_EVENTS {
                     chat.pending_events.remove(0);
                 }
-                chat.pending_events.push(event);
+                chat.pending_events.push(event.clone());
+            }
+            if let Some(view) = chat.view.as_mut()
+                && event.apply(view)
+            {
+                cx.notify();
             }
         });
     }
@@ -233,6 +236,7 @@ impl Store {
             loading_whole: false,
             loaded: 0,
             load: 0,
+            fetching: false,
             pending_events: Vec::new(),
         });
         self.chats.insert(id.to_owned(), chat.clone());
@@ -247,6 +251,7 @@ impl Store {
         let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else { return };
         let (load, whole) = chat.update(cx, |chat, cx| {
             chat.load += 1;
+            chat.fetching = true;
             chat.whole |= whole;
             chat.loading_whole = chat.whole;
             cx.notify();
@@ -264,6 +269,7 @@ impl Store {
                 if chat.load != load {
                     return;
                 }
+                chat.fetching = false;
                 chat.loading_whole = false;
                 match result {
                     Ok(snapshot) => {
