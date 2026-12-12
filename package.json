@@ -1,7 +1,7 @@
 {
   "name": "rainy-agent",
   "productName": "Rainy",
-  "version": "5.0.18",
+  "version": "5.0.19",
   "private": true,
   "type": "module",
   "description": "Rainy: the viewer page and release scripts beside the native app in native/",
@@ -39,7 +39,7 @@
     "rehype-katex": "7.0.1",
     "remark-gfm": "4.0.1",
     "remark-math": "6.0.0",
-    "tar": "7.5.22",
+    "tar": "8.0.2",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vite": "6.4.6",
