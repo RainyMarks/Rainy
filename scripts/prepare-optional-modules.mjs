@@ -1,5 +1,5 @@
 /** Describe the components that the carrier downloads on demand and split newly built archives into release pieces. */
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import * as tar from 'tar'
@@ -18,6 +18,32 @@ async function unpackedBytes(archive) {
     if (entry.type === 'File') total += entry.size
   } })
   return total
+}
+
+/**
+ * Every directory and file under `entries`, in the order the archive holds them, which is tar 7's: breadth first (the
+ * entries as given, then each folder's contents queued behind everything already listed), siblings compared by their
+ * upper-case names (the order NTFS lists a folder in). tar 8 walks folders in another order, and a reordered archive
+ * has another digest, which makes everyone who installed the module download it again.
+ * @param {string} cwd Folder the entries are relative to.
+ * @param {string[]} entries Top-level entries, kept in this order.
+ * @returns {Promise<string[]>} Paths to pass to tar with `noDirRecurse`.
+ */
+async function archiveOrder(cwd, entries) {
+  const paths = [...entries]
+  const upper = name => name.toUpperCase()
+  for (let next = 0; next < paths.length; next += 1) {
+    const path = paths[next]
+    if (!(await lstat(join(cwd, path))).isDirectory()) continue
+    const names = (await readdir(join(cwd, path))).sort((a, b) => upper(a) < upper(b) ? -1 : upper(a) > upper(b) ? 1 : 0)
+    paths.push(...names.map(name => `${path}/${name}`))
+  }
+  return paths
+}
+
+/** Write a gzipped tar of `entries` in `archiveOrder`, with no owner names and a fixed time, so a rebuild matches. */
+async function packTar(cwd, file, entries, gzip = true) {
+  await tar.c({ cwd, file, gzip, portable: true, mtime: new Date(0), noDirRecurse: true }, await archiveOrder(cwd, entries))
 }
 
 /**
@@ -40,12 +66,12 @@ export async function prepareOptionalModules(options) {
     const licenses = (await readdir(join(tools, 'licenses'))).sort()
     const pythonLicenses = licenses.filter(name => /^(ruff|ty)-/u.test(name)).map(name => `licenses/${name}`)
     const webLicenses = licenses.filter(name => !/^(ruff|ty)-/u.test(name)).map(name => `licenses/${name}`)
-    const toolArchive = (name, entries) => tar.c({ cwd: tools, file: join(scratch, name), gzip: true, portable: true, mtime: new Date(0) }, entries)
+    const toolArchive = (name, entries) => packTar(tools, join(scratch, name), entries)
     await toolArchive('ide-python.tar.gz', ['bin', 'python', ...pythonLicenses, 'manifest.json'])
     await toolArchive('ide-web.tar.gz', ['typescript', 'js-debug', ...webLicenses, 'manifest.json'])
     const php = join(app, 'runtime/component-stage/windows-basic/php')
     const names = (await readdir(php)).filter(name => name !== 'dev').sort()
-    await tar.c({ cwd: php, file: join(scratch, 'php.tar.gz'), gzip: true, portable: true, mtime: new Date(0) }, names)
+    await packTar(php, join(scratch, 'php.tar.gz'), names)
     // autosci, the research pipeline: the package, its example task and documents, without its tests and without what
     // local runs leave behind. Its version is this release's.
     const autosci = join(scratch, 'autosci-stage')
@@ -58,11 +84,10 @@ export async function prepareOptionalModules(options) {
     const initText = await readFile(init, 'utf8')
     if (!/^__version__ = "dev"$/mu.test(initText)) throw new Error('autosci/__init__.py does not hold __version__ = "dev"')
     await writeFile(init, initText.replace(/^__version__ = "dev"$/mu, `__version__ = "${options.releaseVersion}"`))
-    await tar.c({ cwd: autosci, file: join(scratch, 'autosci.tar.gz'), gzip: true, portable: true, mtime: new Date(0) }, autosciEntries)
+    await packTar(autosci, join(scratch, 'autosci.tar.gz'), autosciEntries)
     // The .deb files are compressed already; the archive only bundles them with their manifest.
     const devPackages = join(app, 'resources/ide/system-packages')
-    await tar.c({ cwd: devPackages, file: join(scratch, 'linux-dev-packages.tar.gz'), gzip: { level: 1 }, portable: true, mtime: new Date(0) },
-      (await readdir(devPackages)).sort())
+    await packTar(devPackages, join(scratch, 'linux-dev-packages.tar.gz'), (await readdir(devPackages)).sort(), { level: 1 })
     const linuxRuntime = join(app, 'runtime/linux-runtime.tar.xz')
     const linuxMetadata = JSON.parse(await readFile(join(app, 'runtime/linux-runtime.json'), 'utf8'))
     const linux = await digest(linuxRuntime)
