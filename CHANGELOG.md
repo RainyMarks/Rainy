@@ -4,6 +4,16 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.18 · 2026-12-12
+
+- **Fixed: a swarm started again after "Stop all"**: reports that members hand in while the coordinator is busy wait in a queue. After "Stop all", those queued reports (and any that arrived after the stop) used to wake the coordinator at once, so it kept calling the model and spending tokens. A stopped swarm is no longer woken by reports; they stay on the board and in the coordinator's inbox and reach it with your next message to it.
+- **Fixed: a member could hand in an earlier turn's result**: when a member's request failed, or its turn ended without text, its answer from an earlier turn used to be passed to the coordinator as this turn's result. Now only this turn's own answer is handed in; a failed turn reports why, and a turn without text says so.
+- **Fixed: renaming a file or folder lost unsaved edits**: renaming used to close the affected tabs and reopen only the renamed file from disk, so unsaved edits were gone and other open files in a renamed folder did not come back. Tabs now follow the new path in place and keep their unsaved text, still marked unsaved. "Save and close" no longer closes the tab when you typed more while the save was on its way.
+- **Fixed: a failed chat save went unnoticed**: a failed write used to be noted only in the log while the chat looked fine, and part of the conversation was missing after a restart. Entries that could not be written are now kept and written with the next message and when the chat closes; the first failure shows a red line in the chat, and another line says when saving works again.
+- **Fixed: a message sent during `/compact` stayed queued**: a message sent while compacting by hand was queued and never sent once compaction finished. It is now sent as soon as compaction ends.
+- **Fixed: loading a whole chat could overwrite new messages**: while a long chat loaded in full ("Load earlier messages", or a reload after reconnecting), messages that arrived during the load could be overwritten by the snapshot that came after them. They are now applied again once the snapshot arrives.
+- **The swarm board searches every post**: the board kept only its latest 150 posts, so a search missed older ones. Search now covers the whole history; the board shows the latest 150 posts (or the latest 150 matches).
+
 ## 5.0.17 · 2026-12-11
 
 - **Fixed: swarm reports showed up as your own messages**: members' reports and board posts used to be saved in the coordinator's chat as user messages, so a large `[Swarm board]` block appeared in the chat as if you had written it. They are now saved as swarm context and fold into one "Swarm · board updates received: N" row; opening it shows each post's author and text, without repeating the member list. When a board update wakes the coordinator, the previous answer, its usage and its fork point stay on their own row. These updates no longer appear in the queue above the composer, no longer trigger automatic change acceptance, and memory no longer treats them as something you said. Chats saved by earlier versions display the same way when opened; their files are not rewritten.
