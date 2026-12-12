@@ -250,7 +250,8 @@ impl Ide {
                             let servers = crate::store::language::LanguageServers::global(cx);
                             servers.update(cx, |servers, _| servers.saved(&key));
                         }
-                        if this.closing.remove(&key) && shown {
+                        // Text typed while the save was on its way keeps the tab open instead of closing with it.
+                        if this.closing.remove(&key) && shown && !this.is_dirty(&key) {
                             this.close(&key, cx);
                         }
                         cx.notify();
@@ -474,17 +475,84 @@ impl Ide {
             None => name.trim().to_owned(),
         };
         let renamed = child_key(&parent_key(&key), name.trim());
-        let was_open = self.tabs.contains(&key);
         let old = key.clone();
         self.file_operation("files.rename", &key, json!({ "destination": destination, "expectedVersion": entry.version }), move |this, _, window, cx| {
-            let gone: Vec<String> = this.tabs.iter().filter(|tab| **tab == old || tab.starts_with(&format!("{old}/"))).cloned().collect();
-            for tab in gone {
-                this.close(&tab, cx);
-            }
-            if was_open {
-                this.open(renamed, true, window, cx);
-            }
+            this.moved(&old, &renamed, window, cx);
         }, window, cx);
+    }
+
+    /// A file or folder was renamed: its tabs, and those of files inside it, follow it in place. Unsaved edits are
+    /// carried over as recovered text, so the tab opens at the new path still unsaved and nothing typed is lost.
+    pub(super) fn moved(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let inside = format!("{old}/");
+        let moves: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| if tab == old { Some(new.to_owned()) } else { tab.strip_prefix(&inside).map(|rest| format!("{new}/{rest}")) }.map(|to| (tab.clone(), to)))
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        let servers = crate::store::language::LanguageServers::global(cx);
+        let mut reopen = Vec::new();
+        let mut active_moved = false;
+        for (from, to) in moves {
+            // A comparison of the old path has nothing to show at the new one.
+            if self.diff_tabs.contains(&from) {
+                self.close(&from, cx);
+                continue;
+            }
+            let carried = match self.files.get(&from) {
+                Some(file) if file.dirty => file.editor.as_ref().map(|editor| {
+                    let mut buffer = Self::stored(&to);
+                    buffer["content"] = json!(editor.read(cx).text().to_string());
+                    // Only a file that already differed on disk keeps its base, so the new tab shows that conflict too.
+                    if file.conflict {
+                        buffer["baseVersion"] = json!(file.document.version);
+                    }
+                    buffer["bom"] = json!(file.document.bom);
+                    buffer["eol"] = json!(file.document.eol);
+                    buffer
+                }),
+                Some(_) => None,
+                // Recovered text not applied yet moves with its tab.
+                None => self.recovery.remove(&from).map(|mut buffer| {
+                    if let (Some(buffer), Value::Object(place)) = (buffer.as_object_mut(), Self::stored(&to)) {
+                        buffer.remove("rootId");
+                        buffer.extend(place);
+                    }
+                    buffer
+                }),
+            };
+            if let Some(buffer) = carried {
+                self.recovery.insert(to.clone(), buffer);
+            }
+            if self.files.remove(&from).is_some() {
+                servers.update(cx, |servers, cx| servers.detach(&from, cx));
+            }
+            self.reads.remove(&from);
+            self.closing.remove(&from);
+            if let Some(view) = self.views.remove(&from) {
+                self.views.insert(to.clone(), view);
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| **tab == from) {
+                tab.clone_from(&to);
+            }
+            let active = self.active.as_deref() == Some(from.as_str());
+            if active {
+                self.active = Some(to.clone());
+                active_moved = true;
+            }
+            reopen.push((to, active));
+        }
+        for (key, active) in reopen {
+            self.open_task(key, active, window, cx).detach();
+        }
+        if active_moved {
+            cx.emit(IdeEvent::ActiveChanged);
+        }
+        self.schedule_state_save(cx);
+        cx.notify();
     }
 
     /// What deleting a path would remove, with the token that confirms it (`files.deletePreview`).
