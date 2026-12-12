@@ -7,13 +7,13 @@
 ### 会动手的 AI 工作台，为办公、科研和编码而生
 
 能读写文件、执行命令、自己检查成果的 AI 智能体，<br>
-连同编辑器、Office 文档预览和 SSH 远程开发，装进一个约 17 MB 的 Windows 应用。
+连同编辑器、Office 文档预览和 SSH 远程开发，装进一个约 16.4 MB 的 Windows 应用。
 
 <br>
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.0-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -84,7 +84,7 @@ AI 直接改文件、跑命令、上网查资料。默认在运行命令前先�
 <tr>
 <td width="33%" valign="top">
 
-**轻：安装包约 17 MB**
+**轻：安装包约 16.4 MB**
 
 原生界面（Rust + GPUI），不带 Electron，也不带 Node。编程工具、Linux 环境和额外字体都在用到时才下载。
 
@@ -190,7 +190,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 | **项目记忆** | 开启后在空闲时整理项目要点，新对话开始时自动带上。 |
 | **上下文管理** | 实时显示上下文占用；快满时先移出旧的工具输出，再留索引供模型查回原文；Claude 走官方接口时只上传新增内容（message threads），提示词缓存保留一小时。 |
 | **字体** | 界面和代码字体可以换：系统自带的微软雅黑、等线、Consolas、Cascadia Code，以及选中时才下载的开源字体 Inter、Geist、思源黑体、霞鹜文楷、JetBrains Mono、Fira Code、Geist Mono、霞鹜文楷等宽。 |
-| **轻量** | 安装包约 17 MB；编程工具、PHP、Linux 运行环境和额外字体都在用到时才下载。 |
+| **轻量** | 安装包约 16.4 MB；编程工具、PHP、Linux 运行环境和额外字体都在用到时才下载。 |
 | **适配任意屏幕** | 高缩放（如 225%）和小屏幕上自动适配，换显示器或改缩放后自动调整。 |
 | **光学质感** | 在 **设置 → 外观** 打开后，新对话页飘着缓慢变化的字符云，点一下泛起涟漪；输入框背后透出光晕，上方是使用概览（对话、消息、Token、活跃天数、缓存命中率、最常用模型和活跃热力图，全部从本机对话记录统计）和一只会眨眼、散步、被鼠标指到会蹦起来的像素小宠物；推理强度换成星光滑块。窗口在后台、一段时间没有操作或系统关闭了动画效果时，画面静止，不占 CPU。 |
 
@@ -261,9 +261,16 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.0 新变化
+## 5.1 新变化
 
-**光学质感、使用概览与像素小宠物。** 在 **设置 → 外观 → 效果** 打开后，新对话页呈现轻微漂移的字符云与点击涟漪、玻璃质感卡片、本机使用概览（对话、Token、缓存命中率、全年活跃热力图以及 Codex/Antigravity 额度）、彩色推理强度与星光滑块，以及后台零额外 CPU 占用的像素小宠物。**承接 4.9–4.13 能力**：按项目折叠的侧边栏与 Git 独立工作区、编排模式与 Swarm、外部 CLI Agent（Codex / Antigravity / ACP）实时团队面板与额度展示、SSH 科研工作台（后台实验、`-L` 端口转发、GPU/cgroup 监控）、**设置 → 安全**（Allow/Deny 规则与钩子）、**设置 → 提示词**，以及子 Agent 实时步骤卡片。[查看完整更新日志 →](CHANGELOG.zh.md)
+[观看 30 秒发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
+
+- **蜂群看板**现在可以浏览全部留言。成员回报折叠在主对话的一行里，阅读旧留言时不再被新消息带回底部。
+- **长对话**先加载最近一页，往上滚动再读更早的记录。流式回复按段更新，图片和完整代码差异按需加载。
+- **首页光效**在交互时加速，静置后停止。项目和蜂群成员的排列会被复用，切换会话更顺畅。
+- **WSL 和 SSH** 首次传输降至约 10 MB。需要补全、格式化或调试时，在设置里单独安装 Linux 编程工具。
+
+[查看完整更新日志 →](CHANGELOG.zh.md)
 
 <a id="docs"></a>
 ## 文档

@@ -7,13 +7,13 @@
 ### The AI workbench that gets things done, for office work, research and code
 
 An agent that edits your files, runs commands and checks its own work,<br>
-with an editor, Office previews and SSH remote development, in one ~17 MB Windows app.
+with an editor, Office previews and SSH remote development, in one ~16.4 MB Windows app.
 
 <br>
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.0-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.1-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -84,7 +84,7 @@ The agent edits files, runs commands and searches the web. It asks before comman
 <tr>
 <td width="33%" valign="top">
 
-**Light: a ~17 MB installer**
+**Light: a ~16.4 MB installer**
 
 A native interface (Rust and GPUI) with no Electron and no Node. Editor tools, the Linux runtime and extra fonts download only when you use them.
 
@@ -190,7 +190,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 | **Project memory** | When turned on, collects a project's key facts while idle and brings them into new chats. |
 | **Context management** | Shows how full the context is; before it runs out, older tool outputs leave it and an index lets the model read the record back. Claude on Anthropic's API uploads only what is new (message threads), and its prompt cache lasts an hour. |
 | **Fonts** | Change the interface and code fonts: Windows' Segoe UI, Microsoft YaHei, DengXian, Consolas and Cascadia Code, and open-source fonts downloaded when chosen: Inter, Geist, Noto Sans SC, LXGW WenKai, JetBrains Mono, Fira Code, Geist Mono and LXGW WenKai Mono. |
-| **Light** | A ~17 MB installer; editor tools, PHP, the Linux runtime and extra fonts download only when needed. |
+| **Light** | A ~16.4 MB installer; editor tools, PHP, the Linux runtime and extra fonts download only when needed. |
 | **Any screen** | Fits high scaling (such as 225%) and small screens, and adjusts when you change displays or scaling. |
 | **Optical look** | Turn it on in **Settings → Appearance**: a new chat shows a slowly changing cloud of characters that ripples where you click, a glow behind the composer, a usage overview above it (chats, messages, tokens, active days, cache hit rate, most used model and an activity map, all counted from your own chat history) and a pixel pet that blinks, strolls and hops when you point at it; reasoning is set with a starry slider. Nothing moves, and no CPU is used, while the window is in the background, after a while without input, or when Windows' animation effects are off. |
 
@@ -261,9 +261,16 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.0
+## What's new in 5.1
 
-**Optical look, usage overview & pixel pet.** Enable **Settings → Appearance → Effects** for a subtle drifting character field with click ripples, glass cards, a local usage overview (chats, tokens, cache hit rate, yearly activity heatmap and Codex/Antigravity limits), colored reasoning levels with a slider, and a pixel pet that sleeps with zero extra CPU in the background. **Built on 4.9–4.13**: project-grouped sidebar and Git worktrees, Orchestrator & Swarm, external CLI agents (Codex / Antigravity / ACP) with live team panel and quota display, SSH research workbench (background experiments, `-L` port forwarding, GPU/cgroup metrics), **Settings → Security** (Allow/Deny rules & hooks), **Settings → Prompts**, and live sub-agent step cards. [Read the full changelog →](CHANGELOG.md)
+[Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
+
+- **Swarm** shows the entire board. Reports stay folded in the conversation and new posts preserve your reading position.
+- **Long chats** open on the latest page. Scrolling up loads previous messages. Replies stream block by block, and tool images and full diffs load on demand.
+- **Home effects** respond faster during interaction and stop at rest. The sidebar reuses the project and worker order across repaints.
+- **WSL and SSH** need about 10 MB for the first transfer. Add Linux development tools from Settings whenever you need completion, formatting or debugging.
+
+[Read the full changelog →](CHANGELOG.md)
 
 <a id="docs"></a>
 ## Documentation
