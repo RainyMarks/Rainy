@@ -4,6 +4,11 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.0.19 · 2026-12-12
+
+- **DOMPurify 3.5.0**: the rich Markdown editor and mermaid diagrams filter HTML with this library. 3.4.18 has a high advisory (GHSA-hrxw-jjj6-2g2j): with the `SAFE_FOR_TEMPLATES` option on, nested tags could reassemble template expressions when parsed again. Neither library turns that option on, so earlier versions were not affected; this update follows the fixed version. The behaviour changes in 3.5.0 (custom elements, DOM node input, `IN_PLACE`, sanitizing again from a hook) touch nothing either library uses.
+- **node-tar 8.0.2 for packaging**: 7.5.22 had 38 advisories. tar only packs and unpacks Rainy's own resources during a release and does not ship, so nothing changes in use. tar 8 walks folders in a different order than 7, which would change the module archives' digests and make everyone who installed the coding tools download them again; the packaging script now lists every file itself in the old order, and every module archive is byte-identical to 5.0.18.
+
 ## 5.0.18 · 2026-12-12
 
 - **Fixed: a swarm started again after "Stop all"**: reports that members hand in while the coordinator is busy wait in a queue. After "Stop all", those queued reports (and any that arrived after the stop) used to wake the coordinator at once, so it kept calling the model and spending tokens. A stopped swarm is no longer woken by reports; they stay on the board and in the coordinator's inbox and reach it with your next message to it.
