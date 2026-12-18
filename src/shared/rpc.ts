@@ -197,6 +197,7 @@ export interface ExternalStatusResponse {
 /** A chat of the history list, as far as the project map reads it. */
 export interface SessionSummary {
   id: SessionId
+  collaboration?: readonly { name: string; sessionId: SessionId }[] | undefined
   /** The chat's working directory, which relative tool paths start from. */
   cwd: string
   /** External CLI agent backend driving this chat (`codex`, `antigravity` or `acp`), when set. */

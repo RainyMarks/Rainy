@@ -26,6 +26,7 @@ export interface IdeWorkspace {
   /** Absent on legacy snapshots, which contain only the primary directory. */
   readonly roots?: readonly IdeWorkspaceRoot[] | undefined
   readonly pinned?: boolean | undefined
+  readonly archived?: boolean | undefined
 }
 
 /** A direct child; paths always use slash-separated project-relative spelling. */
@@ -77,7 +78,7 @@ export interface FileUploadResult {
 
 /** File operations pages send through the `ide` RPC method. */
 export type IdeFilesRequest =
-  | { readonly op: 'workspaces.list' }
+  | { readonly op: 'workspaces.list'; readonly includeArchived?: boolean | undefined }
   | { readonly op: 'files.list'; readonly workspaceId: WorkspaceId; readonly rootId?: IdeRootId | undefined; readonly path: string }
   | { readonly op: 'files.mkdir'; readonly workspaceId: WorkspaceId; readonly rootId?: IdeRootId | undefined; readonly path: string }
   /** A new file with binary content, such as an image pasted into a Markdown document; `base64` holds its bytes. */
