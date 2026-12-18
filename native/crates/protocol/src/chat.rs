@@ -5,6 +5,9 @@ use serde_json::{Map, Value};
 
 use crate::models::ModelSelection;
 
+/// Applies only when neither the chat nor the user has chosen a permission mode.
+pub const DEFAULT_PERMISSION_MODE: &str = "auto";
+
 /// One block of an assistant message (pi-ai `TextContent | ThinkingContent | ToolCall`).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type")]
@@ -377,10 +380,13 @@ impl TranscriptEntry {
 pub type SessionRunStatus = String;
 
 /// History-list row.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub id: String,
+    /// Present only on a project conversation. Member chats remain addressable for tools and approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<Vec<crate::CollabSpeaker>>,
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]

@@ -186,7 +186,9 @@ impl Ide {
         let store = self.store.read(cx);
         let in_project = |chat: &&String| store.summaries.iter().any(|s| s.id == **chat && s.workspace_id.as_deref() == Some(id.as_str()));
         if let Some(selected) = store.selected.as_ref().filter(in_project) {
-            data["lastSessionId"] = json!(selected);
+            data["lastSessionId"] = json!(store.team_parent(selected).map_or(selected, |team| &team.id));
+        } else if store.selected.is_none() && self.collaborating() {
+            data["lastSessionId"] = Value::Null;
         }
         if let Some((_, layout)) = self.layout.as_ref().filter(|(project, _)| *project == id) {
             if !data["layout"].is_object() {

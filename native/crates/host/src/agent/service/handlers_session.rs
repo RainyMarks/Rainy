@@ -33,11 +33,18 @@ impl Agent {
 
     /// Deletes a chat with its worktree, snapshots and spilled output; a coordinator takes its swarm workers' live sessions with it.
     pub(super) async fn delete_chat(&self, id: &str) -> HostResult<()> {
+        let _opening = self.opening.lock().await;
+        if let Some((workspace, topic)) = rainy_protocol::team_key(id) {
+            return self.delete_team(workspace, topic).await;
+        }
+        self.delete_chat_record(id, true).await
+    }
+
+    /// Caller holds `opening` for the whole operation, including any member chats.
+    pub(super) async fn delete_chat_record(&self, id: &str, remove_worktree: bool) -> HostResult<()> {
         if !valid_id(id) {
             return Err(not_found_chat());
         }
-        // Serialize under `opening` so `Agent::session` cannot reopen the chat while it is closing and being deleted.
-        let _opening = self.opening.lock().await;
         let stored = self.services.store.get(id);
         let is_coordinator = stored.as_ref().and_then(|chat| chat.swarm.as_ref()).is_some_and(|link| link.coordinator == id);
         if is_coordinator {
@@ -56,7 +63,7 @@ impl Agent {
         }
         let worktree = stored.and_then(|chat| chat.worktree);
         self.services.store.delete(id).await?;
-        if let Some(worktree) = worktree {
+        if remove_worktree && let Some(worktree) = worktree {
             self.git.worktree_remove(&worktree).await;
         }
         self.services.snapshots.remove(id);
@@ -67,6 +74,7 @@ impl Agent {
 
     pub(super) fn register_sessions(self: &Arc<Self>) {
         self.on("sessions.list", |agent, params: ListParams| async move {
+            let teams = agent.team_summaries(params.workspace_id.as_deref()).await;
             let chats = agent.services.store.list();
             let live_summaries: std::collections::HashMap<String, rainy_protocol::chat::SessionSummary> = {
                 let sessions = agent.sessions.lock().unwrap();
@@ -77,10 +85,15 @@ impl Agent {
                 .filter(|chat| params.workspace_id.is_none() || chat.workspace_id == params.workspace_id)
                 .filter(|chat| params.archived.is_none_or(|archived| chat.archived == archived))
                 .map(|chat| live_summaries.get(&chat.id).cloned().unwrap_or_else(|| summary_of(&chat, "idle", false)))
+                .chain(teams.into_iter().filter(|chat| params.archived.is_none_or(|archived| chat.archived == archived)))
                 .collect::<Vec<_>>();
             Ok(list)
         });
         self.on("sessions.create", |agent, params: CreateParams| async move {
+            let _opening = agent.opening.lock().await;
+            if params.workspace_id.as_ref().is_some_and(|id| agent.services.projects.get(id).is_none_or(|p| p.archived())) {
+                return Err(crate::projects::missing());
+            }
             let cwd = agent.cwd_for(params.workspace_id.as_deref()).or(params.cwd).unwrap_or_else(|| agent.services.env.home.to_string_lossy().into_owned());
             // Every chat records its mode, so a later change of the default in Settings does not reach it.
             let permission = match params.permission {
@@ -179,6 +192,9 @@ impl Agent {
             Ok(json!({ "done": done, "failed": failed }))
         });
         self.on("sessions.read", |agent, params: SessionRef| async move {
+            if let Some((workspace, topic)) = rainy_protocol::team_key(&params.session_id) {
+                return agent.team_meta(workspace, topic, MetaPatch { read_at: Some(crate::text::now_ms() as f64), ..Default::default() }).await;
+            }
             let chat = agent.services.store.get(&params.session_id).ok_or_else(not_found_chat)?;
             if chat.read_at.is_some_and(|read| read >= chat.updated_at) {
                 return agent.summary(&params.session_id);

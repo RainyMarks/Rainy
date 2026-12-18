@@ -13,7 +13,7 @@
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1.2-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1.3-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -77,7 +77,7 @@ Claude 用 Anthropic 的提示建议和 Claude Code 的工具，GPT 像在 Codex
 
 **能动手，也守规矩**
 
-AI 直接改文件、跑命令、上网查资料。默认在运行命令前先问你，改过的每一处都能逐条保留或撤销。
+新对话默认使用「完全自动」。AI 可以直接运行命令、调用工具和改动项目外的文件。想逐次确认，可在「设置 → 安全」里改为「询问」。
 
 </td>
 </tr>
@@ -122,7 +122,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 ### AI 智能体：放手让它做，结果你说了算
 
 - **真正干活**：读写和搜索项目文件、直接读取 LSP 诊断与符号结构（`lsp_diagnostics`、`symbol_outline`、`module_deps`）、执行命令，用 DeepSeek 联网搜索和读网页，跨对话记住项目要点。
-- **权限、安全规则与钩子**：每个对话可选只读、询问（默认，执行命令、调用 MCP 或访问项目外路径前先问）或完全自动；**设置 → 安全**管理每个项目的 Allow/Deny 通配规则（Deny 始终优先）、信任工作区以及 `.rainy/hooks.json` 生命周期钩子（`PreToolUse`、`PostToolUse`、`PostEdit`、`Stop`）。
+- **权限、安全规则与钩子**：每个对话可选只读、询问或完全自动（默认）。**设置 → 安全**管理每个项目的 Allow/Deny 通配规则（Deny 始终优先）、信任工作区以及 `.rainy/hooks.json` 生命周期钩子（`PreToolUse`、`PostToolUse`、`PostEdit`、`Stop`）。
 - **逐处审查**：AI 改过的文件列在输入框上方，可在编辑器里按块（hunk）或并排对比差异，一处一处保留或撤销；GBK、UTF-16 文件改完仍是原编码。
 - **会自查**：开发服务器放在后台一直跑；改完网页后，AI 在本机预览窗口里打开成果，看页面、控制台报错和失败的请求，再告诉你结果。
 - **能分工且过程可见**：费时的查找交给子 Agent，实时步骤卡片在工作时逐条展示进展、完成后收起为一份报告，不占主对话上下文。
@@ -132,7 +132,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - **编排模式**：在模型菜单里选“A 规划 · B 执行”。当前模型先读代码、写出计划，再交给另一个更快或更便宜的模型改文件、跑测试；执行模型连续出错或发现计划不对时，会把这一轮交回规划模型修订计划。两个模型共用同一段对话。
 - **项目协作**。打开文件夹，在普通输入框下方切换「单人 / 协作」，首次选择 2～8 个模型。右下角可以调整成员，Rainy 按项目记住选择。输入 `/collab` 也可以切换。用 `@` 引用项目文件，例如「请一起看 @experiment-log.md，互查数据划分和指标，讨论哪个方向值得继续，先别启动新实验」。
   一条消息会发给全组。成员并行工作，需要确认或交接时在公开答复开头写 `@名字` 联系对方。Codex 可以在运行中接收同伴消息，暂时无法插话的成员完成当前调用后再处理。你可以补充或停止，点「会话」查看工具、审批和改动。切回单人模式不会停止正在运行的工作。
-  成员各有独立会话，新会话继承默认权限。公开消息会发给参与的服务并消耗各自额度。每次运行最多自动转交 16 次，重复交接不会继续触发调用。调整成员配置或在协作模式下按 Ctrl+N 新开对话，会从下一条任务开始使用新的成员会话，之前的公开记录仍可向上翻看。
+  成员各有独立会话，新会话继承默认权限。公开消息会发给参与的服务并消耗各自额度。每次运行最多自动转交 16 次，重复交接不会继续触发调用。调整成员或按 Ctrl+N 后，下一条任务会新建会话。旧讨论保留在侧栏，点开可以继续。选中顶部的成员可查看详情，点击「返回主会话」回到全组讨论。
 - **Swarm**：在输入框写 `/swarm 任务`，协调者会把任务拆给几位有名字的成员（`@parser`、`@tests`……）。成员各开一个对话并行工作，需要时可以各用一份独立工作区。大家在看板上用 @ 互相发消息，成员做完一轮会自动向协调者回报。协调者自己不改文件，只负责拆分、验收和汇报。对话里的看板更新折叠在“蜂群协作”一行，点击可查看原文。侧栏的成员列表默认收起，点击协调者旁的箭头可展开。**Swarm** 面板显示看板和成员状态，点成员跳到它的对话，“全部停止”一键停下所有成员。
 - **长对话不丢细节**：点开上下文占比可查看**上下文构成**（系统提示、指令文件、MCP、工具、历史消息、召回）；上下文快满时，先把较早的工具输出移出上下文，再把较早的对话收成一份索引，模型用 `recall` 原样查回之前的任何消息、命令输出或粘贴的文档。
 - **自定义提示词与扩展**：**设置 → 提示词**支持按模型家族微调内置提示词、全局提示词以及 `AGENTS.md`/`CLAUDE.md` 规则文件；`.rainy/skills` 放技能，设置里添加 MCP 服务，或一键接入开源的 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 操作电脑上的窗口和应用。
@@ -258,16 +258,16 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 - **密钥只在你的电脑上**：用 Windows 数据保护（DPAPI）加密保存在本机。
 - **不收集使用数据**：没有遥测；崩溃记录只保存在本机，需要时由你自己导出。
 - **请求只去你指定的地方**：模型请求只发往你配置的服务，可跟随系统代理或使用你设置的代理；更新和按需组件从 GitHub 下载，并逐片校验 SHA-256。
-- **AI 动手前有闸门**：每个工具调用都先经过权限检查，运行命令、调用 MCP 工具和写项目外的文件默认都要你批准。
+- Rainy 只对外部 CLI 提交的权限请求做决定。「完全自动」按次放行，不替你保存永久授权。外部 CLI 的沙箱和限制仍然有效。
 - **外来内容按不可信处理**：AI 回复里的网络图片不会自动加载，文档预览不运行其中的脚本。
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.1.2 新变化
+## 5.1.3 新变化
 
-- **模型列表自动更新。** 启动时先显示缓存，再从 Codex 和 Antigravity 获取当前账号能用的模型和推理档位。Rainy 打开期间每 15 分钟复查，普通聊天和项目协作共用这份列表。
-- **完整读取 Codex 列表。** 多页结果合并去重，隐藏模型不进入菜单。刷新失败或返回空列表时保留上一次成功的结果。
-- **保留已有选择。** 新对话不再优先选择已下架的默认模型。已有会话和协作成员不会被自动换成其他模型。
+- **协作主会话常驻侧栏。** 每段协作只占一行。点顶部成员头像查看工具、审批和改动，点「返回主会话」回到讨论。Ctrl+N 开始独立的新对话，保留成员选择。
+- **归档项目或删除记录。** 归档会收起整个项目，恢复后保留原来的置顶和单独归档状态。确认删除会清除该项目在 Rainy 中的全部对话和协作记录，保留项目文件和 Git 工作区。
+- **修复完全自动模式反复弹窗。** 未设置默认权限时，新对话和协作成员默认使用「完全自动」。Rainy 按次处理 Codex 和 Antigravity 发来的权限请求，保留已选的「询问」「只读」及项目拒绝规则。
 
 [观看 5.1.0 发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -350,10 +350,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.2/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.3/environment-components
 ```
 
-只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.1.2` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
+只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.1.3` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
 
 日常开发时，`pnpm run build` 将文档预览页构建到 `dist/renderer`；原生界面和 Host 在 `native/` 里，用 `cd native && cargo build -p rainy -p rainy-host` 一并构建（把 `rainy-host.exe` 拷入 `tmp/dev-resources/windows-host/`），再用 `bash native/scripts/run-ui.sh` 以临时数据目录 `tmp/ui-data` 启动窗口。开发者可从[架构](docs/architecture.md)和 [AGENTS.md](AGENTS.md) 开始。
 

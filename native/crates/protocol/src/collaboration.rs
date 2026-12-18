@@ -6,6 +6,17 @@ use crate::ModelSelection;
 
 pub const MAX_COLLAB_MEMBERS: usize = 8;
 
+/// Board conversations have stable history IDs distinct from chat file names.
+pub fn team_id(workspace: &str, topic: u64) -> String {
+    format!("team:{workspace}:{topic}")
+}
+
+pub fn team_key(id: &str) -> Option<(&str, u64)> {
+    let (workspace, number) = id.strip_prefix("team:")?.split_once(':')?;
+    let topic = number.parse::<u64>().ok()?;
+    (topic != 0 && !workspace.is_empty() && number == topic.to_string()).then_some((workspace, topic))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Collaborator {
@@ -19,6 +30,9 @@ pub struct Collaborator {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CollabProject {
     pub workspace_id: String,
+    /// Zero is an unsent draft. Older clients omit this to see the whole board.
+    #[serde(default)]
+    pub topic: Option<u64>,
     #[serde(default)]
     pub before: Option<usize>,
 }
@@ -35,6 +49,8 @@ pub struct CollabConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CollabSend {
     pub workspace_id: String,
+    #[serde(default)]
+    pub topic: Option<u64>,
     pub revision: u64,
     pub text: String,
     #[serde(default)]
@@ -58,7 +74,7 @@ pub struct CollabPost {
     pub session_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CollabSpeaker {
     pub name: String,
@@ -75,5 +91,7 @@ pub struct CollabView {
     pub posts: Vec<CollabPost>,
     pub offset: usize,
     pub running: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub active: Vec<CollabSpeaker>,
 }

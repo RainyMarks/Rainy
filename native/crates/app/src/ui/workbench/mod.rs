@@ -886,7 +886,6 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.agent_visible = true;
                 this.sidebar_peek = false;
-                this.chat.update(cx, |chat, cx| chat.new_project_chat(cx));
                 this.store.update(cx, |store, cx| store.select(None, cx));
                 if this.agent() {
                     this.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));

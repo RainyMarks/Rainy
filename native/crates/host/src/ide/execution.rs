@@ -153,6 +153,10 @@ impl Execution {
         self.operations.lock().unwrap().iter().any(|operation| !operation.finished.load(Ordering::Relaxed))
     }
 
+    pub fn workspace_busy(&self, id: &str) -> bool {
+        self.operations.lock().unwrap().iter().any(|op| op.workspace_id == id && !op.finished.load(Ordering::Relaxed))
+    }
+
     fn publish(&self, workspace_id: &str, mut event: Value) {
         if self.disposed.load(Ordering::Relaxed) {
             return;

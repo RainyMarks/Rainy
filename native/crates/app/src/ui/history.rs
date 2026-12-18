@@ -300,7 +300,7 @@ impl HistoryPanel {
         if searching {
             return self.row_order.borrow().clone();
         }
-        self.store.read(cx).summaries.iter().filter(|summary| !summary.archived).map(|summary| summary.id.clone()).collect()
+        self.store.read(cx).history().iter().filter(|summary| !summary.archived).map(|summary| summary.id.clone()).collect()
     }
 
     /// Esc forgets the chosen chats, Delete deletes them, Ctrl+A chooses every chat listed.
@@ -449,7 +449,8 @@ impl HistoryPanel {
             (theme.radius, theme.list_active, theme.list_hover, theme.muted_foreground, theme.warning, theme.primary)
         };
         let id = summary.id.clone();
-        let active = self.store.read(cx).selected.as_deref() == Some(summary.id.as_str());
+        let active = self.store.read(cx).selected.as_ref().is_some_and(|id| id == &summary.id
+            || summary.collaboration.as_ref().is_some_and(|team| team.iter().any(|m| &m.session_id == id)));
         let (choosing, chosen) = (self.choosing(), self.chosen.contains(&summary.id));
         let busy = matches!(summary.status.as_str(), "running" | "compacting");
         let waiting = summary.awaiting_approval == Some(true);
@@ -475,8 +476,7 @@ impl HistoryPanel {
                 if this.click_to_choose(&id, event.modifiers(), window, cx) {
                     return;
                 }
-                let id = id.clone();
-                this.store.update(cx, |store, cx| store.select(Some(id), cx));
+                show_chat(id.clone(), window, cx);
             }))
             .when(choosing, |this| this.child(check_box(chosen, cx)))
             .when(summary.pinned, |this| {
@@ -487,6 +487,7 @@ impl HistoryPanel {
                 this.child(Icon::new(gpui_kit::assets::IconName::Archive).xsmall().flex_shrink_0().text_color(muted_foreground))
             })
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
+            .when(summary.collaboration.is_some(), |this| this.child(Icon::new(gpui_kit::assets::IconName::Users).small().flex_none().text_color(muted_foreground)))
             .when_some(external_badge(summary, cx), |this, badge| this.child(badge))
             .when_some(folder, |this, folder| {
                 this.child(
@@ -513,7 +514,8 @@ impl HistoryPanel {
         };
         self.row_order.borrow_mut().push(summary.id.clone());
         let id = summary.id.clone();
-        let active = self.store.read(cx).selected.as_deref() == Some(summary.id.as_str());
+        let active = self.store.read(cx).selected.as_ref().is_some_and(|id| id == &summary.id
+            || summary.collaboration.as_ref().is_some_and(|team| team.iter().any(|m| &m.session_id == id)));
         let (choosing, chosen) = (self.choosing(), self.chosen.contains(&summary.id));
         let busy = matches!(summary.status.as_str(), "running" | "compacting");
         let waiting = summary.awaiting_approval == Some(true);
@@ -523,7 +525,6 @@ impl HistoryPanel {
         let row_menu = self.row_menu(summary, actions.clone(), cx);
         // While chats are chosen the row's menu is the bulk one, so the button that opens a single chat's menu goes.
         let menu_shown = !choosing && (self.hovered.as_deref() == Some(id.as_str()) || self.menu_open.as_deref() == Some(id.as_str()));
-        let workspace = summary.workspace_id.clone();
         let (hover_id, open_id, menu_actions) = (id.clone(), id.clone(), actions.clone());
         let when = ago_from(now_ms, summary.updated_at, crate::ui::locale(cx) == crate::i18n::Locale::Zh);
         let right: AnyElement = if menu_shown {
@@ -558,6 +559,7 @@ impl HistoryPanel {
                 div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().when(unread, |dot| dot.bg(primary)).into_any_element()
             })
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when(unread, |title| title.font_weight(FontWeight::MEDIUM)).child(title))
+            .when(summary.collaboration.is_some(), |this| this.child(Icon::new(gpui_kit::assets::IconName::Users).small().flex_none().text_color(muted_foreground)))
             .when_some(external_badge(summary, cx), |this, badge| this.child(badge))
             .when_some(workers_progress, |this, progress| {
                 let key = summary.id.clone();
@@ -622,17 +624,7 @@ impl HistoryPanel {
                 if this.click_to_choose(&id, event.modifiers(), window, cx) {
                     return;
                 }
-                let id = id.clone();
-                this.store.update(cx, |store, cx| store.select(Some(id), cx));
-                // After the selection, so the project's own last chat does not replace it (`Ide::restore_session`).
-                let ide = Ide::global(cx);
-                let other = ide.read(cx).workspaces.iter().find(|candidate| {
-                    workspace.as_deref() == Some(candidate.workspace_id.as_str())
-                        && ide.read(cx).workspace.as_ref().is_none_or(|shown| shown.workspace_id != candidate.workspace_id)
-                });
-                if let Some(other) = other.cloned() {
-                    ide.update(cx, |ide, cx| ide.select(other, window, cx));
-                }
+                show_chat(id.clone(), window, cx);
             }))
             .child(line)
             .when_some(snippet.filter(|snippet| !snippet.is_empty()), |this, snippet| {
@@ -787,16 +779,17 @@ impl HistoryPanel {
             let theme = cx.theme();
             (theme.radius, theme.list_hover, theme.muted_foreground)
         };
-        let key = format!("project:{}", group.id);
-        let folded = self.folded.contains(&group.id);
-        let current = Ide::global(cx).read(cx).workspace.as_ref().is_some_and(|shown| shown.workspace_id == group.id);
+        let id = &group.workspace.workspace_id;
+        let key = format!("project:{id}");
+        let folded = self.folded.contains(id);
+        let current = Ide::global(cx).read(cx).workspace.as_ref().is_some_and(|shown| shown.workspace_id == *id);
         let menu_shown = self.hovered.as_deref() == Some(key.as_str()) || self.menu_open.as_deref() == Some(key.as_str());
-        let (fold_id, hover_key, open_key) = (group.id.clone(), key.clone(), key.clone());
+        let (fold_id, hover_key, open_key) = (id.clone(), key.clone(), key.clone());
         let store = self.store.clone();
         let workspace = group.workspace.clone();
-        let (panel, group_key) = (cx.entity().downgrade(), group.id.clone());
+        let (panel, group_key) = (cx.entity().downgrade(), id.clone());
         h_flex()
-            .id(ElementId::Name(format!("project-{}", group.id).into()))
+            .id(ElementId::Name(format!("project-{id}").into()))
             .w_full()
             .h(px(30.))
             .flex_shrink_0()
@@ -821,31 +814,29 @@ impl HistoryPanel {
                 cx.notify();
             }))
             .child(Icon::new(if folded { IconName::Folder } else { IconName::FolderOpen }).small().flex_shrink_0().text_color(muted_foreground))
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when(current, |title| title.font_weight(FontWeight::MEDIUM)).child(group.title.clone()))
-            .when(group.pinned && !menu_shown, |this| this.child(Icon::new(gpui_kit::assets::IconName::Pin).xsmall().flex_shrink_0().text_color(muted_foreground)))
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when(current, |title| title.font_weight(FontWeight::MEDIUM)).child(group.workspace.title.clone()))
+            .when(group.workspace.pinned && !menu_shown, |this| this.child(Icon::new(gpui_kit::assets::IconName::Pin).xsmall().flex_shrink_0().text_color(muted_foreground)))
             .when(menu_shown, |this| {
                 let new_in = workspace.clone();
-                this.when_some(new_in, |this, new_in| {
-                    this.child(
-                        // Block Left MouseDown from reaching the project row (so clicking New Chat does not fold it)
-                        // without stopping MouseUp/on_click so TextSelectionLayer always resets.
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                GlobalState::suppress_text_selection(cx);
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                Button::new(ElementId::Name(format!("project-new-{key}").into()))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(gpui_kit::assets::IconName::SquarePen))
-                                    .tooltip(tr(cx, "agent.newChatInProject"))
-                                    .on_click(move |_, window, cx| {
-                                        new_chat_in(new_in.clone(), window, cx);
-                                    }),
-                            ),
-                    )
-                })
+                this.child(
+                    // Block Left MouseDown from reaching the project row (so clicking New Chat does not fold it)
+                    // without stopping MouseUp/on_click so TextSelectionLayer always resets.
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new(ElementId::Name(format!("project-new-{key}").into()))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit::assets::IconName::SquarePen))
+                                .tooltip(tr(cx, "agent.newChatInProject"))
+                                .on_click(move |_, window, cx| {
+                                    new_chat_in(new_in.clone(), window, cx);
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -859,8 +850,8 @@ impl HistoryPanel {
                                 .icon(IconName::Ellipsis)
                                 .tooltip(tr(cx, "agent.projectActions"))
                                 .dropdown_menu(move |menu, _, cx| {
-                                    let chats = store.read(cx).summaries.iter()
-                                        .filter(|chat| !chat.pinned && !chat.archived && chat.workspace_id.as_ref() == Some(&group_key))
+                                    let chats = store.read(cx).history().iter()
+                                        .filter(|chat| !chat.archived && chat.workspace_id.as_ref() == Some(&group_key))
                                         .map(|chat| chat.id.clone()).collect();
                                     project_menu(menu, workspace.clone(), chats, (panel.clone(), group_key.clone()), cx)
                                 })
@@ -940,15 +931,15 @@ impl HistoryPanel {
         rows.push(self.render_projects_header(cx));
         for group in &tree.projects {
             rows.push(self.render_project_row(group, cx));
-            let open = !self.folded.contains(&group.id);
-            let presence = Presence::new(SharedString::from(format!("history-group-proj-{}", group.id)), open)
+            let open = !self.folded.contains(&group.workspace.workspace_id);
+            let presence = Presence::new(SharedString::from(format!("history-group-proj-{}", group.workspace.workspace_id)), open)
                 .transition(reveal_policy.clone())
                 .sample(window, cx);
             if presence.should_render() && !group.chats.rows.is_empty() {
-                let items = self.render_limited(&group.id, &group.chats, true, now_ms, window, cx);
+                let items = self.render_limited(&group.workspace.workspace_id, &group.chats, true, now_ms, window, cx);
                 let group_body = v_flex().w_full().gap_px().opacity(presence.progress).children(items).into_any_element();
                 rows.push(
-                    MotionReveal::new(ElementId::Name(format!("history-reveal-proj-{}", group.id).into()), presence.progress, group_body).into_any_element(),
+                    MotionReveal::new(ElementId::Name(format!("history-reveal-proj-{}", group.workspace.workspace_id).into()), presence.progress, group_body).into_any_element(),
                 );
             }
         }
@@ -976,7 +967,7 @@ impl HistoryPanel {
     fn render_limited(&self, key: &str, group: &ChatGroup, nested: bool, now_ms: f64, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let total = group.total;
         let chats = &group.rows;
-        let summaries = self.store.read(cx).summaries.clone();
+        let summaries = self.store.read(cx).history();
         let depth = usize::from(nested);
         let extra = self.extra.get(key).copied().unwrap_or(0);
         let shown = chats.len().min(GROUP_LIMIT + extra);
@@ -1108,13 +1099,9 @@ fn new_chat_in(workspace: IdeWorkspace, window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(NewChat), cx);
 }
 
-/// A project's menu: a new chat, rename, pin, add a folder, choose or archive its chats, remove it from the list. A
-/// project that is no longer in the list only offers to choose or archive its chats. `panel` is the sidebar and the
-/// project's key there (choosing its chats unfolds it and shows a step more of them).
-fn project_menu(menu: PopupMenu, workspace: Option<IdeWorkspace>, chats: Vec<String>, panel: (WeakEntity<HistoryPanel>, String), cx: &App) -> PopupMenu {
-    let chosen = chats.clone();
+fn project_menu(menu: PopupMenu, workspace: IdeWorkspace, chats: Vec<String>, panel: (WeakEntity<HistoryPanel>, String), cx: &App) -> PopupMenu {
     let select = PopupMenuItem::new(tr(cx, "agent.selectProjectChats")).disabled(chats.is_empty()).on_click(move |_, window, cx| {
-        let (key, ids) = (panel.1.clone(), chosen.clone());
+        let (key, ids) = (panel.1.clone(), chats.clone());
         let _ = panel.0.update(cx, |this, cx| {
             this.folded.remove(&key);
             let extra = this.extra.entry(key).or_default();
@@ -1122,10 +1109,6 @@ fn project_menu(menu: PopupMenu, workspace: Option<IdeWorkspace>, chats: Vec<Str
             this.choose(ids, window, cx);
         });
     });
-    let archive = PopupMenuItem::new(tr(cx, "agent.archiveProjectChats")).disabled(chats.is_empty()).on_click(move |_, window, cx| {
-        bulk("archive", chats.clone(), window, cx);
-    });
-    let Some(workspace) = workspace else { return menu.item(select).item(archive) };
     let (new_in, rename, pin, attach, remove) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
     menu.item(PopupMenuItem::new(tr(cx, "agent.newChatInProject")).on_click(move |_, window, cx| new_chat_in(new_in.clone(), window, cx)))
         .item(PopupMenuItem::new(tr(cx, "agent.renameProject")).on_click(move |_, window, cx| {
@@ -1153,10 +1136,12 @@ fn project_menu(menu: PopupMenu, workspace: Option<IdeWorkspace>, chats: Vec<Str
             crate::ui::ide::choose_folder_to_attach(window, cx);
         }))
         .item(select)
-        .item(archive)
         .separator()
-        .item(PopupMenuItem::new(tr(cx, "agent.removeProject")).on_click(move |_, window, cx| {
-            crate::ui::agent::confirm_remove(Ide::global(cx), remove.workspace_id.clone(), remove.title.clone(), window, cx);
+        .item(PopupMenuItem::new(tr(cx, "agent.archiveProject")).on_click(move |_, window, cx| {
+            crate::ui::manage::archive_project(&workspace, window, cx);
+        }))
+        .item(PopupMenuItem::new(tr(cx, "agent.deleteRecords")).on_click(move |_, window, cx| {
+            crate::ui::manage::confirm_delete_projects(vec![remove.clone()], |_| {}, window, cx);
         }))
 }
 
@@ -1209,13 +1194,9 @@ fn nest_workers<'a>(chats: &[&'a SessionSummary]) -> Vec<(&'a SessionSummary, Ve
     entries
 }
 
-/// A project in the sidebar and its chats (newest first, pinned ones aside); `workspace` is none for a project no
-/// longer in the list, named after its chats' folder.
+/// A registered folder and its chats, newest first, with pinned chats listed separately.
 struct ProjectGroup<T> {
-    id: String,
-    title: String,
-    pinned: bool,
-    workspace: Option<IdeWorkspace>,
+    workspace: IdeWorkspace,
     chats: T,
 }
 
@@ -1261,7 +1242,7 @@ impl SidebarCache {
         };
         self.pinned = tree.pinned.into_iter().map(index).collect();
         self.projects = tree.projects.into_iter().map(|project| ProjectGroup {
-            id: project.id, title: project.title, pinned: project.pinned, workspace: project.workspace, chats: group(&project.chats),
+            workspace: project.workspace, chats: group(&project.chats),
         }).collect();
         self.loose = group(&tree.loose);
     }
@@ -1275,13 +1256,7 @@ fn sidebar_tree<'a>(chats: &[&'a SessionSummary], workspaces: &[IdeWorkspace]) -
     let mut project_index: HashMap<String, usize> = HashMap::with_capacity(workspaces.len());
     for workspace in workspaces {
         project_index.insert(workspace.workspace_id.clone(), projects.len());
-        projects.push(ProjectGroup {
-            id: workspace.workspace_id.clone(),
-            title: workspace.title.clone(),
-            pinned: workspace.pinned,
-            workspace: Some(workspace.clone()),
-            chats: Vec::new(),
-        });
+        projects.push(ProjectGroup { workspace: workspace.clone(), chats: Vec::new() });
     }
     let (mut pinned, mut loose) = (Vec::new(), Vec::new());
     let mut latest: HashMap<&str, f64> = HashMap::new();
@@ -1294,26 +1269,15 @@ fn sidebar_tree<'a>(chats: &[&'a SessionSummary], workspaces: &[IdeWorkspace]) -
             pinned.push(chat);
             continue;
         }
-        match chat.workspace_id.as_deref() {
+        // Old versions could unregister a folder without deleting its chats. Never recreate it from a path.
+        match chat.workspace_id.as_ref().and_then(|id| project_index.get(id)) {
+            Some(&slot) => projects[slot].chats.push(chat),
             None => loose.push(chat),
-            Some(id) => match project_index.get(id).copied() {
-                Some(slot) => projects[slot].chats.push(chat),
-                None => {
-                    project_index.insert(id.to_owned(), projects.len());
-                    projects.push(ProjectGroup {
-                        id: id.to_owned(),
-                        title: chat.cwd.split(['/', '\\']).rfind(|part| !part.is_empty()).unwrap_or(&chat.cwd).to_owned(),
-                        pinned: false,
-                        workspace: None,
-                        chats: vec![chat],
-                    });
-                }
-            },
         }
     }
     projects.sort_by(|a, b| {
-        let newest = |group: &ProjectGroup<Vec<&SessionSummary>>| latest.get(group.id.as_str()).copied().unwrap_or(0.0);
-        b.pinned.cmp(&a.pinned).then(newest(b).total_cmp(&newest(a)))
+        let newest = |group: &ProjectGroup<Vec<&SessionSummary>>| latest.get(group.workspace.workspace_id.as_str()).copied().unwrap_or(0.0);
+        b.workspace.pinned.cmp(&a.workspace.pinned).then(newest(b).total_cmp(&newest(a)))
     });
     SidebarTree { pinned, projects, loose }
 }
@@ -1465,8 +1429,8 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
-        let summaries = self.store.read(cx).summaries.clone();
-        let archived_count = if self.sidebar {
+        let summaries = self.store.read(cx).history();
+        let archived_count = self.store.read(cx).archived_projects.len() + if self.sidebar {
             self.groups.update(&summaries, &Ide::global(cx).read(cx).workspaces);
             self.groups.archived
         } else {
@@ -1721,7 +1685,7 @@ mod tests {
     }
 
     fn project(id: &str, pinned: bool) -> IdeWorkspace {
-        IdeWorkspace { workspace_id: id.into(), path: format!("C:\\p\\{id}"), title: id.to_uppercase(), roots: None, pinned }
+        IdeWorkspace { workspace_id: id.into(), path: format!("C:\\p\\{id}"), title: id.to_uppercase(), roots: None, pinned, archived: false }
     }
 
     #[test]
@@ -1763,15 +1727,13 @@ mod tests {
         let tree = sidebar_tree(&chats, &workspaces);
         let ids = |chats: &[&SessionSummary]| chats.iter().map(|chat| chat.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&tree.pinned), ["d"]);
-        let order: Vec<&str> = tree.projects.iter().map(|group| group.id.as_str()).collect();
-        assert_eq!(order, ["w3", "w1", "w2", "gone", "w4"]);
+        let order: Vec<&str> = tree.projects.iter().map(|group| group.workspace.workspace_id.as_str()).collect();
+        assert_eq!(order, ["w3", "w1", "w2", "w4"]);
         assert_eq!(ids(&tree.projects[2].chats), ["b", "e"]);
-        assert!(tree.projects[1].workspace.is_some() && tree.projects[3].workspace.is_none());
-        assert_eq!(tree.projects[3].title, "old-project");
         assert!(tree.projects[0].chats.is_empty());
-        assert_eq!(ids(&tree.loose), ["c"]);
+        assert_eq!(ids(&tree.loose), ["c", "f"]);
         // Choosing a chat never reorders projects: the order follows the chats, not the project shown.
-        assert_eq!(sidebar_tree(&chats, &workspaces).projects.iter().map(|group| group.id.clone()).collect::<Vec<_>>(), order);
+        assert_eq!(sidebar_tree(&chats, &workspaces).projects.iter().map(|group| group.workspace.workspace_id.clone()).collect::<Vec<_>>(), order);
     }
 
     #[test]

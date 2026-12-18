@@ -427,7 +427,11 @@ impl Session {
                                     self.services.rpc.emit("session.changes", json!({ "sessionId": self.id }));
                                 }
                             }
-                            ExternalEvent::ApprovalRequested { mut approval, respond } => {
+                            ExternalEvent::ApprovalRequested { mut approval, targets, respond } => {
+                                if self.external_denied(&approval, &targets) {
+                                    let _ = respond.send(ApprovalDecision::Deny);
+                                    continue;
+                                }
                                 if approval.agent.is_none() && backend.kind == "antigravity" {
                                     approval.agent = self.antigravity_member(&approval.tool_call_id);
                                 }
@@ -440,11 +444,7 @@ impl Session {
                                         Answer::AllowSession => ApprovalDecision::AllowSession,
                                         Answer::Refuse { .. } => ApprovalDecision::Deny,
                                     };
-                                    if let Ok(mut slot) = respond.lock()
-                                        && let Some(tx) = slot.take()
-                                    {
-                                        let _ = tx.send(decision);
-                                    }
+                                    let _ = respond.send(decision);
                                 });
                             }
                             ExternalEvent::DiffUpdated { diff } => {

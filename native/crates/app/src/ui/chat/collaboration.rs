@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Se
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_protocol::{
-    CollabConfig, CollabSend, CollabView, Collaborator, MAX_COLLAB_MEMBERS, ModelSelection,
+    CollabConfig, CollabSend, CollabView, Collaborator, MAX_COLLAB_MEMBERS, ModelSelection, team_id, team_key,
 };
 use serde_json::{Value, json};
 
@@ -29,8 +29,11 @@ impl ChatPane {
 
     fn set_mode(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         Ide::global(cx).update(cx, |ide, cx| ide.set_layout(PaneLayout { collaboration: Some(enabled), ..Default::default() }, cx));
-        if self.chat.is_some() {
-            self.store.update(cx, |store, cx| store.select(None, cx));
+        if let Some(id) = self.store.read(cx).selected.clone() {
+            self.store.update(cx, |store, cx| {
+                let team = store.team_parent(&id).filter(|_| enabled).map(|s| s.id.clone());
+                store.select(team, cx);
+            });
         } else {
             self.restore_mode(window, cx);
         }
@@ -40,17 +43,23 @@ impl ChatPane {
     /// Individual chat links always open their own chat. An empty selection uses the folder's preferred mode.
     pub(super) fn restore_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ide = Ide::global(cx).read(cx);
-        self.collab_visible = self.chat.is_none() && ide.collaborating();
+        let selected = self.store.read(cx).selected.clone();
+        let key = selected.as_deref().and_then(team_key);
+        self.collab_visible = match key {
+            Some((id, _)) => ide.workspace.as_ref().is_some_and(|w| w.workspace_id == id),
+            None => selected.is_none() && ide.collaborating(),
+        };
         if self.collab_visible && let Some(project) = ide.workspace.clone() {
-            let draft = format!("collab:{}", project.workspace_id);
-            if self.collaboration.as_ref().is_none_or(|room| room.read(cx).id != project.workspace_id) {
+            let topic = key.map_or(0, |(_, n)| n);
+            let draft = team_id(&project.workspace_id, topic);
+            if self.collaboration.as_ref().is_none_or(|room| room.read(cx).id != project.workspace_id || room.read(cx).topic != topic) {
                 let owner = cx.weak_entity();
                 let store = self.store.clone();
-                self.collaboration = Some(cx.new(|cx| Collaboration::new(store, owner, project.workspace_id, project.title, window, cx)));
+                self.collaboration = Some(cx.new(|cx| Collaboration::new(store, owner, project.workspace_id, project.title, topic, window, cx)));
             }
             self.swap_draft(Some(draft), window, cx);
         } else {
-            self.swap_draft(self.store.read(cx).selected.clone(), window, cx);
+            self.swap_draft(selected, window, cx);
         }
         self.update_placeholder(window, cx);
         cx.notify();
@@ -91,29 +100,58 @@ impl ChatPane {
             })).into_any_element()
     }
 
-    /// The normal New Chat action starts fresh member chats on send, without erasing history or the roster.
-    pub(crate) fn new_project_chat(&mut self, cx: &mut Context<Self>) {
-        if self.collab_visible && let Some(room) = &self.collaboration {
-            room.update(cx, |room, _| {
-                room.fresh = room.view.as_ref().is_some_and(|v| !v.running && v.posts.last().is_some_and(|p| p.topic == v.topic));
-            });
-            cx.notify();
+    pub(super) fn team_navigation(&self, cx: &App) -> Option<AnyElement> {
+        let store = self.store.read(cx);
+        let selected = store.selected.as_deref()?;
+        let parent = store.team_parent(selected).or_else(|| store.summaries.iter().find(|s| s.id == selected))?;
+        let links = parent.collaboration.as_ref()?;
+        let main = parent.id == selected;
+        let tab = |id: &str| {
+            let store = self.store.clone();
+            let target = id.to_owned();
+            Button::new(SharedString::from(format!("team-tab-{id}"))).ghost().small().selected(id == selected)
+                .when(id == selected, |button| button.custom(crate::theme::selected_button(cx)))
+                .on_click(move |_, _, cx| store.update(cx, |s, cx| s.select(Some(target.clone()), cx)))
+        };
+        let mut bar = h_flex().w_full().max_w(px(crate::ui::agent::COLUMN)).gap_1().px_3().py_1p5().flex_wrap()
+            .child(tab(&parent.id).icon(Icon::new(gpui_kit::assets::IconName::Users))
+                .label(tr(cx, if main { "collab.main" } else { "collab.back" })));
+        let view = self.collaboration.as_ref().map(|r| r.read(cx))
+            .filter(|r| team_key(&parent.id) == Some((&r.id, r.topic))).and_then(|r| r.view.as_ref());
+        for link in links {
+            let summary = store.summaries.iter().find(|s| s.id == link.session_id);
+            let member = view.and_then(|v| v.members.iter().find(|m| m.name == link.name));
+            let model = member.map(|m| m.model.model.as_str()).unwrap_or_default();
+            let avatar = speaker(&link.name, model, 1.35, cx).0;
+            let waiting = summary.is_some_and(|s| s.awaiting_approval == Some(true));
+            let label = if waiting { trf(cx, "collab.approval", &[("name", &link.name)]) } else { link.name.clone().into() };
+            bar = bar.child(tab(&link.session_id).child(h_flex().gap_1().child(avatar).child(label)));
         }
+        Some(h_flex().w_full().flex_none().justify_center().border_b_1().border_color(cx.theme().border).child(bar).into_any_element())
     }
 
     pub(super) fn render_collaboration(&mut self, room: Entity<Collaboration>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let data = room.read(cx);
         if data.settings || data.view.is_none() { return room.into_any_element(); }
         let locale = self.store.read(cx).locale();
-        if self.wide && data.error.is_none() && data.view.as_ref().is_some_and(|v| v.posts.is_empty() || data.fresh) {
+        if self.wide && data.error.is_none() && data.topic == 0 {
             return self.render_greeting(locale, window, cx);
+        }
+        let mut page = v_flex().size_full().items_center().bg(cx.theme().background)
+            .children(self.team_navigation(cx)).child(div().w_full().flex_1().min_h_0().child(room.clone()));
+        if data.view.as_ref().is_some_and(|v| v.archived) {
+            let id = team_id(&data.id, data.topic);
+            page = page.child(Button::new("restore-team").small().label(tr(cx, "chat.unarchive"))
+                .on_click(move |_, window, cx| {
+                    crate::ui::actions::run("sessions.archive", json!({"sessionId":id, "archived":false}), window.window_handle(), cx);
+                }));
+            return page.into_any_element();
         }
         let mut below = v_flex().w_full().flex_none().max_w(px(crate::ui::agent::COLUMN)).px_1().pb_1();
         if self.trigger.is_some() && !self.suggestions.is_empty() { below = below.child(self.render_suggestions(cx)); }
         below = below.child(self.render_composer_wide(locale, window, cx));
         if !crate::ui::optics::enabled(cx) { below = below.child(self.render_composer_footer(locale, false, cx)); }
-        v_flex().size_full().items_center().bg(cx.theme().background)
-            .child(div().w_full().flex_1().min_h_0().child(room)).child(below).into_any_element()
+        page.child(below).into_any_element()
     }
 
     pub(super) fn send_collaboration(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -127,7 +165,7 @@ impl ChatPane {
             room.update(cx, |room, cx| {
                 let Some(view) = &room.view else { return };
                 if text.is_empty() || room.loading || room.settings { return; }
-                let params = CollabSend { workspace_id: room.id.clone(), revision: view.revision, text, new_topic: room.fresh };
+                let params = CollabSend { workspace_id: room.id.clone(), revision: view.revision, text, topic: Some(room.topic), new_topic: room.topic == 0 };
                 room.call("collab.send", json!(params), window, cx);
             });
         }
@@ -227,7 +265,7 @@ pub(super) struct Collaboration {
     view: Option<CollabView>,
     query: Entity<InputState>,
     settings: bool,
-    fresh: bool,
+    topic: u64,
     editors: Vec<MemberEditor>,
     edit_revision: u64,
     scroll: ListState,
@@ -238,14 +276,15 @@ pub(super) struct Collaboration {
 }
 
 impl Collaboration {
-    fn new(store: Entity<Store>, owner: WeakEntity<ChatPane>, id: String, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(store: Entity<Store>, owner: WeakEntity<ChatPane>, id: String, title: String, topic: u64, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "collab.filter")).clean_on_escape());
         let scroll = ListState::new(0, ListAlignment::Top, px(400.));
         scroll.set_follow_mode(FollowMode::Tail);
         let subscriptions = vec![
             cx.subscribe(&query, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
-                StoreEvent::Host { name, data } if name == "collab.changed" && data["workspaceId"] == this.id => this.refresh(window, cx),
+                StoreEvent::Host { name, data } if name == "collab.changed" && data["workspaceId"] == this.id
+                    && (data["topic"] == this.topic || data["topic"] == 0) => this.refresh(window, cx),
                 StoreEvent::Host { name, data } if name == "collab.error" && data["workspaceId"] == this.id => {
                     this.error = data["message"].as_str().map(str::to_owned);
                     cx.notify();
@@ -257,7 +296,7 @@ impl Collaboration {
             }),
         ];
         let mut room = Self {
-            owner, store, id, title, view: None, query, settings: false, fresh: false, editors: vec![],
+            owner, store, id, title, view: None, query, settings: false, topic, editors: vec![],
             scroll, error: None, loading: false, dirty: false, edit_revision: 0, _subscriptions: subscriptions,
         };
         room.refresh(window, cx);
@@ -273,8 +312,10 @@ impl Collaboration {
     }
 
     /// Serialize RPCs, coalescing invalidations during a call. Never let a late snapshot replace a newer page.
-    fn call(&mut self, method: &'static str, params: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn call(&mut self, method: &'static str, mut params: Value, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading { return; }
+        if matches!(method, "collab.get" | "collab.stop") { params["topic"] = json!(self.topic); }
+        let selection = self.store.read(cx).selections;
         let older = params["before"].is_number();
         let sent = params["text"].as_str().map(str::to_owned);
         let request = self.store.read(cx).call(method, params);
@@ -288,19 +329,29 @@ impl Collaboration {
                 match result {
                     Ok(view) => {
                         let initial = this.view.is_none();
-                        this.merge(view, older);
+                        let current = this.store.read(cx).selections == selection;
                         if method == "collab.configure" {
                             this.settings = false;
-                            this.fresh = false;
-                        } else if let Some(sent) = sent {
-                            this.fresh = false;
-                            let _ = this.owner.update(cx, |pane, cx| {
-                                if pane.collab_visible && pane.composer.read(cx).value().trim() == sent {
-                                    pane.composer.update(cx, |state, cx| state.set_value("", window, cx));
-                                }
-                            });
-                            this.scroll.set_follow_mode(FollowMode::Tail);
-                            this.scroll.scroll_to_end();
+                            this.dirty = true;
+                            if current && this.topic != 0 && this.view.as_ref().is_some_and(|v| v.members != view.members) {
+                                let _ = this.owner.update(cx, |pane, cx| pane.set_mode(true, window, cx));
+                            }
+                        } else {
+                            let topic = view.topic;
+                            this.merge(view, older);
+                            if let Some(sent) = sent {
+                                let _ = this.owner.update(cx, |pane, cx| {
+                                    if !current || !pane.collab_visible { return; }
+                                    if pane.composer.read(cx).value().trim() == sent {
+                                        pane.composer.update(cx, |state, cx| state.set_value("", window, cx));
+                                    }
+                                    if this.topic == 0 {
+                                        this.store.update(cx, |store, cx| store.select(Some(team_id(&this.id, topic)), cx));
+                                    }
+                                });
+                                this.scroll.set_follow_mode(FollowMode::Tail);
+                                this.scroll.scroll_to_end();
+                            }
                         }
                         if initial && this.view.as_ref().is_some_and(|v| v.members.is_empty()) {
                             this.edit(window, cx);

@@ -278,10 +278,43 @@ impl Session {
         std::iter::once(chat.cwd.clone()).chain(project.roots().into_iter().map(|root| root.path)).map(|path| canonical_path(Path::new(&path))).collect()
     }
 
+    /// External CLIs do their own tool execution. Check the targets they supply before resolving any prompt.
+    pub(super) fn external_denied(&self, approval: &PendingApproval, targets: &super::super::external::ApprovalTargets) -> bool {
+        let chat = self.chat();
+        let Some(id) = &chat.workspace_id else { return false };
+        let rules = self.services.settings.permission_rules(id);
+        let windows = self.services.env.windows;
+        if permissions::tool_denied(&approval.tool_name, &rules.deny_tools).is_some() { return true; }
+        if approval.reason == "command" && !rules.deny_commands.is_empty()
+            && targets.command.as_deref().is_none_or(|cmd| cmd.trim().is_empty() || permissions::command_denied(cmd, &rules.deny_commands, windows).is_some())
+        {
+            return true;
+        }
+        if rules.deny_paths.is_empty() { return false; }
+        let cwd = Path::new(&chat.cwd);
+        let mut paths = targets.paths.iter().chain(approval.path.iter()).chain(approval.workdir.iter());
+        paths.any(|path| permissions::path_denied(&cwd.join(path), cwd, &rules.deny_paths, windows).is_some())
+    }
+
     pub(super) async fn wait_for_approval(&self, approval: PendingApproval, cancel: &CancellationToken) -> Answer {
         let id = approval.tool_call_id.clone();
         let (settle, settled) = oneshot::channel();
-        self.inner.lock().unwrap().approvals.push(Approval { approval, settle });
+        let default = self.services.settings.default_permission();
+        {
+            // Decide and enqueue under the same lock as set_permission so a mode switch cannot strand a card.
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closing || cancel.is_cancelled() {
+                return refusal("Operation aborted", true, None);
+            }
+            let mode = inner.chat.permission.as_deref().unwrap_or(&default);
+            if mode == "auto" {
+                return Answer::Allow;
+            }
+            if mode == "read-only" && (matches!(approval.reason.as_str(), "command" | "file-change") || approval.tool_name == "permissions") {
+                return refusal(permissions::READ_ONLY_REASON, false, Some("mode"));
+            }
+            inner.approvals.push(Approval { approval, settle });
+        }
         self.publish_state();
         self.services.rpc.emit("sessions.changed", self.summary());
         tokio::select! {

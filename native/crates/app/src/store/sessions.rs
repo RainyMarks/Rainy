@@ -139,7 +139,42 @@ fn upsert_summary_in_place(summaries: &mut Vec<SessionSummary>, summary: Session
 }
 
 impl Store {
+    pub fn team_parent(&self, member: &str) -> Option<&SessionSummary> {
+        self.summaries.iter().find(|s| s.collaboration.as_ref().is_some_and(|chats| chats.iter().any(|c| c.session_id == member)))
+    }
+
+    /// History, search, archive and bulk actions use the same rows. Keep the actual member chats
+    /// available to the transcript and approval controls without listing them a second time.
+    pub fn history(&self) -> Rc<Vec<SessionSummary>> {
+        self.history.get_or_init(|| {
+            let mut members = std::collections::HashMap::new();
+            for s in self.summaries.iter() {
+                if let Some(links) = &s.collaboration {
+                    for link in links { members.insert(link.session_id.as_str(), s.id.as_str()); }
+                }
+            }
+            if members.is_empty() && self.archived_projects.is_empty() { return self.summaries.clone(); }
+            let waiting: std::collections::HashSet<_> = self.summaries.iter()
+                .filter(|s| s.awaiting_approval == Some(true)).filter_map(|s| members.get(s.id.as_str()).copied()).collect();
+            let mut visible = Vec::new();
+            for s in self.summaries.iter() {
+                if members.contains_key(s.id.as_str()) || self.archived_projects.iter().any(|w| s.workspace_id.as_ref() == Some(&w.workspace_id)) { continue; }
+                let mut row = s.clone();
+                if waiting.contains(s.id.as_str()) { row.awaiting_approval = Some(true); }
+                visible.push(row);
+            }
+            Rc::new(visible)
+        }).clone()
+    }
+
+    pub(super) fn projects_changed(&mut self, cx: &mut Context<Self>) {
+        self.history.take();
+        cx.emit(StoreEvent::SummariesChanged);
+        cx.notify();
+    }
+
     pub(super) fn set_summaries(&mut self, mut summaries: Vec<SessionSummary>, cx: &mut Context<Self>) {
+        self.history.take();
         if let Some(edits) = self.pending_summary_edits.take().filter(|ids| !ids.is_empty()) {
             summaries.retain(|s| !edits.contains(&s.id));
             summaries.extend(self.summaries.iter().filter(|s| edits.contains(&s.id)).cloned());
@@ -151,15 +186,21 @@ impl Store {
     }
 
     pub(super) fn upsert_summary(&mut self, summary: SessionSummary, cx: &mut Context<Self>) {
+        self.history.take();
+        let leave = summary.archived && self.selected.as_ref().is_some_and(|id| id == &summary.id
+            || summary.collaboration.as_ref().is_some_and(|links| links.iter().any(|s| &s.session_id == id)))
+            && self.summaries.iter().any(|old| old.id == summary.id && !old.archived);
         if let Some(edits) = &mut self.pending_summary_edits {
             edits.insert(summary.id.clone());
         }
         upsert_summary_in_place(Rc::make_mut(&mut self.summaries), summary);
+        if leave { self.select(None, cx); }
         cx.emit(StoreEvent::SummariesChanged);
         self.mark_read(cx);
     }
 
     pub(super) fn remove_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.history.take();
         if let Some(edits) = &mut self.pending_summary_edits {
             edits.insert(id.to_owned());
         }
@@ -414,7 +455,7 @@ impl Store {
     }
 
     pub fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        if let Some(id) = &id {
+        if let Some(id) = &id && rainy_protocol::team_key(id).is_none() {
             self.chat(id, cx);
             // An external agent's chat may run a team (a swarm, teamwork, sub-agents); a chat just made may not be
             // listed yet, and is asked as well.

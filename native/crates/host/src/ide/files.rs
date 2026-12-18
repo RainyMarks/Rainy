@@ -172,7 +172,10 @@ impl Files {
         match op {
             "directories.list" => return list_directories(text("path"), request["showHidden"].as_bool().unwrap_or(false)),
             "directories.create" => return create_directory(required("path")?),
-            "workspaces.list" => return Ok(Value::Array(self.projects.list().iter().map(|project| project.view()).collect())),
+            "workspaces.list" => {
+                let all = request["includeArchived"] == true;
+                return Ok(Value::Array(self.projects.list().iter().filter(|p| all || !p.archived()).map(|p| p.view()).collect()));
+            }
             "workspaces.open" => return Ok(self.projects.open(required("path")?, None)?.view()),
             "workspaces.attach" => return Ok(self.projects.attach(required("workspaceId")?, required("path")?, None)?.view()),
             "workspaces.removeRoot" => return Ok(self.projects.detach(required("workspaceId")?, required("rootId")?)?.view()),

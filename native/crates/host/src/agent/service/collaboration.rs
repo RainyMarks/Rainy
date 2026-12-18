@@ -1,6 +1,8 @@
 //! One live chat per member. Human messages wake the team. An explicit address wakes just the named peer.
 
-use std::collections::{HashMap, HashSet};
+mod history;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -16,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::Agent;
 use crate::agent::external::check_backend_ref;
-use crate::agent::session::summary_of;
 use crate::agent::store::{NewChat, valid_id};
 use crate::agent::util::truncate_bytes_ellipsis;
 use crate::error::{HostError, HostResult};
@@ -34,14 +35,18 @@ const MAX_HANDOFFS: usize = 16;
 struct Board {
     version: u8,
     revision: u64,
+    #[serde(default)]
+    roster_revision: u64,
     topic: u64,
     members: Vec<Collaborator>,
     posts: Vec<CollabPost>,
+    #[serde(default)]
+    threads: BTreeMap<u64, history::Thread>,
 }
 
 impl Default for Board {
     fn default() -> Self {
-        Self { version: 1, revision: 0, topic: 1, members: Vec::new(), posts: Vec::new() }
+        Self { version: 1, revision: 0, roster_revision: 0, topic: 1, members: Vec::new(), posts: Vec::new(), threads: BTreeMap::new() }
     }
 }
 
@@ -58,13 +63,13 @@ struct Room {
     path: PathBuf,
     id: String,
     board: Board,
-    run: Option<Run>,
+    runs: HashMap<u64, Run>,
 }
 
 type SharedRoom = Arc<Mutex<Room>>;
 
 #[derive(Default)]
-pub(super) struct Rooms(Mutex<HashMap<String, Weak<Mutex<Room>>>>);
+pub(super) struct Rooms(Arc<Mutex<HashMap<String, Weak<Mutex<Room>>>>>);
 
 fn invalid(zh: &str, en: &str) -> HostError {
     HostError::invalid(l(zh, en))
@@ -103,14 +108,20 @@ fn validate(members: &[Collaborator]) -> HostResult<()> {
 }
 
 impl Room {
-    fn view(&self, before: Option<usize>) -> CollabView {
-        let end = before.unwrap_or(self.board.posts.len()).min(self.board.posts.len());
+    fn view(&self, topic: Option<u64>, before: Option<usize>) -> CollabView {
+        let number = topic.unwrap_or(self.board.topic);
+        let thread = self.board.threads.get(&number);
+        let run = self.runs.get(&number);
+        let all = self.board.posts.iter().filter(|post| topic.is_none_or(|n| post.topic == n));
+        let len = all.clone().count();
+        let end = before.unwrap_or(len).min(len);
         let offset = end.saturating_sub(PAGE);
         CollabView {
-            workspace_id: self.id.clone(), revision: self.board.revision, topic: self.board.topic,
-            members: self.board.members.clone(), posts: self.board.posts[offset..end].to_vec(), offset,
-            running: self.run.is_some(),
-            active: self.run.as_ref().map(|run| run.active.clone()).unwrap_or_default(),
+            workspace_id: self.id.clone(), revision: self.board.revision, topic: number,
+            members: thread.map_or(&self.board.members, |t| &t.members).clone(),
+            posts: all.skip(offset).take(end - offset).cloned().collect(), offset,
+            running: run.is_some(), archived: thread.is_some_and(|t| t.archived),
+            active: run.map(|run| run.active.clone()).unwrap_or_default(),
         }
     }
 
@@ -130,10 +141,10 @@ impl Room {
         Ok(())
     }
 
-    fn post(&mut self, mut post: CollabPost) -> HostResult<()> {
-        post.topic = self.board.topic;
+    fn post(&mut self, topic: u64, mut post: CollabPost) -> HostResult<()> {
+        post.topic = topic;
         post.ts = now_ms();
-        post.model = self.board.members.iter().find(|m| m.name == post.from).map(|m| m.model.model.clone());
+        post.model = self.board.threads.get(&topic).and_then(|t| t.members.iter().find(|m| m.name == post.from)).map(|m| m.model.model.clone());
         self.board.posts.push(post);
         if let Err(error) = self.save() {
             self.board.posts.pop();
@@ -150,30 +161,36 @@ async fn access<T: Send + 'static>(room: &SharedRoom, f: impl FnOnce(&mut Room) 
 }
 
 impl Agent {
-    async fn room(self: &Arc<Self>, id: String) -> HostResult<SharedRoom> {
+    async fn room(&self, id: String) -> HostResult<SharedRoom> {
         if !valid_id(&id) || self.services.projects.get(&id).is_none() {
             return Err(missing_project());
         }
-        let agent = self.clone();
+        let rooms = self.rooms.0.clone();
+        let services = self.services.clone();
         tokio::task::spawn_blocking(move || {
-            let mut rooms = agent.rooms.0.lock().unwrap();
+            let mut rooms = rooms.lock().unwrap();
             if let Some(room) = rooms.get(&id).and_then(Weak::upgrade) {
                 return Ok(room);
             }
             rooms.retain(|_, room| room.strong_count() > 0);
-            let path = agent.services.env.home.join("collaboration").join(format!("project-{id}.v1.json"));
-            let board = read_json::<Board>(&path)?.unwrap_or_default();
+            let path = services.env.home.join("collaboration").join(format!("project-{id}.v1.json"));
+            let mut board = read_json::<Board>(&path)?.unwrap_or_default();
             if board.version != 1 {
                 return Err(invalid("无法读取此版本的协作记录。", "Unsupported discussion file version."));
             }
-            let room = Arc::new(Mutex::new(Room { path, id: id.clone(), board, run: None }));
+            board.index_threads(&services.store, &id);
+            let room = Arc::new(Mutex::new(Room { path, id: id.clone(), board, runs: HashMap::new() }));
             rooms.insert(id, Arc::downgrade(&room));
             Ok(room)
         }).await.map_err(|err| HostError::other(err.to_string()))?
     }
 
-    fn room_changed(&self, id: &str) {
-        self.services.rpc.emit("collab.changed", json!({ "workspaceId": id }));
+    fn room_changed(&self, room: &SharedRoom, topic: u64) {
+        let room = room.lock().unwrap();
+        if let Some(summary) = room.summary(topic) {
+            self.services.rpc.emit("sessions.changed", summary);
+        }
+        self.services.rpc.emit("collab.changed", json!({ "workspaceId": room.id, "topic": topic }));
     }
 
     /// The client names a model only. Never accept a CLI path, arguments or a session ID from a board message.
@@ -196,11 +213,10 @@ impl Agent {
         check_backend_ref(&ExternalBackendRef { kind: agent.kind, binary: agent.binary, args: agent.args, label: Some(agent.label) }).map(Some)
     }
 
-    fn member_session(&self, workspace: &str, board: &Board, member: &Collaborator) -> HostResult<String> {
+    fn member_session(&self, workspace: &str, thread: &history::Thread, member: &Collaborator) -> HostResult<String> {
         let cwd = self.cwd_for(Some(workspace)).ok_or_else(missing_project)?;
         let external_backend = self.member_backend(member)?;
-        let previous = board.posts.iter().rev().take_while(|p| p.topic == board.topic)
-            .find_map(|p| p.session_id.as_deref().filter(|_| p.from == member.name));
+        let previous = thread.speakers.iter().rev().find(|s| s.name == member.name).map(|s| s.session_id.as_str());
         if let Some(chat) = previous.and_then(|id| self.services.store.get(id))
             && chat.workspace_id.as_deref() == Some(workspace) && chat.cwd == cwd && !chat.archived
             && chat.model.as_ref() == Some(&member.model)
@@ -213,25 +229,31 @@ impl Agent {
             title: format!("{} · {}", member.name, l("项目协作", "Project team")),
             model: Some(member.model.clone()), permission: Some(self.services.settings.default_permission()), worktree: None, swarm: None, external_backend,
         })?;
-        self.services.rpc.emit("sessions.changed", summary_of(&chat, "idle", false));
         Ok(chat.id)
     }
 
     pub(super) fn register_collaboration(self: &Arc<Self>) {
+        self.on("projects.history", |agent, p: rainy_protocol::ProjectHistory| async move { agent.project_history(p).await });
         self.on("collab.get", |agent, p: CollabProject| async move {
             let room = agent.room(p.workspace_id).await?;
-            access(&room, move |r| Ok(r.view(p.before))).await
+            access(&room, move |r| {
+                if p.topic.is_some_and(|n| n != 0 && !r.board.threads.contains_key(&n)) { return Err(super::not_found_chat()); }
+                Ok(r.view(p.topic, p.before))
+            }).await
         });
         self.on("collab.configure", |agent, p: CollabConfig| async move {
             validate(&p.members)?;
             for member in &p.members {
                 agent.member_backend(member)?;
             }
+            let _opening = agent.opening.lock().await;
             let room = agent.room(p.workspace_id.clone()).await?;
+            if agent.services.projects.get(&p.workspace_id).is_some_and(|p| p.archived()) { return Err(missing_project()); }
             let view = access(&room, move |r| {
-                if r.run.is_some() { return Err(busy()); }
                 r.check(p.revision)?;
                 let old_topic = r.board.topic;
+                let roster_revision = r.board.roster_revision;
+                r.board.roster_revision = r.board.revision.saturating_add(1);
                 // A new roster must not automatically receive earlier discussions.
                 if !r.board.members.is_empty() && r.board.members != p.members {
                     r.board.topic = r.board.topic.saturating_add(1);
@@ -240,18 +262,19 @@ impl Agent {
                 if let Err(error) = r.save() {
                     r.board.members = old;
                     r.board.topic = old_topic;
+                    r.board.roster_revision = roster_revision;
                     return Err(error);
                 }
-                Ok(r.view(None))
+                Ok(r.view(None, None))
             }).await?;
-            agent.room_changed(&view.workspace_id);
+            agent.room_changed(&room, 0);
             Ok(view)
         });
         self.on("collab.stop", |agent, p: CollabProject| async move {
             let room = agent.room(p.workspace_id).await?;
-            access(&room, |r| {
-                if let Some(run) = &r.run { run.cancel.cancel(); }
-                Ok(r.view(None))
+            access(&room, move |r| {
+                if let Some(run) = r.runs.get(&p.topic.unwrap_or(r.board.topic)) { run.cancel.cancel(); }
+                Ok(r.view(p.topic, None))
             }).await
         });
         self.on("collab.send", |agent, p: CollabSend| async move { agent.send_collaboration(p).await });
@@ -263,74 +286,103 @@ impl Agent {
             return Err(invalid("请输入不超过 32 KiB 的消息。", "Enter a message of up to 32 KiB."));
         }
         let id = p.workspace_id;
+        let _opening = self.opening.lock().await;
         let room = self.room(id.clone()).await?;
+        if self.services.projects.get(&id).is_some_and(|p| p.archived()) { return Err(missing_project()); }
         let (view, start) = access(&room, move |r| {
-            validate(&r.board.members)?;
-            r.check(p.revision)?;
-            if r.run.as_ref().is_some_and(|run| p.new_topic || run.cancel.is_cancelled()) { return Err(busy()); }
+            // Explicit topics have immutable rosters. Replies elsewhere cannot invalidate a draft.
+            if p.topic.is_none() || (p.topic == Some(0) && p.revision < r.board.roster_revision) {
+                r.check(p.revision)?;
+            }
             let previous = r.board.topic;
-            if p.new_topic { r.board.topic = previous.saturating_add(1); }
-            if let Err(error) = r.post(CollabPost { text: p.text, ..Default::default() }) {
+            let fresh = p.new_topic || p.topic == Some(0);
+            let topic = if fresh && r.board.threads.contains_key(&previous) {
+                previous.checked_add(1).ok_or_else(super::not_found_chat)?
+            } else if fresh { previous } else { p.topic.unwrap_or(previous) };
+            if !fresh && p.topic.is_some() && !r.board.threads.contains_key(&topic) { return Err(super::not_found_chat()); }
+            if r.runs.get(&topic).is_some_and(|run| run.cancel.is_cancelled()) { return Err(busy()); }
+            let existing = r.board.threads.get(&topic);
+            if existing.is_some_and(|thread| thread.archived) {
+                return Err(invalid("请先恢复此协作对话。", "Restore this conversation before sending."));
+            }
+            let members = existing.map_or(&r.board.members, |thread| &thread.members).clone();
+            validate(&members)?;
+            let new = existing.is_none();
+            if new {
+                r.board.topic = topic;
+                r.board.threads.insert(topic, history::Thread::new(members.clone()));
+            }
+            if let Err(error) = r.post(topic, CollabPost { text: p.text, ..Default::default() }) {
+                if new { r.board.threads.remove(&topic); }
                 r.board.topic = previous;
                 return Err(error);
             }
-            let start = r.run.is_none();
-            let run = r.run.get_or_insert_default();
-            run.pending.extend(r.board.members.iter().map(|m| m.name.clone()));
+            let start = !r.runs.contains_key(&topic);
+            let run = r.runs.entry(topic).or_default();
+            run.pending.extend(members.iter().map(|m| m.name.clone()));
             if !start { run.wake.notify_one(); }
-            Ok((r.view(None), start))
+            Ok((r.view(p.topic.map(|_| topic), None), start))
         }).await?;
-        self.room_changed(&id);
+        let topic = view.topic;
+        self.room_changed(&room, topic);
         if start {
             let agent = self.clone();
             tokio::spawn(async move {
-                if let Err(error) = agent.work(&room, &id).await {
-                    let active = access(&room, |r| Ok(r.run.take().map(|run| run.active).unwrap_or_default())).await;
+                if let Err(error) = agent.work(&room, topic).await {
+                    let active = access(&room, move |r| Ok(r.runs.remove(&topic).map(|run| run.active).unwrap_or_default())).await;
                     for speaker in active.unwrap_or_default() {
                         if let Some(chat) = agent.live(&speaker.session_id) { chat.abort(); }
                     }
                     agent.services.rpc.emit("collab.error", json!({ "workspaceId": id, "message": error.message }));
-                    agent.room_changed(&id);
+                    agent.room_changed(&room, topic);
                 }
             });
         }
         Ok(view)
     }
 
-    /// A slow member never holds up another conversation. Only this task dispatches work for the project.
-    async fn work(self: &Arc<Self>, room: &SharedRoom, id: &str) -> HostResult<()> {
+    /// A slow member never holds up another conversation. Only this task dispatches work for this conversation.
+    async fn work(self: &Arc<Self>, room: &SharedRoom, topic: u64) -> HostResult<()> {
         let mut tasks = FuturesUnordered::new();
         let mut remaining = MAX_HANDOFFS;
         loop {
             let agent = self.clone();
             let batch = access(room, move |r| {
-                let Some(run) = &mut r.run else { return Ok(None) };
+                let Some(run) = r.runs.get_mut(&topic) else { return Ok(None) };
                 if run.cancel.is_cancelled() { run.pending.clear(); }
                 let (cancel, wake) = (run.cancel.clone(), run.wake.clone());
                 let mut jobs = Vec::new();
                 let mut errors = Vec::new();
-                for member in &r.board.members {
+                let thread = r.board.threads.get_mut(&topic).ok_or_else(super::not_found_chat)?;
+                let mut linked = false;
+                for member in &thread.members {
                     if run.active.iter().any(|a| a.name == member.name) || !run.pending.remove(&member.name) { continue; }
-                    match agent.member_session(&r.id, &r.board, member) {
+                    match agent.member_session(&r.id, thread, member) {
                         Ok(session_id) => {
                             let name = member.name.clone();
-                            run.active.push(CollabSpeaker { name: name.clone(), session_id: session_id.clone() });
+                            let speaker = CollabSpeaker { name: name.clone(), session_id: session_id.clone() };
+                            if !thread.speakers.contains(&speaker) {
+                                thread.speakers.push(speaker.clone());
+                                linked = true;
+                            }
+                            run.active.push(speaker);
                             jobs.push((name, session_id));
                         }
                         Err(e) => errors.push(CollabPost { from: member.name.clone(), notice: true, text: e.message, ..Default::default() }),
                     }
                 }
                 let idle = run.active.is_empty();
-                for error in errors { r.post(error)?; }
+                if linked { r.save()?; }
+                for error in errors { r.post(topic, error)?; }
                 if idle {
-                    if cancel.is_cancelled() { r.post(notice(l("协作已停止。", "Collaboration stopped.")))?; }
-                    r.run = None;
+                    if cancel.is_cancelled() { r.post(topic, notice(l("协作已停止。", "Collaboration stopped.")))?; }
+                    r.runs.remove(&topic);
                     return Ok(None);
                 }
-                let context = if jobs.is_empty() { String::new() } else { context(&r.board) };
+                let context = if jobs.is_empty() { String::new() } else { context(&r.board, topic) };
                 Ok(Some((cancel, wake, jobs, context)))
             }).await?;
-            self.room_changed(id);
+            self.room_changed(room, topic);
             let Some((cancel, wake, jobs, context)) = batch else { return Ok(()) };
             for (name, session_id) in jobs {
                 let prompt = prompt(&name, &context);
@@ -349,25 +401,25 @@ impl Agent {
             };
             let limited = remaining == 0;
             let delivery = access(room, move |r| {
-                let Some(run) = &mut r.run else { return Ok(None) };
+                let Some(run) = r.runs.get_mut(&topic) else { return Ok(None) };
                 run.active.retain(|a| a.name != from);
                 if run.cancel.is_cancelled() { return Ok(None); }
                 let (text, failed) = match reply { Ok(text) => (text, false), Err(e) => (e.message, true) };
-                let to = if failed { None } else { address(&text, &r.board.members, &from).map(str::to_owned) };
+                let to = if failed { None } else { address(&text, &r.board.threads.get(&topic).ok_or_else(super::not_found_chat)?.members, &from).map(str::to_owned) };
                 let post = CollabPost {
                     from, text: truncate_bytes_ellipsis(&text, HISTORY_BYTES), session_id: Some(session_id),
                     to: to.iter().cloned().collect(), notice: failed, ..Default::default()
                 };
                 // A status notice must never reset the loop guard. Keep a repeated reply in its chat only.
-                if to.is_some() && r.board.posts.iter().rev().take_while(|p| p.notice || !p.from.is_empty())
+                if to.is_some() && r.board.posts.iter().rev().filter(|p| p.topic == topic).take_while(|p| p.notice || !p.from.is_empty())
                     .any(|p| !p.notice && p.from == post.from && p.text == post.text) {
                     return Ok(None);
                 }
                 let update = run.active.iter().find(|a| Some(&a.name) == to.as_ref()).map(|a| (a.session_id.clone(), peer_update(&post)));
-                r.post(post)?;
+                r.post(topic, post)?;
                 let Some(to) = to else { return Ok(None) };
                 if limited {
-                    r.post(notice(l("已暂停自动转交，发送消息即可继续。", "Automatic handoffs paused. Send a message to continue.")))?;
+                    r.post(topic, notice(l("已暂停自动转交，发送消息即可继续。", "Automatic handoffs paused. Send a message to continue.")))?;
                     return Ok(None);
                 }
                 Ok(Some((to, update)))
@@ -375,11 +427,11 @@ impl Agent {
             if let Some((target, update)) = delivery {
                 remaining -= 1;
                 if let Some((session_id, text)) = update && let Some(session) = self.live(&session_id) {
-                    self.room_changed(id);
+                    self.room_changed(room, topic);
                     if session.steer_collaboration(text, &cancel).await { continue; }
                 }
                 access(room, move |r| {
-                    if let Some(run) = &mut r.run { run.pending.insert(target); }
+                    if let Some(run) = r.runs.get_mut(&topic) { run.pending.insert(target); }
                     Ok(())
                 }).await?;
             }
@@ -403,11 +455,11 @@ fn peer_update(post: &CollabPost) -> String {
 }
 
 /// Keep the current user request even if several long replies filled the history budget.
-fn context(board: &Board) -> String {
+fn context(board: &Board, topic: u64) -> String {
     let mut history = Vec::new();
     let mut remaining = HISTORY_BYTES;
     let mut have_user = false;
-    for post in board.posts.iter().rev().take_while(|p| p.topic == board.topic).filter(|p| !p.notice) {
+    for post in board.posts.iter().rev().filter(|p| p.topic == topic && !p.notice) {
         let user = post.from.is_empty();
         let text = truncate_bytes_ellipsis(&post.text, if user { MESSAGE_BYTES } else { 12 * 1024 });
         if text.len() > remaining && (!user || have_user) {
@@ -419,7 +471,7 @@ fn context(board: &Board) -> String {
         history.push(json!({ "author": if user { "user" } else { &post.from }, "text": text }));
     }
     history.reverse();
-    json!({"members":board.members, "messages":history}).to_string()
+    json!({"members":board.threads.get(&topic).map(|t| &t.members), "messages":history}).to_string()
 }
 
 fn prompt(name: &str, context: &str) -> String {

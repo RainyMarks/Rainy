@@ -766,7 +766,6 @@ impl Session {
 
     /// Change what the agent may do without asking; waiting calls follow the new mode.
     pub async fn set_permission(&self, mode: &str) -> HostResult<String> {
-        self.check_collaboration()?;
         if !matches!(mode, "read-only" | "ask" | "auto") {
             return Err(HostError::invalid("Unknown permission mode."));
         }
@@ -958,6 +957,7 @@ impl Session {
 pub fn summary_of(chat: &StoredChat, status: &str, awaiting_approval: bool) -> SessionSummary {
     SessionSummary {
         id: chat.id.clone(),
+        collaboration: None,
         workspace_id: chat.workspace_id.clone(),
         cwd: chat.cwd.clone(),
         title: chat.title.clone(),

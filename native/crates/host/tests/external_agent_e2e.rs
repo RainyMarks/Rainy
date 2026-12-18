@@ -79,7 +79,7 @@ def wait_response(expected_id):
             return msg["result"]
     return {}
 
-thread_id = "thread-codex-1"
+thread_seq = 0
 turn_seq = 0
 log_path = os.path.join(os.getcwd(), "codex_mock_log.jsonl")
 
@@ -122,18 +122,10 @@ for raw in sys.stdin:
                 ]
             }]
         }})
-    elif method == "thread/start":
-        send({"id": req_id, "result": {
-            "thread": {"id": thread_id},
-            "model": params.get("model") or "gpt-5.3-codex",
-            "modelProvider": "openai",
-            "cwd": params.get("cwd") or os.getcwd(),
-            "approvalPolicy": params.get("approvalPolicy") or "on-request",
-            "approvalsReviewer": "user",
-            "sandbox": {"type": "workspaceWrite"}
-        }})
-    elif method == "thread/resume":
-        tid = params.get("threadId") or thread_id
+    elif method in ("thread/start", "thread/resume"):
+        if method == "thread/start":
+            thread_seq += 1
+        tid = params.get("threadId") or f"thread-codex-{thread_seq}"
         send({"id": req_id, "result": {
             "thread": {"id": tid},
             "model": params.get("model") or "gpt-5.3-codex",
@@ -146,7 +138,7 @@ for raw in sys.stdin:
     elif method == "turn/start":
         turn_seq += 1
         turn_id = f"turn-{turn_seq}"
-        tid = params.get("threadId") or thread_id
+        tid = params["threadId"]
         text = ""
         for item in params.get("input") or []:
             if item.get("type") == "text":
@@ -156,16 +148,7 @@ for raw in sys.stdin:
 
         if "slow_turn" in text:
             send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "msg-slow", "delta": "working..."}})
-            for inner_raw in sys.stdin:
-                inner_raw = inner_raw.strip()
-                if not inner_raw:
-                    continue
-                inner = json.loads(inner_raw)
-                if inner.get("method") == "turn/interrupt":
-                    record({"method": "turn/interrupt", "params": inner.get("params")})
-                    send({"id": inner.get("id"), "result": {}})
-                    send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted"}}})
-                    break
+            # One app-server serves multiple threads. Keep reading requests until this turn is interrupted.
         elif "live_case" in text:
             record({"waiting_for_peer": True})
             for line in sys.stdin:
@@ -252,6 +235,7 @@ for raw in sys.stdin:
         send({"id": req_id, "error": {"code": -32001, "message": "turn already finished"}})
     elif method == "turn/interrupt":
         send({"id": req_id, "result": {}})
+        send({"method": "turn/completed", "params": {"threadId": params["threadId"], "turn": {"id": params["turnId"], "status": "interrupted"}}})
 "#;
 
 const MOCK_ACP_PY: &str = r#"
@@ -318,6 +302,7 @@ for raw in sys.stdin:
                 "availableModes": [
                     {"id": "default", "name": "Default"},
                     {"id": "accept-edits", "name": "Accept Edits"},
+                    {"id": "auto", "name": "Auto"},
                     {"id": "plan", "name": "Plan"}
                 ]
             },
@@ -384,6 +369,23 @@ for raw in sys.stdin:
                 answer = "@Astra: camera split"
             send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}}})
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
+        elif "permission_checks" in text:
+            answers = []
+            for index, tool in enumerate([
+                {"kind":"read", "rawInput":{"Path":"../notes/paper.md"}},
+                {"kind":"execute", "rawInput":{"CommandLine":"echo hello"}},
+                {"kind":"execute", "rawInput":{"command":"echo blocked"}},
+                {"kind":"edit", "locations":[{"path":"ok.txt"}, {"path":"private.txt"}]},
+                {"kind":"fetch"},
+            ]):
+                call = f"check-{index}"
+                send({"id":call,"method":"session/request_permission","params":{
+                    "sessionId":sid,"toolCall":dict(tool,toolCallId=call),
+                    "options":[{"optionId":k,"kind":k,"name":k} for k in ["allow_always","allow_once","reject_once"]]
+                }})
+                answers.append(wait_response(call)["outcome"]["optionId"])
+            send({"method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",".join(answers)}}}})
+            send({"id":req_id,"result":{"stopReason":"end_turn"}})
         elif "reject_perm" in text:
             send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "acp-tc-2", "title": "Run rm", "kind": "execute", "rawInput": {"command": "rm -rf tmp"}}}})
             send({"id": "acp-perm-2", "method": "session/request_permission", "params": {
@@ -423,6 +425,125 @@ for raw in sys.stdin:
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
 "#;
 
+async fn mock_team(rpc: &mut RpcSession, dir: &Path) -> Vec<Value> {
+    let mut members = Vec::new();
+    for (kind, name, model, script) in [
+        ("codex", "Astra", "gpt-5.3-codex", MOCK_CODEX_PY),
+        ("antigravity", "Neon", "gemini-3-pro", MOCK_ACP_PY),
+    ] {
+        let binary = write_mock_cli(dir, &format!("mock-{kind}"), script);
+        rpc.call("external.configure", json!({"config":{"kind":kind,"enabled":true,"binary":binary,"args":[],"defaultModel":model}})).await.unwrap();
+        rpc.call("external.probe", json!({"kind":kind,"cwd":dir})).await.unwrap();
+        members.push(json!({"name":name,"model":{"provider":format!("external:{kind}"),"model":model}}));
+    }
+    members
+}
+
+#[tokio::test]
+async fn team_defaults_to_auto_without_per_tool_prompts_or_permanent_grants() {
+    let work = tempfile::tempdir().unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let ws = rpc.call("ide", json!({"op":"workspaces.open","path":work.path()})).await.unwrap();
+    let id = &ws["workspaceId"];
+    assert_eq!(rpc.call("security.status", json!({})).await.unwrap()["defaultMode"], "auto");
+    for (kind, rule) in [("denyCommand", "echo blocked"), ("denyPath", "private.txt"), ("denyTool", "web_fetch")] {
+        rpc.call("security.addRule", json!({"workspaceId":id,"kind":kind,"rule":rule})).await.unwrap();
+    }
+    let members = mock_team(&mut rpc, work.path()).await;
+    rpc.call("collab.configure", json!({"workspaceId":id,"members":members,"revision":0})).await.unwrap();
+    rpc.call("collab.send", json!({"workspaceId":id,"revision":1,"text":"permission_checks deny_file"})).await.unwrap();
+    let board = rpc.wait_for_room(&json!({"workspaceId":id}), false).await;
+    let posts = board["posts"].as_array().unwrap();
+    assert!(posts.iter().any(|p| p["text"] == "Decision=accept"), "{posts:?}");
+    assert!(posts.iter().any(|p| p["text"] == "allow_once,allow_once,reject_once,reject_once,reject_once"), "{posts:?}");
+    let log = std::fs::read_to_string(work.path().join("acp_mock_log.jsonl")).unwrap();
+    assert!(log.contains(r#""modeId": "auto""#));
+    rpc.call("security.setDefault", json!({"mode":"ask"})).await.unwrap();
+    let solo = rpc.call("sessions.create", json!({"workspaceId":id})).await.unwrap();
+    let chat = rpc.call("sessions.get", json!({"sessionId":solo["id"]})).await.unwrap();
+    assert_eq!(chat["permission"], "ask");
+    let original = rpc.call("sessions.get", json!({"sessionId":posts[1]["sessionId"]})).await.unwrap();
+    assert_eq!(original["permission"], "auto");
+
+    // An explicit switch while the member waits must release the first read and handle subsequent requests.
+    let neon = &posts.iter().find(|p| p["from"] == "Neon").unwrap()["sessionId"];
+    rpc.call("chat.setPermission", json!({"sessionId":neon,"mode":"ask"})).await.unwrap();
+    rpc.call("collab.send", json!({"workspaceId":id,"revision":board["revision"],"text":"repeat checks"})).await.unwrap();
+    loop {
+        let (event, state) = rpc.next_event(Duration::from_secs(10)).await;
+        if event == "session.state" && state["sessionId"] == *neon && state["approvals"][0].is_object() {
+            assert_eq!(state["approvals"][0]["toolName"], "read");
+            break;
+        }
+    }
+    rpc.call("chat.setPermission", json!({"sessionId":neon,"mode":"auto"})).await.unwrap();
+    let finished = rpc.wait_for_room(&json!({"workspaceId":id}), false).await;
+    assert_eq!(finished["posts"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn team_history_is_independent_and_project_actions_preserve_files() {
+    let work = tempfile::tempdir().unwrap();
+    let sentinel = work.path().join("keep.txt");
+    std::fs::write(&sentinel, "research data").unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let open = json!({"op":"workspaces.open","path":work.path()});
+    let ws = rpc.call("ide", open.clone()).await.unwrap();
+    let id = &ws["workspaceId"];
+    let project = json!({"workspaceId":id});
+    let action = |name: &str| json!({"workspaceId":id,"action":name});
+    let topic = |n: u64| json!({"workspaceId":id,"topic":n});
+    let members = mock_team(&mut rpc, work.path()).await;
+    rpc.call("collab.configure", json!({"workspaceId":id,"members":members,"revision":0})).await.unwrap();
+    let start = |text: &str| json!({"workspaceId":id,"topic":0,"revision":1,"text":text});
+    rpc.call("collab.send", start("slow_turn")).await.unwrap();
+    let first = rpc.wait_for_room(&topic(1), true).await;
+    assert!(rpc.call("projects.history", action("delete")).await.is_err());
+    assert_eq!(rpc.call("collab.get", topic(0)).await.unwrap()["posts"], json!([]));
+    rpc.call("collab.send", start("collab_case")).await.unwrap();
+    let second = rpc.wait_for_room(&topic(2), false).await;
+    assert_eq!(second["posts"].as_array().unwrap().len(), 5);
+    assert!(!second.to_string().contains("slow_turn"));
+    assert_ne!(first["active"][0]["sessionId"], second["posts"][1]["sessionId"]);
+    assert_eq!(rpc.call("collab.stop", topic(1)).await.unwrap()["running"], true);
+    rpc.wait_for_room(&topic(1), false).await;
+    let rows = rpc.call("sessions.list", project.clone()).await.unwrap();
+    let team = |title: &str| rows.as_array().unwrap().iter().find(|c| c["title"] == title).unwrap();
+    assert_eq!(team("collab_case")["collaboration"].as_array().unwrap().len(), 2);
+    rpc.call("sessions.delete", json!({"sessionId":team("slow_turn")["id"]})).await.unwrap();
+    assert!(rpc.call("collab.get", topic(1)).await.is_err());
+    assert_eq!(rpc.call("sessions.list", project.clone()).await.unwrap().as_array().unwrap().len(), 3);
+    let main = &team("collab_case")["id"];
+    rpc.call("sessions.rename", json!({"sessionId":main,"title":"Study"})).await.unwrap();
+    rpc.call("sessions.pin", json!({"sessionId":main,"pinned":true})).await.unwrap();
+    rpc.call("sessions.archive", json!({"sessionId":main,"archived":true})).await.unwrap();
+    assert_eq!(rpc.call("collab.get", topic(2)).await.unwrap()["archived"], true);
+    rpc.call("sessions.archive", json!({"sessionId":main,"archived":false})).await.unwrap();
+    let solo = rpc.call("sessions.create", project.clone()).await.unwrap();
+    rpc.call("sessions.archive", json!({"sessionId":solo["id"],"archived":true})).await.unwrap();
+    let other = rpc.call("sessions.create", json!({})).await.unwrap();
+    rpc.call("projects.history", action("archive")).await.unwrap();
+    assert_eq!(rpc.call("ide", json!({"op":"workspaces.list"})).await.unwrap(), json!([]));
+    assert_eq!(rpc.call("ide", json!({"op":"workspaces.list","includeArchived":true})).await.unwrap()[0]["archived"], true);
+    assert!(rpc.call("collab.send", start("hidden")).await.is_err());
+    assert!(rpc.call("sessions.create", project.clone()).await.is_err());
+    rpc.call("projects.history", action("restore")).await.unwrap();
+    let rows = rpc.call("sessions.list", project.clone()).await.unwrap();
+    let rows = rows.as_array().unwrap();
+    assert!(rows.iter().any(|s| s["id"] == *main && s["pinned"] == true && s["title"] == "Study" && s["archived"] == false));
+    assert!(rows.iter().any(|s| s["id"] == solo["id"] && s["archived"] == true));
+    rpc.call("projects.history", action("archive")).await.unwrap();
+    assert_eq!(rpc.call("ide", open.clone()).await.unwrap()["workspaceId"], *id);
+    rpc.call("projects.history", action("delete")).await.unwrap();
+    let left = rpc.call("sessions.list", json!({})).await.unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    assert_eq!(left[0]["id"], other["id"]);
+    assert_ne!(rpc.call("ide", open).await.unwrap()["workspaceId"], *id);
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "research data");
+}
+
 #[tokio::test]
 async fn project_collaboration_across_cli_chats() {
     let work = tempfile::tempdir().unwrap();
@@ -431,16 +552,7 @@ async fn project_collaboration_across_cli_chats() {
     let cwd = work.path().to_string_lossy();
     let ws = rpc.call("ide", json!({"op":"workspaces.open","path":cwd})).await.unwrap();
     let project = json!({"workspaceId":ws["workspaceId"]});
-    let mut members = Vec::new();
-    for (kind, name, model, script) in [
-        ("codex", "Astra", "gpt-5.3-codex", MOCK_CODEX_PY),
-        ("antigravity", "Neon", "gemini-3-pro", MOCK_ACP_PY),
-    ] {
-        let binary = write_mock_cli(work.path(), &format!("mock-{kind}"), script);
-        rpc.call("external.configure", json!({"config":{"kind":kind,"enabled":true,"binary":binary,"args":[],"defaultModel":model}})).await.unwrap();
-        rpc.call("external.probe", json!({"kind":kind,"cwd":cwd})).await.unwrap();
-        members.push(json!({"name":name,"model":{"provider":format!("external:{kind}"),"model":model}}));
-    }
+    let members = mock_team(&mut rpc, work.path()).await;
     let mut config = json!({"workspaceId":ws["workspaceId"],"members":members,"revision":0});
     rpc.call("collab.configure", config.clone()).await.unwrap();
     assert!(rpc.call("collab.configure", config.clone()).await.is_err());

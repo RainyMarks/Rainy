@@ -976,7 +976,8 @@ fn handle_codex_request(
                 workdir,
                 agent,
             };
-            spawn_approval_bridge(rpc, req.id, approval, events, cancel, turn_done, json!({ "decision": "decline" }), decision_reply);
+            let targets = super::ApprovalTargets { command, ..Default::default() };
+            spawn_approval_bridge(rpc, req.id, approval, targets, events, cancel, turn_done, json!({ "decision": "decline" }), decision_reply);
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
             let item_id = req
@@ -997,7 +998,7 @@ fn handle_codex_request(
                 workdir: None,
                 agent,
             };
-            spawn_approval_bridge(rpc, req.id, approval, events, cancel, turn_done, json!({ "decision": "decline" }), decision_reply);
+            spawn_approval_bridge(rpc, req.id, approval, Default::default(), events, cancel, turn_done, json!({ "decision": "decline" }), decision_reply);
         }
         "item/permissions/requestApproval" => {
             let item_id = req
@@ -1017,7 +1018,7 @@ fn handle_codex_request(
                 workdir: None,
                 agent,
             };
-            spawn_approval_bridge(rpc, req.id, approval, events, cancel, turn_done, json!({ "permissions": {} }), move |decision| match decision {
+            spawn_approval_bridge(rpc, req.id, approval, Default::default(), events, cancel, turn_done, json!({ "permissions": {} }), move |decision| match decision {
                 Some(ApprovalDecision::Allow) => json!({ "permissions": requested, "scope": "turn" }),
                 Some(ApprovalDecision::AllowSession) => json!({ "permissions": requested, "scope": "session" }),
                 Some(ApprovalDecision::Deny) | None => json!({ "permissions": {} }),

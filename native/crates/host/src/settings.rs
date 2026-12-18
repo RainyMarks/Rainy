@@ -659,7 +659,8 @@ impl Settings {
     }
 
     pub fn default_permission(&self) -> String {
-        self.inner.lock().unwrap().data.security.as_ref().and_then(|security| security.default_mode.clone()).unwrap_or_else(|| "ask".into())
+        self.inner.lock().unwrap().data.security.as_ref().and_then(|security| security.default_mode.clone())
+            .unwrap_or_else(|| rainy_protocol::DEFAULT_PERMISSION_MODE.into())
     }
 
     pub fn set_default_permission(&self, mode: &str) -> HostResult<String> {

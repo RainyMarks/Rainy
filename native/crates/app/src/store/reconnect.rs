@@ -61,6 +61,8 @@ impl Store {
         self.pending_reconnected = true;
         if !connected.same_target {
             self.summaries = Default::default();
+            self.archived_projects.clear();
+            self.history.take();
             self.chats.clear();
             self.chat_used.clear();
             self.reading.clear();

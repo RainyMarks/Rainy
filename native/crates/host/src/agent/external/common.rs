@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::{JsonRpcClient, JsonRpcError};
-use super::{ApprovalDecision, ExternalEvent};
+use super::{ApprovalDecision, ApprovalTargets, ExternalEvent};
 use crate::error::HostError;
 use crate::locale::l;
 
@@ -92,12 +92,13 @@ pub fn push_bounded_tail(buf: &mut String, chunk: &str, max_chars: usize) {
     }
 }
 
-/// Forward a reverse approval request to the UI and reply to the external agent once decided or cancelled.
+/// The session decides from the live permission mode before considering a UI prompt.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_approval_bridge<F>(
     rpc: &Arc<JsonRpcClient>,
     req_id: Value,
     approval: PendingApproval,
+    targets: ApprovalTargets,
     events: &mpsc::UnboundedSender<ExternalEvent>,
     cancel: &CancellationToken,
     turn_done: &CancellationToken,
@@ -107,10 +108,7 @@ pub fn spawn_approval_bridge<F>(
     F: FnOnce(Option<ApprovalDecision>) -> Value + Send + 'static,
 {
     let (tx, rx) = oneshot::channel::<ApprovalDecision>();
-    if events
-        .send(ExternalEvent::ApprovalRequested { approval, respond: Arc::new(Mutex::new(Some(tx))) })
-        .is_err()
-    {
+    if events.send(ExternalEvent::ApprovalRequested { approval, targets, respond: tx }).is_err() {
         let _ = rpc.reply_result(&req_id, fallback);
         return;
     }
@@ -119,9 +117,10 @@ pub fn spawn_approval_bridge<F>(
     let turn_done = turn_done.clone();
     tokio::spawn(async move {
         let decision = tokio::select! {
-            ans = rx => ans.ok(),
+            biased;
             () = cancel.cancelled() => None,
             () = turn_done.cancelled() => None,
+            ans = rx => ans.ok(),
         };
         let reply = build_reply(decision);
         let _ = rpc.reply_result(&req_id, reply);

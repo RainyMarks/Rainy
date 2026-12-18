@@ -240,6 +240,8 @@ pub struct Store {
     /// Every chat, most recently updated first. Shared, so a view takes the list for a frame without copying it;
     /// a change copies it only while a view still holds the old one.
     pub summaries: Rc<Vec<SessionSummary>>,
+    pub archived_projects: Vec<rainy_protocol::IdeWorkspace>,
+    history: std::cell::OnceCell<Rc<Vec<SessionSummary>>>,
     /// IDs edited while the sidebar's initial list is in flight (including removals).
     pending_summary_edits: Option<HashSet<String>>,
     bootstrap: u64,
@@ -387,6 +389,8 @@ impl Store {
                 team_used: HashMap::new(),
                 team_tick: 0,
                 summaries: Rc::default(),
+                archived_projects: Vec::new(),
+                history: Default::default(),
                 pending_summary_edits: None,
                 bootstrap: 0,
                 models_updated: false,

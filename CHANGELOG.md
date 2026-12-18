@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.1.3 · 2026-12-18
+
+- **One sidebar entry per team conversation.** Open a member tab to inspect tools, approvals and changes. Use Back to team chat to return. Ctrl+N starts a separate conversation with the same roster.
+- **Archive a project or delete its history.** Restoring a project preserves pins and individually archived chats. Confirming deletion clears all Rainy chats and discussions for that project. Project files and Git worktrees stay on disk.
+- **Full auto handles repeated approval requests.** New chats and team members default to Full auto unless you chose another mode. Rainy handles requests from Codex and Antigravity one at a time and honors saved Ask and Read-only modes and project deny rules.
+
 ## 5.1.2 · 2026-12-17
 
 - **Automatic model refresh.** Rainy shows the cached list at startup, then asks Codex and Antigravity for the current account’s models and reasoning levels. It checks again every 15 minutes while open. Chat and project collaboration use the same catalog.

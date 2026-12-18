@@ -5,14 +5,14 @@
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::store::ide::Ide;
 use crate::ui::motion::{self, OnBounds as _};
 use crate::ui::workbench::WorkbenchHandle;
-use crate::ui::{tr, trf};
+use crate::ui::tr;
 
 pub mod swarm;
 
@@ -196,7 +196,7 @@ pub fn mode_switch(mode: Mode, _cx: &App) -> impl IntoElement + use<> {
 }
 
 /// `button`, naming the shown project, with the project menu: the projects to switch to, open a folder (on Windows or
-/// on the execution host), add a folder to the project and remove it from the list.
+/// on the execution host), attach a folder, archive a project or delete its records.
 pub fn with_project_menu(button: Button, cx: &App) -> impl IntoElement + use<> {
     let handle = Ide::global(cx);
     let ide = handle.read(cx);
@@ -219,32 +219,17 @@ pub fn with_project_menu(button: Button, cx: &App) -> impl IntoElement + use<> {
             .item(PopupMenuItem::new(tr(cx, "ide.ideWslFolder")).on_click(|_, window, cx| crate::ui::ide::browse_folder(window, cx)));
         if let Some(current) = current.clone() {
             menu = menu.item(PopupMenuItem::new(tr(cx, "ide.ideAddFolder")).on_click(|_, window, cx| crate::ui::ide::choose_folder_to_attach(window, cx)));
-            let handle = handle.clone();
-            let title = workspaces.iter().find(|w| w.workspace_id == current).map(|w| w.title.clone()).unwrap_or_default();
-            menu = menu.item(PopupMenuItem::new(tr(cx, "ide.ideRemoveWorkspace")).on_click(move |_, window, cx| {
-                confirm_remove(handle.clone(), current.clone(), title.clone(), window, cx);
-            }));
+            if let Some(project) = workspaces.iter().find(|w| w.workspace_id == current).cloned() {
+                let archive = project.clone();
+                menu = menu.item(PopupMenuItem::new(tr(cx, "agent.archiveProject")).on_click(move |_, window, cx| {
+                    crate::ui::manage::archive_project(&archive, window, cx);
+                })).item(PopupMenuItem::new(tr(cx, "agent.deleteRecords")).on_click(move |_, window, cx| {
+                    crate::ui::manage::confirm_delete_projects(vec![project.clone()], |_| {}, window, cx);
+                }));
+            }
         }
         menu
     })
-}
-
-/// Confirm, then remove a project from the list; its files stay on disk.
-pub(crate) fn confirm_remove(ide: Entity<Ide>, workspace_id: String, title: String, window: &mut Window, cx: &mut App) {
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let (ide, workspace_id) = (ide.clone(), workspace_id.clone());
-        alert
-            .title(tr(cx, "ide.ideRemoveWorkspace"))
-            .description(trf(cx, "ide.ideRemoveWorkspaceDescription", &[("title", &title)]))
-            .ok_text(tr(cx, "ide.ideConfirm"))
-            .cancel_text(tr(cx, "ide.ideCancel"))
-            .show_cancel(true)
-            .on_ok(move |_, window, cx| {
-                let id = workspace_id.clone();
-                ide.update(cx, |ide, cx| ide.remove_workspace(id, window, cx));
-                true
-            })
-    });
 }
 
 /// Bring the editor into view after a file was opened for the user (from a tool card, a link or a change to review):

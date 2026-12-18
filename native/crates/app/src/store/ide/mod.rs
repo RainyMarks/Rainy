@@ -293,7 +293,7 @@ impl Ide {
                 });
             }
         }));
-        let list = self.request::<Vec<IdeWorkspace>>(json!({ "op": "workspaces.list" }), cx);
+        let list = self.request::<Vec<IdeWorkspace>>(json!({ "op": "workspaces.list", "includeArchived": true }), cx);
         let selection = self.request::<WorkspaceSelection>(json!({ "op": "state.selection.read" }), cx);
         let default_workspace = self
             .store
@@ -305,7 +305,7 @@ impl Ide {
             let (list, selection) = (list.await, selection.await);
             let shown = this.update_in(cx, |this, window, cx| {
                 match list {
-                    Ok(workspaces) => this.workspaces = workspaces,
+                    Ok(workspaces) => this.set_projects(workspaces, cx),
                     Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
                 }
                 let selected = selection.ok().and_then(|selection| selection.workspace_id);
@@ -346,7 +346,7 @@ impl Ide {
         cx.notify();
 
         let Some(handle) = self.window else { return };
-        let list = rpc.request::<Vec<IdeWorkspace>>("ide", json!({ "op": "workspaces.list" }));
+        let list = rpc.request::<Vec<IdeWorkspace>>("ide", json!({ "op": "workspaces.list", "includeArchived": true }));
         let selection = rpc.request::<WorkspaceSelection>("ide", json!({ "op": "state.selection.read" }));
         let default_workspace = self
             .store
@@ -360,7 +360,7 @@ impl Ide {
             let next = handle.update(cx, |_, window, cx| {
                 ide.update(cx, |this, cx| {
                     match list {
-                        Ok(workspaces) => this.workspaces = workspaces,
+                        Ok(workspaces) => this.set_projects(workspaces, cx),
                         Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
                     }
                     let selected = selection.ok().and_then(|selection| selection.workspace_id);
@@ -386,6 +386,15 @@ impl Ide {
         .detach();
     }
 
+    fn set_projects(&mut self, workspaces: Vec<IdeWorkspace>, cx: &mut Context<Self>) {
+        let (archived, active) = workspaces.into_iter().partition(|w| w.archived);
+        self.workspaces = active;
+        self.store.update(cx, |store, cx| {
+            store.archived_projects = archived;
+            store.projects_changed(cx);
+        });
+    }
+
     /// Register a folder as a project and open it.
     pub fn open_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open_folder_task(path, window, cx).detach();
@@ -399,6 +408,10 @@ impl Ide {
             let shown = this.update_in(cx, |this, window, cx| match result {
                 Ok(workspace) => {
                     this.workspaces.retain(|w| w.workspace_id != workspace.workspace_id);
+                    this.store.update(cx, |store, cx| {
+                        store.archived_projects.retain(|w| w.workspace_id != workspace.workspace_id);
+                        store.projects_changed(cx);
+                    });
                     this.workspaces.push(workspace.clone());
                     Some(this.select_task(workspace, window, cx))
                 }
@@ -490,8 +503,7 @@ impl Ide {
                 let reads: Vec<Task<()>> = tabs.iter().map(|key| this.open_task(key.clone(), false, window, cx)).collect();
                 this.active = active.filter(|key| tabs.contains(key)).or_else(|| tabs.first().cloned());
                 // A project in team mode opens the shared conversation, even after inspecting a member chat.
-                let last = this.state.as_ref().filter(|_| !this.collaborating())
-                    .and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
+                let last = this.state.as_ref().and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
                 let skip = std::mem::take(&mut this.fresh) | SKIP_LAST_CHAT.swap(false, Ordering::Relaxed);
                 this.pending_session = if skip { None } else { Some(last) };
                 this.restore_session(cx);
@@ -607,7 +619,8 @@ impl Ide {
         store.update(cx, |store, cx| {
             let belongs = |chat: &String| store.summaries.iter().any(|s| s.id == *chat && s.workspace_id.as_deref() == Some(workspace.as_str()));
             if !store.selected.as_ref().is_some_and(belongs) {
-                let chosen = last.filter(belongs);
+                let chosen = last.filter(belongs).map(|id| store.team_parent(&id).map_or(id, |team| team.id.clone()))
+                    .filter(|id| store.summaries.iter().any(|s| s.id == *id && !s.archived));
                 store.select(chosen, cx);
             }
         });
@@ -709,27 +722,44 @@ impl Ide {
         .detach();
     }
 
-    pub fn remove_workspace(&mut self, workspace_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let request = self.request::<Value>(json!({ "op": "workspaces.remove", "workspaceId": workspace_id }), cx);
+    pub fn project_history(&mut self, workspace_id: String, action: rainy_protocol::ProjectHistoryAction, window: &mut Window, cx: &mut Context<Self>) {
+        use rainy_protocol::ProjectHistoryAction::{Archive, Restore};
+        use gpui_kit::component::{WindowExt as _, notification::Notification};
+        let save = (self.workspace_id().as_ref() == Some(&workspace_id)).then(|| self.flush_now(cx));
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(_) => {
-                        this.workspaces.retain(|w| w.workspace_id != workspace_id);
-                        if this.workspace_id().as_deref() == Some(workspace_id.as_str()) {
-                            this.workspace = None;
-                            this.state = None;
-                            this.clear_workspace_state();
-                            cx.emit(IdeEvent::WorkspaceChanged);
-                        }
-                    }
-                    Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
+            let result: Result<IdeWorkspace, String> = async {
+                if let Some(save) = save { save.await?; }
+                let args = rainy_protocol::ProjectHistory { workspace_id: workspace_id.clone(), action };
+                let call = store.read_with(cx, |store, _| store.call("projects.history", json!(args)));
+                let reply = call.await.map_err(|e| e.message)?;
+                serde_json::from_value(reply).map_err(|e| e.to_string())
+            }.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let project = match result {
+                    Ok(project) => project,
+                    Err(error) => { window.push_notification(Notification::error(error), cx); return; }
+                };
+                this.workspaces.retain(|w| w.workspace_id != workspace_id);
+                if action == Restore { this.workspaces.insert(0, project.clone()); }
+                let leaving = action != Restore && this.workspace_id().as_ref() == Some(&workspace_id);
+                if leaving {
+                    this.pending_session = None;
+                    this.workspace = None;
+                    this.state = None;
+                    this.loading = false;
+                    this.clear_workspace_state();
+                    cx.emit(IdeEvent::WorkspaceChanged);
                 }
+                store.update(cx, |store, cx| {
+                    store.archived_projects.retain(|w| w.workspace_id != workspace_id);
+                    if action == Archive { store.archived_projects.push(project); }
+                    if leaving { store.select(None, cx); }
+                    store.projects_changed(cx);
+                });
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
 
     pub fn activate(&mut self, key: String, cx: &mut Context<Self>) {
@@ -797,7 +827,7 @@ mod tests {
 
     #[test]
     fn opens_a_launched_file_in_the_project_that_holds_it_most_closely() {
-        let project = |id: &str, path: &str, roots: Option<Vec<WorkspaceRoot>>| IdeWorkspace { workspace_id: id.into(), path: path.into(), title: id.into(), roots, pinned: false };
+        let project = |id: &str, path: &str, roots: Option<Vec<WorkspaceRoot>>| IdeWorkspace { workspace_id: id.into(), path: path.into(), title: id.into(), roots, pinned: false, archived: false };
         let notes = project("notes", r"C:\Users\me\Notes", None);
         let daily = project("daily", r"C:\Users\me\Notes\daily", None);
         let linux = project("linux", "/home/me/src", None);

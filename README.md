@@ -13,7 +13,7 @@ with an editor, Office previews and SSH remote development, in one ~16.4 MB Wind
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.1.2-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.1.3-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -77,7 +77,7 @@ Claude gets Anthropic's prompting guidance and Claude Code's tools, GPT edits wi
 
 **Hands-on, and on a leash**
 
-The agent edits files, runs commands and searches the web. It asks before commands by default, and you keep or undo every change it made.
+New chats default to Full auto. The agent can run commands, call tools and change files outside the project without prompting. Choose Ask in Settings → Security to review requests.
 
 </td>
 </tr>
@@ -122,7 +122,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 ### An AI agent: let it work, keep the final say
 
 - **Real work**: reads, searches and edits project files, inspects LSP diagnostics (`lsp_diagnostics`, `symbol_outline`, `module_deps`), runs commands, searches the web and reads pages through DeepSeek, and remembers the project across chats.
-- **Permissions, security rules and hooks**: each chat runs read-only, asks before commands/MCP tools/out-of-project access (the default), or runs fully automatically; **Settings → Security** manages per-project Allow/Deny wildcard rules (Deny always wins), trusted workspaces and `.rainy/hooks.json` lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`).
+- **Permissions, security rules and hooks**: each chat can use Read-only, Ask or Full auto (the default). **Settings → Security** manages per-project Allow/Deny wildcard rules (Deny always wins), trusted workspaces and `.rainy/hooks.json` lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`).
 - **Review every change**: the files it changed are listed above the message box; review changes hunk by hunk or side by side, and keep or undo each change in the editor. GBK and UTF-16 files keep their encoding.
 - **Checks its own work**: development servers keep running in the background; after changing a web app, the agent opens it in a local preview, reads the page, console errors and failed requests, and tells you what it saw.
 - **Delegates with live steps**: a long search goes to a sub-agent whose live card shows each step as it works and folds into its report when done, keeping the main conversation focused.
@@ -132,7 +132,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - **Orchestrator**: pick "A plans · B executes" in the model menu. The current model reads the code and writes a plan, then hands it to a faster or cheaper model that edits files and runs the tests; when the executor keeps failing or finds the plan wrong, it hands the turn back for a revised plan. Both share the same conversation.
 - **Project collaboration**. Open a folder and choose **Solo** or **Collaborate** below the composer. Pick 2–8 models on first use. The member picker at the bottom right edits the team. Rainy remembers the mode and team per project. You can also type `/collab`. Use `@` to reference project files, for example “Check the data split and metrics in @experiment-log.md together. Discuss which idea to pursue before starting any new experiments.”
   Your message goes to the whole team. Members work concurrently and can start a public reply with `@name` to ask a question or hand off work. Codex can receive peer updates while working. Members without live steering pick them up after their current turn. Add an update, stop the team or open a member chat to review tools, approvals and changes. Switching to Solo leaves ongoing work running.
-  Members have separate chats starting with your default permissions. Public posts go to participating services and use their quotas. A run allows up to 16 automatic handoffs and ignores duplicate requests. Changing the team or pressing Ctrl+N in an idle team starts fresh member chats on the next message and keeps previous posts visible.
+  Members have separate chats starting with your default permissions. Public posts go to participating services and use their quotas. A run allows up to 16 automatic handoffs and ignores duplicate requests. Changing the team or pressing Ctrl+N starts fresh member chats with the next message. Reopen earlier discussions from the sidebar and use the tabs above a conversation to switch between the team and its members.
 - **Swarm**: type `/swarm <task>` and the chat becomes a coordinator. It splits a large task among named workers (`@parser`, `@tests`, …), each working in a separate chat, optionally in its own worktree. Everyone talks over one board with @mentions. Workers automatically report to the coordinator at the end of each turn. The coordinator splits, checks and reports without editing files itself. Expand the **Swarm** row in the chat to read board updates or the arrow beside the coordinator in the sidebar to see its workers. The **Swarm** panel shows the board and member status. Click a member to open its chat, or **Stop all** to stop every member at once.
 - **Long chats keep every detail**: click the context meter for a per-segment **context breakdown** (system, instructions, MCP, tools, history, recall); when the context fills up, older tool outputs leave it first, then an earlier span is folded into an index that `recall` reads back verbatim.
 - **Customizable prompts & extensions**: **Settings → Prompts** customizes the built-in prompts per model family, global prompt and `AGENTS.md`/`CLAUDE.md` files; add skills in `.rainy/skills`, MCP servers in Settings, or one-click computer use via [Windows-MCP](https://github.com/CursorTouch/Windows-MCP).
@@ -258,16 +258,16 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Keys stay on your PC**, encrypted with Windows data protection (DPAPI).
 - **No telemetry**: crash reports stay on your machine until you export them yourself.
 - **Requests go only where you say**: model requests go to the services you configured, through the system proxy or one you set; updates and on-demand components come from GitHub, each piece checked by SHA-256.
-- **A gate before every action**: each tool call passes a permission check; commands, MCP tools and writes outside the project ask you first by default.
+- Rainy can decide only on permission requests that external CLIs send to it. Full auto grants individual operations without saving permanent authorizations. External sandbox restrictions still apply.
 - **Outside content is untrusted**: web images in replies are not loaded automatically, and document previews do not run the scripts inside them.
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.1.2
+## What's new in 5.1.3
 
-- **Automatic model refresh.** Rainy shows the cached list at startup, then asks Codex and Antigravity for the current account’s models and reasoning levels. It checks again every 15 minutes while open. Chat and project collaboration use the same catalog.
-- **Complete Codex catalogs.** Rainy follows pagination, removes duplicates and filters hidden models. A failed or empty refresh leaves the last successful list available.
-- **Keep existing selections.** New chats skip unavailable defaults. Rainy keeps the models explicitly selected for existing chats and team members.
+- **One sidebar entry per team conversation.** Open a member tab to inspect tools, approvals and changes. Use Back to team chat to return. Ctrl+N starts a separate conversation with the same roster.
+- **Archive a project or delete its history.** Restoring a project preserves pins and individually archived chats. Confirming deletion clears all Rainy chats and discussions for that project. Project files and Git worktrees stay on disk.
+- **Full auto handles repeated approval requests.** New chats and team members default to Full auto unless you chose another mode. Rainy handles requests from Codex and Antigravity one at a time and honors saved Ask and Read-only modes and project deny rules.
 
 [Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -350,10 +350,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.2/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.3/environment-components
 ```
 
-Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.2` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
+Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.3` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
 
 For development, `pnpm run build` builds the viewer pages into `dist/renderer`; the native interface and Host live in `native/`: `cd native && cargo build -p rainy -p rainy-host` builds both (copy `rainy-host.exe` into `tmp/dev-resources/windows-host/`), and `bash native/scripts/run-ui.sh` starts the window with the scratch data folder `tmp/ui-data`. Developers can start with the [architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md).
 

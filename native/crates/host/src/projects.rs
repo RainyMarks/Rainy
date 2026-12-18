@@ -74,7 +74,11 @@ impl Project {
 
     /// The `workspaces.*` shape.
     pub fn view(&self) -> serde_json::Value {
-        serde_json::json!({ "workspaceId": self.id, "path": self.path, "title": self.title, "roots": self.roots(), "pinned": self.pinned })
+        serde_json::json!({ "workspaceId": self.id, "path": self.path, "title": self.title, "roots": self.roots(), "pinned": self.pinned, "archived":self.archived() })
+    }
+
+    pub fn archived(&self) -> bool {
+        self.extra.get("archived").and_then(Value::as_bool).unwrap_or(false)
     }
 }
 
@@ -158,6 +162,7 @@ impl Projects {
         let index = match next.iter().position(|project| same_path(Path::new(&project.path), &canonical)) {
             Some(index) => {
                 next[index].opened_at = now;
+                next[index].extra.remove("archived");
                 index
             }
             None => {
@@ -253,6 +258,19 @@ impl Projects {
         self.save(&next)?;
         *projects = next;
         Ok(project)
+    }
+
+    /// Archive the project as a unit. Each chat keeps its pin and individual archive flag.
+    pub fn archive(&self, id: &str, archived: bool) -> HostResult<Project> {
+        let mut projects = self.projects.lock().unwrap();
+        let mut next = projects.clone();
+        let project = next.iter_mut().find(|p| p.id == id).ok_or_else(missing)?;
+        if archived { project.extra.insert("archived".into(), Value::Bool(true)); }
+        else { project.extra.remove("archived"); }
+        let result = project.clone();
+        self.save(&next)?;
+        *projects = next;
+        Ok(result)
     }
 
     /// Remove a project from the list; its folders and chats stay on disk.

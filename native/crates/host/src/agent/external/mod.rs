@@ -52,6 +52,13 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Extra targets for project deny rules. The approval card can show only one path.
+#[derive(Default, Debug)]
+pub struct ApprovalTargets {
+    pub command: Option<String>,
+    pub paths: Vec<String>,
+}
+
 /// Parameters for one conversational turn sent to an external agent backend.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -82,7 +89,8 @@ pub enum ExternalEvent {
     },
     ApprovalRequested {
         approval: PendingApproval,
-        respond: Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>,
+        targets: ApprovalTargets,
+        respond: oneshot::Sender<ApprovalDecision>,
     },
     DiffUpdated { diff: String },
     /// The agents the backend runs for this chat changed (Codex sub-agents); `session_id` is left empty.

@@ -184,7 +184,6 @@ impl AcpProcess {
     ) -> HostResult<()> {
         let _guard = self.tracker.begin_turn();
         let turn_done = CancelOnDrop(CancellationToken::new());
-        let read_only = req.permission == "read-only";
 
         // Subscribed before the session is made: an agent lists its commands right after `session/new`.
         let mut stream = self.rpc.subscribe();
@@ -205,7 +204,7 @@ impl AcpProcess {
                 }
                 IncomingEvent::Request(server_req) => {
                     if matches_session(&server_req.params, &session_id) {
-                        handle_acp_request(&self.rpc, server_req, &events, &cancel, &turn_done.0, read_only);
+                        handle_acp_request(&self.rpc, server_req, &events, &cancel, &turn_done.0);
                     } else {
                         let _ = self.rpc.reply_error(&server_req.id, -32602, "Unknown or inactive sessionId");
                     }
@@ -240,7 +239,7 @@ impl AcpProcess {
         }
 
         let requested_model = self.configure_session_options(&session_id, req, &modes, thought_option.as_deref(), &events, &cancel).await;
-        self.drive_prompt_loop(&session_id, req, requested_model, read_only, &mut stream, &events, &control, &cancel, &turn_done.0)
+        self.drive_prompt_loop(&session_id, req, requested_model, &mut stream, &events, &control, &cancel, &turn_done.0)
             .await
     }
 
@@ -321,7 +320,6 @@ impl AcpProcess {
         session_id: &str,
         req: &TurnRequest,
         requested_model: Option<&str>,
-        read_only: bool,
         stream: &mut super::jsonrpc::EventStream,
         events: &mpsc::UnboundedSender<ExternalEvent>,
         control: &Arc<AcpTurnControl>,
@@ -443,7 +441,7 @@ impl AcpProcess {
                                 let _ = self.rpc.reply_error(&server_req.id, -32602, "Unknown or inactive sessionId");
                                 continue;
                             }
-                            handle_acp_request(&self.rpc, server_req, events, cancel, turn_done, read_only);
+                            handle_acp_request(&self.rpc, server_req, events, cancel, turn_done);
                         }
                         IncomingEvent::Notification(note) => {
                             if !matches_session(&note.params, session_id) {
@@ -764,7 +762,7 @@ pub fn pick_acp_mode(permission: &str, available: &[String]) -> Option<String> {
     }
     let preferred: &[&str] = match permission {
         "read-only" => &["plan", "read-only", "read_only", "readonly"],
-        "auto" => &["accept-edits", "acceptEdits", "bypassPermissions", "auto", "yolo", "always-proceed"],
+        "auto" => &["auto", "always-proceed", "accept-edits", "acceptEdits", "bypassPermissions", "yolo"],
         _ => &["default", "ask", "code", "request-review"],
     };
     for candidate in preferred {
@@ -942,7 +940,6 @@ fn handle_acp_request(
     events: &mpsc::UnboundedSender<ExternalEvent>,
     cancel: &CancellationToken,
     turn_done: &CancellationToken,
-    read_only: bool,
 ) {
     if req.method != "session/request_permission" {
         let _ = rpc.reply_error(&req.id, -32601, "Method not supported by Rainy");
@@ -956,9 +953,10 @@ fn handle_acp_request(
         .unwrap_or_else(|| format!("acp-perm-{}", req.id));
     let kind = tool_call.get("kind").and_then(Value::as_str).unwrap_or("other");
     let title = tool_call.get("title").and_then(Value::as_str).unwrap_or(kind);
-    let path = extract_locations(tool_call).into_iter().next().or_else(|| {
-        tool_call.pointer("/rawInput/path").or_else(|| tool_call.pointer("/rawInput/file_path")).and_then(Value::as_str).map(acp_path)
-    });
+    let input = &tool_call["rawInput"];
+    let mut paths = extract_locations(tool_call);
+    paths.extend(["path", "Path", "file_path", "AbsolutePath", "TargetFile"].iter().filter_map(|key| input[*key].as_str().map(acp_path)));
+    let command = ["command", "CommandLine", "commandLine", "cmd"].iter().find_map(|key| input[*key].as_str().map(str::to_owned));
     let options: Vec<(String, String)> = req
         .params
         .get("options")
@@ -967,18 +965,10 @@ fn handle_acp_request(
         .flatten()
         .filter_map(|opt| {
             let id = opt.get("optionId").and_then(Value::as_str)?.to_owned();
-            let kind = opt.get("kind").and_then(Value::as_str).unwrap_or("allow_once").to_owned();
+            let kind = opt.get("kind").and_then(Value::as_str)?.to_owned();
             Some((id, kind))
         })
         .collect();
-    if read_only && matches!(kind, "execute" | "edit" | "delete" | "move") {
-        let outcome = match pick_acp_option(&options, &["reject_once", "reject_always"]) {
-            Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
-            None => json!({ "outcome": "cancelled" }),
-        };
-        let _ = rpc.reply_result(&req.id, json!({ "outcome": outcome }));
-        return;
-    }
     let has_always = options.iter().any(|(_, k)| k == "allow_always");
     let reason = match kind {
         "execute" => "command",
@@ -990,21 +980,22 @@ fn handle_acp_request(
         tool_name: acp_tool_name(kind, title),
         reason: reason.into(),
         rule: has_always.then(|| title.to_owned()),
-        path,
-        workdir: None,
+        path: paths.first().cloned(),
+        workdir: input["cwd"].as_str().or_else(|| input["workdir"].as_str()).map(acp_path),
         agent: None,
     };
     spawn_approval_bridge(
         rpc,
         req.id,
         approval,
+        super::ApprovalTargets { command, paths },
         events,
         cancel,
         turn_done,
         json!({ "outcome": { "outcome": "cancelled" } }),
         move |decision| {
             let outcome = match decision {
-                Some(ApprovalDecision::Allow) => match pick_acp_option(&options, &["allow_once", "allow_always"]) {
+                Some(ApprovalDecision::Allow) => match pick_acp_option(&options, &["allow_once"]) {
                     Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
                     None => json!({ "outcome": "cancelled" }),
                 },
@@ -1217,6 +1208,7 @@ mod tests {
         assert_eq!(pick_acp_mode("read-only", &meta.modes).as_deref(), Some("plan"));
         assert_eq!(pick_acp_mode("ask", &meta.modes).as_deref(), Some("default"));
         assert_eq!(pick_acp_mode("auto", &meta.modes).as_deref(), Some("accept-edits"));
+        assert_eq!(pick_acp_mode("auto", &["accept-edits".into(), "auto".into()]).as_deref(), Some("auto"));
         assert_eq!(meta.thought_option.as_deref(), Some("reasoning_effort"));
     }
 

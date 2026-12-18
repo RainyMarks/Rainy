@@ -138,7 +138,7 @@ impl Workbench {
     /// menu, and the toggles of the panel on the right.
     pub(super) fn render_agent_title_bar(&self, fit: Fit, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let store = self.store.read(cx);
-        let summary = store.selected.as_ref().and_then(|id| store.summaries.iter().find(|summary| summary.id == *id)).cloned();
+        let summary = store.selected.as_ref().and_then(|id| store.team_parent(id).or_else(|| store.summaries.iter().find(|summary| summary.id == *id))).cloned();
         let summary_swarm = summary.as_ref().is_some_and(|summary| summary.swarm.is_some() || store.has_team(&summary.id));
         let toggle = |on: bool, button: Button| button.toggled(on).selected(on).when(on, |this| this.custom(crate::theme::selected_button(cx)));
         let sidebar = toggle(

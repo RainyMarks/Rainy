@@ -290,7 +290,7 @@ impl ChatPane {
                     this.rebuild(cx);
                 }
                 StoreEvent::SummariesChanged => {
-                    if this.chat.is_some() || this.creating {
+                    if this.chat.is_some() || this.collab_visible || this.creating {
                         cx.notify();
                     }
                 }
@@ -338,7 +338,7 @@ impl ChatPane {
             draft_order: VecDeque::new(),
             draft_key: None,
             creating: false,
-            default_permission: "ask".into(),
+            default_permission: rainy_protocol::DEFAULT_PERMISSION_MODE.into(),
             trigger: None,
             suggestions: Vec::new(),
             active_suggestion: 0,
@@ -445,7 +445,7 @@ impl ChatPane {
 
     /// Show the chat the store has selected, with the composer's text and images for it.
     fn follow_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.store.read(cx).selected.clone();
+        let selected = self.store.read(cx).selected.clone().filter(|id| rainy_protocol::team_key(id).is_none());
         if self.chat.as_ref().map(|chat| chat.read(cx).id.clone()) == selected {
             return;
         }
@@ -971,6 +971,7 @@ impl Render for ChatPane {
             .size_full()
             .bg(cx.theme().background)
             .when(!wide, |this| this.child(self.render_header(cx)))
+            .children(self.team_navigation(cx))
             .child(body)
             .when_some(below, |this, below| this.child(h_flex().w_full().flex_shrink_0().justify_center().child(below)))
             .into_any_element()

@@ -19,12 +19,29 @@ pub struct WorkspaceRoot {
 #[serde(rename_all = "camelCase")]
 pub struct IdeWorkspace {
     pub workspace_id: String,
+    #[serde(default)]
+    pub archived: bool,
     pub path: String,
     pub title: String,
     #[serde(default)]
     pub roots: Option<Vec<WorkspaceRoot>>,
     #[serde(default)]
     pub pinned: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectHistory {
+    pub workspace_id: String,
+    pub action: ProjectHistoryAction,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectHistoryAction {
+    Archive,
+    Restore,
+    Delete,
 }
 
 impl IdeWorkspace {
