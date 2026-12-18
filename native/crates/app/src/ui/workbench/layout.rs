@@ -336,7 +336,7 @@ impl Workbench {
                 let patch = PaneLayout {
                     sidebar_width: left.then(|| dragged(now.first(), sizes.sidebar)).flatten(),
                     agent_width: agent.then(|| dragged(now.last(), sizes.agent)).flatten(),
-                    bottom_height: None,
+                    ..PaneLayout::default()
                 };
                 if patch != PaneLayout::default() {
                     let _ = this.update(cx, |this, cx| this.resized(patch, cx));

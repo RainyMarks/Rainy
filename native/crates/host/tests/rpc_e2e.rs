@@ -132,6 +132,35 @@ async fn start_mock_llm(script: Vec<MockAction>) -> (u16, MockState) {
 // ───────────────────────────── E2E Test Cases ─────────────────────────────
 
 #[tokio::test]
+async fn project_collaboration_runs_local_members_once_per_request() {
+    let work = tempfile::tempdir().unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let ws = rpc.call("ide", json!({"op":"workspaces.open","path":work.path()})).await.unwrap();
+    let id = &ws["workspaceId"];
+    let (port, mock) = start_mock_llm(vec![]).await;
+    let mut members = Vec::new();
+    for name in ["Alice", "Bob"] {
+        let provider = format!("local-{}", name.to_lowercase());
+        rpc.call("models.configure", json!({
+            "provider":provider, "baseURL":format!("http://127.0.0.1:{port}/v1"), "api":"openai-completions",
+            "model":name, "local":true, "contextWindow":16000, "maxTokens":2048
+        })).await.unwrap();
+        members.push(json!({"name":name,"model":{"provider":provider,"model":name}}));
+    }
+    rpc.call("collab.configure", json!({"workspaceId":id,"revision":0,"members":members})).await.unwrap();
+    rpc.call("collab.send", json!({"workspaceId":id,"text":"shared-task","revision":1})).await.unwrap();
+    let view = rpc.wait_for_room(&json!({"workspaceId":id}), false).await;
+    assert_eq!(view["posts"].as_array().unwrap().len(), 3);
+    let calls = mock.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        let messages = call["messages"].to_string();
+        assert!(messages.contains("shared-task") && messages.contains("Alice") && messages.contains("Bob"));
+    }
+}
+
+#[tokio::test]
 async fn rpc_auth_origin_and_one_shot_office_pdf_e2e() {
     let host = HostProcess::spawn();
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().unwrap();

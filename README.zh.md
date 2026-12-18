@@ -13,7 +13,7 @@
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1.1-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -117,6 +117,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - 左侧是对话列表：**新对话**（Ctrl+N）和**搜索**（Ctrl+Alt+K，支持搜标题、目录和消息全文），下方是置顶对话和按项目分组、可折叠的对话（悬停项目行可直接在该项目新建对话或打开项目菜单）；已归档对话可从侧边栏底部单独打开窗口查看。正在运行的对话旁边转圈，等你批准或有未读回复的对话亮起圆点，后台完成的对话会弹出 Windows 通知。**Ctrl+B** 显示或隐藏侧边栏。
 - 标题栏右侧的按钮打开**文件**（文件树和编辑器）、**终端**和本对话的**变更**，面板默认在对话左边，和 IDE 模式一样是“文件树、编辑器、对话”的顺序；面板标题上的按钮可以把它换到右边，Rainy 会记住。点工具卡片里的文件或审查一处改动，文件面板会自己打开。窗口变窄时侧边栏和面板先让位，对话始终保持能读的宽度。
 - 标题栏左边的两个按钮随时在 Agent 模式和 **IDE 模式**（文件、编辑器和 AI 面板并排的经典布局）之间切换，也可以按 **Ctrl+Shift+A**。切换不打断任何事：选中的对话、草稿、正在运行的任务、打开的文件和终端都原样保留；这台电脑会记住你的选择。
+- 在原生窗口用 **Ctrl++** 或 **Ctrl+=** 放大，**Ctrl+-** 缩小，**Ctrl+0** 恢复原始比例。每台电脑单独记住比例，文档预览保留自己的快捷键。
 
 ### AI 智能体：放手让它做，结果你说了算
 
@@ -129,8 +130,10 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - **外部 CLI Agent 与团队面板**：在 **设置 → 模型**启用 **Codex**（`codex app-server`）、**Antigravity**（`agy acp`）或任意 ACP Agent；实时查看剩余使用额度、斜杠命令，并在 **Swarm** 面板中查看其活跃团队与子 Agent。Antigravity 通过官方命令行的 `agy acp` 接口接入，是 [Antigravity 条款](https://antigravity.google/terms/)第 6 条明确允许的用法（见[常见问题](#faq-antigravity)）。
 - **供其他 Agent 调用**：在 **设置 → 模型 → 供其他 Agent 调用**一键把 Rainy 作为 MCP 服务加到 **Claude Code**、**Codex** 或 **Antigravity**，它们就能用 Rainy 的联网搜索、网页读取，以及运行在你所配模型上的只读子代理（`web_search`、`web_fetch`、`list_models`、`subagent`）。调用时不需要打开 Rainy，也可以复制命令手动添加，例如 `claude mcp add --scope user rainy -- "<Rainy 安装目录>\RainyAgent.exe" --rainy-mcp`。
 - **编排模式**：在模型菜单里选“A 规划 · B 执行”。当前模型先读代码、写出计划，再交给另一个更快或更便宜的模型改文件、跑测试；执行模型连续出错或发现计划不对时，会把这一轮交回规划模型修订计划。两个模型共用同一段对话。
+- **项目协作**。打开文件夹，在普通输入框下方切换「单人 / 协作」，首次选择 2～8 个模型。右下角可以调整成员，Rainy 按项目记住选择。输入 `/collab` 也可以切换。用 `@` 引用项目文件，例如「请一起看 @experiment-log.md，互查数据划分和指标，讨论哪个方向值得继续，先别启动新实验」。
+  一条消息会发给全组。成员并行工作，需要确认或交接时在公开答复开头写 `@名字` 联系对方。Codex 可以在运行中接收同伴消息，暂时无法插话的成员完成当前调用后再处理。你可以补充或停止，点「会话」查看工具、审批和改动。切回单人模式不会停止正在运行的工作。
+  成员各有独立会话，新会话继承默认权限。公开消息会发给参与的服务并消耗各自额度。每次运行最多自动转交 16 次，重复交接不会继续触发调用。调整成员配置或在协作模式下按 Ctrl+N 新开对话，会从下一条任务开始使用新的成员会话，之前的公开记录仍可向上翻看。
 - **Swarm**：在输入框写 `/swarm 任务`，协调者会把任务拆给几位有名字的成员（`@parser`、`@tests`……）。成员各开一个对话并行工作，需要时可以各用一份独立工作区。大家在看板上用 @ 互相发消息，成员做完一轮会自动向协调者回报。协调者自己不改文件，只负责拆分、验收和汇报。对话里的看板更新折叠在“蜂群协作”一行，点击可查看原文。侧栏的成员列表默认收起，点击协调者旁的箭头可展开。**Swarm** 面板显示看板和成员状态，点成员跳到它的对话，“全部停止”一键停下所有成员。
-- **科研模式**：在输入框写 `/research`，对话区就换成科研流水线，不另开窗口。选一个任务文件夹（`baseline/` 放现有最好方法的代码，`task.toml` 写明评测命令和指标，也能在这里生成模板；当前项目本身就是任务时自动选中），用你在 Rainy 里配置的模型自动做完复现基线、提出和筛选想法、写代码做实验、审计结果这一整套流程；这里显示当前阶段、花费、各想法的得分和日志，随时可以暂停、换模型后继续，点“退出”回到对话，科研流程照常在后台跑。编排程序 [autosci](autosci/README.zh.md) 在**设置 → 工具**下载（不到 100 KB），需要本机有 Python 3.11 以上。
 - **长对话不丢细节**：点开上下文占比可查看**上下文构成**（系统提示、指令文件、MCP、工具、历史消息、召回）；上下文快满时，先把较早的工具输出移出上下文，再把较早的对话收成一份索引，模型用 `recall` 原样查回之前的任何消息、命令输出或粘贴的文档。
 - **自定义提示词与扩展**：**设置 → 提示词**支持按模型家族微调内置提示词、全局提示词以及 `AGENTS.md`/`CLAUDE.md` 规则文件；`.rainy/skills` 放技能，设置里添加 MCP 服务，或一键接入开源的 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 操作电脑上的窗口和应用。
 
@@ -224,7 +227,6 @@ Rainy 会在后台下载稳定版更新，下载完成后可选择 **稍后** �
 | JavaScript / TypeScript 编程工具 | 约 11 MB | **设置 → 工具**：TypeScript 7、js-debug |
 | Ubuntu 开发工具包 | 约 165 MB | 在“准备开发工具”中点击安装时，装好后自动删除 |
 | PHP | 约 38 MB | **设置 → 工具** |
-| 全自动科研（autosci） | 不到 100 KB | **设置 → 工具**或科研模式（`/research`）里下载；装过后每个版本自动更新 |
 
 <a id="connect-a-model"></a>
 ## 连接模型
@@ -261,14 +263,14 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.1 新变化
+## 5.1.1 新变化
 
-[观看 30 秒发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
+- **一个项目，多个模型。** 打开文件夹，在输入框下切换「单人」和「协作」，选择 2～8 个模型。Rainy 会记住每个项目的选择。成员能同时工作，用 `@名字` 互相提问或交接。头像和昵称区分发言者，你可以随时补充、停止，或打开成员会话查看审批和改动。
+- **一起核查实验。** 输入 `@` 引用项目文件，让成员交换候选想法、找反例、对照脚本和日志。协作空闲时按 Ctrl+N 会保留成员，用新的会话开始下一次任务。
+- **调整界面大小。** Ctrl++ 或 Ctrl+= 放大，Ctrl+- 缩小，Ctrl+0 恢复。缩放比例保存在本机。
+- **移除全自动科研。** 删除 AutoSci 入口、`/research` 和可选下载。原有实验管理、普通聊天和蜂群功能保留。
 
-- **蜂群看板**现在可以浏览全部留言。成员回报折叠在主对话的一行里，阅读旧留言时不再被新消息带回底部。
-- **长对话**先加载最近一页，往上滚动再读更早的记录。流式回复按段更新，图片和完整代码差异按需加载。
-- **首页光效**在交互时加速，静置后停止。项目和蜂群成员的排列会被复用，切换会话更顺畅。
-- **WSL 和 SSH** 首次传输降至约 10 MB。需要补全、格式化或调试时，在设置里单独安装 Linux 编程工具。
+[观看 5.1.0 发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
 [查看完整更新日志 →](CHANGELOG.zh.md)
 
@@ -349,10 +351,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.0/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.1/environment-components
 ```
 
-只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.1.0` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
+只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.1.1` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
 
 日常开发时，`pnpm run build` 将文档预览页构建到 `dist/renderer`；原生界面和 Host 在 `native/` 里，用 `cd native && cargo build -p rainy -p rainy-host` 一并构建（把 `rainy-host.exe` 拷入 `tmp/dev-resources/windows-host/`），再用 `bash native/scripts/run-ui.sh` 以临时数据目录 `tmp/ui-data` 启动窗口。开发者可从[架构](docs/architecture.md)和 [AGENTS.md](AGENTS.md) 开始。
 

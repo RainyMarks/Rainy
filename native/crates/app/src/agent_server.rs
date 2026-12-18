@@ -14,8 +14,7 @@ use crate::boot;
 
 /// The switch that starts Rainy as an MCP server on stdio.
 pub const SWITCH: &str = "--rainy-mcp";
-/// The switch for one headless agent call: a JSON request on stdin, a JSON result line on stdout (`autosci`'s
-/// `rainy` backend; the protocol is in `autosci/docs/rainy-integration.md`).
+/// One headless agent call with a JSON request on stdin and a result line on stdout (host/src/headless.rs).
 pub const RUN_SWITCH: &str = "--rainy-run";
 /// The name Rainy is added under.
 pub const SERVER_NAME: &str = "rainy";
@@ -44,8 +43,7 @@ pub fn serve_if_asked(args: &[OsString]) -> Option<i32> {
     }
 }
 
-/// Set by the research panel for autosci when this Rainy runs with `--user-data-dir`, so that the headless calls autosci
-/// makes use that profile too. Only a headless call reads it, and only without `--user-data-dir` of its own.
+/// Inherit a profile for a headless call only when it has no explicit `--user-data-dir`.
 pub const RUN_USER_DATA_ENV: &str = "RAINY_USER_DATA_DIR";
 
 fn serve(mode: Mode) -> Result<i32> {

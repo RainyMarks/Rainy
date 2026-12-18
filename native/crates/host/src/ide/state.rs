@@ -70,7 +70,7 @@ fn check_layout(layout: &Value) -> HostResult<()> {
             return Err(invalid());
         }
     }
-    for key in ["sidebarVisible", "agentVisible", "bottomVisible"] {
+    for key in ["sidebarVisible", "agentVisible", "bottomVisible", "collaboration"] {
         if let Some(value) = object.get(key) && !value.is_null() && !value.is_boolean() {
             return Err(invalid());
         }
@@ -245,7 +245,7 @@ fn salvage_state(raw: Option<Value>) -> Value {
         for (k, v) in src_layout {
             let valid = match k.as_str() {
                 "sidebarWidth" | "agentWidth" | "bottomHeight" => valid_dimension(v) && !v.is_null(),
-                "sidebarVisible" | "agentVisible" | "bottomVisible" => v.is_boolean(),
+                "sidebarVisible" | "agentVisible" | "bottomVisible" | "collaboration" => v.is_boolean(),
                 "bottomTab" => v.as_str().is_some_and(|tab| (1..=64).contains(&tab.len())),
                 _ => true,
             };

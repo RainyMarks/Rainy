@@ -25,7 +25,7 @@ use crate::text::{is_hex, uuid_v4_lossy};
 /// The descriptor, in the resources folder.
 pub const DESCRIPTOR_FILE: &str = "optional-modules.json";
 /// Every module a descriptor may pin.
-pub const IDS: [&str; 7] = ["ide-python", "ide-web", "php", "autosci", "linux-runtime", "linux-app", "linux-dev-packages"];
+pub const IDS: [&str; 6] = ["ide-python", "ide-web", "php", "linux-runtime", "linux-app", "linux-dev-packages"];
 const MARKER: &str = ".rainy-module.json";
 const DOWNLOADS: &str = ".downloads";
 /// JavaScript's `Number.MAX_SAFE_INTEGER`, the largest size the 3.x schema accepts.
@@ -153,7 +153,7 @@ pub fn parse_descriptor(text: &str) -> Result<Vec<Module>, ModuleError> {
     let mut seen = HashSet::new();
     for module in &descriptor.modules {
         let id = &module.id;
-        if !IDS.contains(&id.as_str()) {
+        if id != "autosci" && !IDS.contains(&id.as_str()) {
             return invalid(format!("Unknown module: {id}"));
         }
         if !seen.insert(id.as_str()) {
@@ -181,7 +181,8 @@ pub fn parse_descriptor(text: &str) -> Result<Vec<Module>, ModuleError> {
             return invalid(format!("Unexpected module kind: {id}"));
         }
     }
-    Ok(descriptor.modules)
+    // Older signed resource bundles also listed the retired research component.
+    Ok(descriptor.modules.into_iter().filter(|item| item.id != "autosci").collect())
 }
 
 fn lower_alnum(byte: u8) -> bool {
@@ -736,6 +737,10 @@ mod tests {
         let parsed = parse_descriptor(&text(vec![php.clone(), runtime.clone()])).unwrap();
         assert_eq!(parsed[0].pieces.len(), 2);
         assert_eq!(parsed[1].kind, Kind::File);
+        let legacy = entry("autosci", "autosci.tar.gz", b"retired", 1);
+        let available = parse_descriptor(&text(vec![legacy, php.clone()])).unwrap();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].id, "php");
         assert!(parse_descriptor(&json!({ "version": 1, "modules": [] }).to_string()).unwrap().is_empty());
 
         let changed = |module: &Value, key: &str, value: Value| {

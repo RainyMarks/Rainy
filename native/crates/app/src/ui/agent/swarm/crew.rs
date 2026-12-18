@@ -6,6 +6,7 @@ use gpui_kit::{Hsla, SharedString};
 use gpui_kit::component::Theme;
 use rainy_protocol::{ExternalTeam, SessionSummary, TeamPost};
 
+use crate::ui::clock;
 use crate::ui::optics::pet::{Look, Mood};
 
 /// What a member does now, for its eyes, its label and the group it is listed in.
@@ -232,14 +233,6 @@ impl Crew {
 /// Whether `text` holds `query` (already lowercase), ignoring case.
 pub fn matches(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(query)
-}
-
-/// `HH:MM` of a Unix millisecond time, local.
-fn clock(ts: f64) -> String {
-    if ts <= 0.0 {
-        return String::new();
-    }
-    chrono::DateTime::from_timestamp_millis(ts as i64).map(|time| time.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
 }
 
 /// A post of Rainy's swarm board (`swarm.get`, `swarm.post`).

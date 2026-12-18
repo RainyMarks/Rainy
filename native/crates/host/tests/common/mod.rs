@@ -180,6 +180,16 @@ impl RpcSession {
         }
     }
 
+    pub async fn wait_for_room(&mut self, project: &Value, active: bool) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let room = self.call("collab.get", project.clone()).await.unwrap();
+            if room["running"] == active && (!active || room["active"][0].is_object()) { return room; }
+            assert!(tokio::time::Instant::now() < deadline, "Room timed out: {room}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
     pub async fn next_event(&mut self, timeout: Duration) -> (String, Value) {
         if !self.events.is_empty() {
             return self.events.remove(0);

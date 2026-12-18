@@ -5,6 +5,7 @@
 //! names in camelCase; fields this interface does not read yet are left out, and serde ignores them.
 
 pub mod chat;
+pub mod collaboration;
 pub mod experiments;
 pub mod frames;
 pub mod ide;
@@ -17,6 +18,7 @@ pub mod stream;
 pub mod usage;
 
 pub use chat::*;
+pub use collaboration::*;
 pub use experiments::*;
 pub use frames::*;
 pub use ide::*;

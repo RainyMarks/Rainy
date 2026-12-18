@@ -793,6 +793,7 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
                 let text = match reverted {
                     Some(ids) => i18n::format(locale, "chat.revertedNotice", &[("count", &ids.len())]),
                     None => i18n::text(locale, match label.as_str() {
+                        "collaboration" => "collab.context",
                         "instructions" => "chat.contextInstructions",
                         "memory" => "chat.contextMemory",
                         "reference" => "chat.contextReference",

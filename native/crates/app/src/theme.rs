@@ -155,6 +155,13 @@ pub fn warning_text(cx: &App) -> Hsla {
     if cx.theme().mode.is_dark() { warning } else { Hsla { l: warning.l.min(0.30), ..warning } }
 }
 
+/// Stable speaker colors, using a readable step of the same accent ramps as Settings.
+pub fn speaker_color(accent: &str, cx: &App) -> Hsla {
+    let step = if cx.theme().mode.is_dark() { "300" } else { "700" };
+    palettes().accents.get(accent).and_then(|ramp| ramp.get(step))
+        .and_then(|s| gpui_kit::Rgba::try_from(s.as_str()).ok()).map(Into::into).unwrap_or(cx.theme().foreground)
+}
+
 /// A selected ghost button (the side tabs, the pane toggles): GPUI Kit's own selected background is about 1.2:1
 /// against the bar, so a selected one shows the accent color on a tinted background, in both modes.
 pub fn selected_button(cx: &App) -> ButtonCustomVariant {
@@ -178,7 +185,9 @@ fn family(preference: &str, default: &str) -> SharedString {
 
 /// Apply the theme, color scheme, accent, font and font size preferences.
 /// Skips rebuilding themes when none of the theme-affecting preferences changed (for example, toggling notifications).
-pub fn apply(prefs: &UiPreferences, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply(prefs: &UiPreferences, zoom: i32, window: Option<&mut Window>, cx: &mut App) {
+    // GPUI Kit bases each window's rem on the theme font size. Keep the user's base sizes intact.
+    let scale = zoom as f32 / 100.;
     let mode = match prefs.theme.as_str() {
         "light" => ThemeMode::Light,
         "dark" => ThemeMode::Dark,
@@ -190,8 +199,8 @@ pub fn apply(prefs: &UiPreferences, window: Option<&mut Window>, cx: &mut App) {
         accent: prefs.accent.clone(),
         ui_font: prefs.ui_font.clone(),
         code_font: prefs.code_font.clone(),
-        ui_font_size: prefs.ui_font_size.clamp(11.0, 20.0),
-        code_font_size: prefs.code_font_size.clamp(10.0, 24.0),
+        ui_font_size: prefs.ui_font_size.clamp(11.0, 20.0) * scale,
+        code_font_size: prefs.code_font_size.clamp(10.0, 24.0) * scale,
     };
     if cx.try_global::<AppliedTheme>().is_some_and(|applied| *applied == next) {
         return;

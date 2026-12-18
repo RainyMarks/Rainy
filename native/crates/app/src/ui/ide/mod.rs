@@ -34,6 +34,8 @@ actions!(rainy, [SaveFile, CloseFile, OpenFolder, FindInFiles, ReplaceInFiles, S
 /// The key context of a Markdown tab's views and toolbar.
 pub const MARKDOWN_TAB: &str = "MarkdownTab";
 
+actions!(rainy, [ZoomIn, ZoomOut, ZoomReset]);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
     terminal::bind_keys(cx);
@@ -42,6 +44,11 @@ pub fn bind_keys(cx: &mut App) {
 /// The workbench's keys; the terminal adds its own.
 fn key_bindings() -> Vec<KeyBinding> {
     vec![
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-s", SaveFile, None),
         KeyBinding::new("ctrl-w", CloseFile, None),
         // The 3.x keys, plus the usual Ctrl+P and Ctrl+O.
@@ -185,6 +192,14 @@ mod tests {
         let contexts: Vec<KeyContext> = contexts.iter().map(|context| KeyContext::parse(context).expect("a context")).collect();
         let (bindings, pending) = keymap.bindings_for_input(&input, &contexts);
         (bindings.iter().map(|binding| binding.action().name()).collect(), pending)
+    }
+
+    #[test]
+    fn zoom_works_in_the_composer() {
+        let chat = ["Root", "Workbench", "Input mode=textarea"];
+        for (key, action) in [("ctrl-=", "rainy::ZoomIn"), ("ctrl-+", "rainy::ZoomIn"), ("ctrl--", "rainy::ZoomOut"), ("ctrl-0", "rainy::ZoomReset")] {
+            assert_eq!(resolve(key, &chat).0.first(), Some(&action));
+        }
     }
 
     #[test]

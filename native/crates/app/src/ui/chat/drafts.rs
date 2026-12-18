@@ -86,10 +86,14 @@ impl ChatPane {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        // In an external agent's chat only /new is Rainy's; any other command goes to the agent as typed.
+        if self.collab_visible {
+            self.send_collaboration(text, window, cx);
+            return;
+        }
+        // In an external agent's chat /new and /collab are Rainy's; any other command goes to the agent as typed.
         let external = self.is_external_chat(cx);
         if self.attachments.is_empty()
-            && let Some(name) = text.strip_prefix('/').filter(|name| crate::ui::composer::COMMANDS.iter().any(|(command, _)| command == name) && (!external || *name == "new"))
+            && let Some(name) = text.strip_prefix('/').filter(|name| crate::ui::composer::COMMANDS.iter().any(|(command, _)| command == name) && (!external || matches!(*name, "new" | "collab")))
         {
             let name = name.to_owned();
             self.run_command(&name, window, cx);

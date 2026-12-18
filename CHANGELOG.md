@@ -4,6 +4,13 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.1.1 · 2026-12-17
+
+- **Multiple models in one project.** Open a folder and switch between Solo and Collaborate below the composer. Rainy remembers your choice of 2–8 models per project. Members work concurrently and use `@name` to ask questions or hand off work. Avatars and names identify each speaker. Add a message, stop the team or open a member chat to review approvals and changes.
+- **Cross-check experiments.** Use `@` to reference project files. Members can compare ideas, challenge assumptions and check scripts against logs. With the team idle, Ctrl+N keeps the members and starts fresh chats for the next task.
+- **Zoom the desktop interface.** Ctrl++ or Ctrl+= zooms in, Ctrl+- zooms out and Ctrl+0 resets the scale. Rainy remembers zoom on this computer.
+- **Retired AutoSci.** The automated research panel, `/research` and the optional download have been removed. Experiment management, regular chats and swarms remain available.
+
 ## 5.1.0 · 2026-12-12
 
 - **Scroll through the whole swarm board.** In 5.0.19 the board displayed up to 150 posts or matches. It now draws rows as you scroll, preserves your place when new reports arrive and resets filters when you switch teams.

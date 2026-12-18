@@ -19,7 +19,7 @@ const REENCODE_BYTES: usize = 3_500_000;
 
 /// Commands typed after `/`.
 pub const COMMANDS: [(&str, &str); 4] =
-    [("compact", "chat.commandCompact"), ("new", "chat.commandNew"), ("swarm", "chat.commandSwarm"), ("research", "chat.commandResearch")];
+    [("compact", "chat.commandCompact"), ("new", "chat.commandNew"), ("swarm", "chat.commandSwarm"), ("collab", "chat.commandCollab")];
 
 /// A command followed by text that goes to the chat (`/swarm <goal>`), rather than one that runs at once.
 pub fn takes_text(name: &str) -> bool {

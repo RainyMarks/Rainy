@@ -9,7 +9,6 @@ mod i18n;
 mod launch;
 mod placement;
 mod release;
-mod research;
 mod store;
 mod theme;
 mod ui;
@@ -88,7 +87,8 @@ fn main() {
         launch::init(&argv, cx);
         ui::ide::bind_keys(cx);
         let prefs = store.read(cx).prefs.clone();
-        theme::apply(&prefs, None, cx);
+        let layout = placement::read_layout(&store.read(cx).paths.user_data);
+        theme::apply(&prefs, layout.zoom, None, cx);
 
         // Closing the window and restarting stop the Host off the interface thread before they quit
         // (`Store::quit`, `Store::restart`); any other quit (Windows shutting down, `cx.quit`) hides the windows at
@@ -132,7 +132,7 @@ fn main() {
                 closing.update(cx, |store, cx| store.quit(cx));
                 false
             });
-            cx.new(|cx| Workbench::new(store.clone(), window, cx))
+            cx.new(|cx| Workbench::new(store.clone(), layout, window, cx))
         });
         let window = match opened {
             Ok((window, _)) => window,

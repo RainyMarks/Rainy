@@ -93,6 +93,7 @@ pub enum IdeEvent {
 /// (0 follows the window) and the bottom panel's height. As a patch, `None` leaves a size as it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PaneLayout {
+    pub collaboration: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub agent_width: Option<f32>,
     pub bottom_height: Option<f32>,
@@ -488,7 +489,9 @@ impl Ide {
                 }
                 let reads: Vec<Task<()>> = tabs.iter().map(|key| this.open_task(key.clone(), false, window, cx)).collect();
                 this.active = active.filter(|key| tabs.contains(key)).or_else(|| tabs.first().cloned());
-                let last = this.state.as_ref().and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
+                // A project in team mode opens the shared conversation, even after inspecting a member chat.
+                let last = this.state.as_ref().filter(|_| !this.collaborating())
+                    .and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
                 let skip = std::mem::take(&mut this.fresh) | SKIP_LAST_CHAT.swap(false, Ordering::Relaxed);
                 this.pending_session = if skip { None } else { Some(last) };
                 this.restore_session(cx);

@@ -301,6 +301,7 @@ fn buttons_down() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     pub mode: Mode,
+    pub zoom: i32,
     pub sidebar: bool,
     pub sidebar_width: f32,
     pub panel_width: f32,
@@ -313,7 +314,7 @@ pub const LAYOUT_FILE: &str = "layout.json";
 impl Default for Layout {
     /// A first start opens in Agent mode with the sidebar.
     fn default() -> Self {
-        Self { mode: Mode::Agent, sidebar: true, sidebar_width: agent::SIDEBAR, panel_width: 0., panel_left: true }
+        Self { mode: Mode::Agent, zoom: 100, sidebar: true, sidebar_width: agent::SIDEBAR, panel_width: 0., panel_left: true }
     }
 }
 
@@ -328,6 +329,7 @@ fn parse_layout(text: &str) -> Layout {
     let default = Layout::default();
     Layout {
         mode: value["mode"].as_str().and_then(Mode::from_id).unwrap_or(default.mode),
+        zoom: value["zoom"].as_i64().filter(|v| (70..=160).contains(v)).map_or(100, |v| v as i32),
         sidebar: value["sidebar"].as_bool().unwrap_or(default.sidebar),
         sidebar_width: width("sidebarWidth").map_or(default.sidebar_width, |width| width.clamp(agent::SIDEBAR_MIN, agent::SIDEBAR_MAX)),
         panel_width: width("panelWidth").unwrap_or(default.panel_width),
@@ -344,6 +346,7 @@ pub fn write_layout(user_data: &Path, layout: &Layout) -> anyhow::Result<()> {
     let text = serde_json::json!({
         "version": 1,
         "mode": layout.mode.id(),
+        "zoom": layout.zoom,
         "sidebar": layout.sidebar,
         "sidebarWidth": layout.sidebar_width.round(),
         "panelWidth": layout.panel_width.round(),
@@ -478,14 +481,15 @@ mod tests {
     fn keeps_the_layout_and_reads_a_damaged_record_as_the_default() {
         let folder = tempfile::tempdir().unwrap();
         assert_eq!(read_layout(folder.path()), Layout::default());
-        let layout = Layout { mode: Mode::Ide, sidebar: false, sidebar_width: 300., panel_width: 512., panel_left: false };
+        let layout = Layout { mode: Mode::Ide, zoom: 120, sidebar: false, sidebar_width: 300., panel_width: 512., panel_left: false };
         write_layout(folder.path(), &layout).unwrap();
         assert_eq!(read_layout(folder.path()), layout);
         let names: Vec<_> = std::fs::read_dir(folder.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(names, [LAYOUT_FILE]);
         // Each field on its own: an unknown mode or a bad width keeps that field's default.
         let parsed = parse_layout(r#"{"mode":"editor","sidebar":false,"sidebarWidth":9000,"panelWidth":-3}"#);
-        assert_eq!(parsed, Layout { mode: Mode::Agent, sidebar: false, sidebar_width: agent::SIDEBAR_MAX, panel_width: 0., panel_left: true });
+        assert_eq!(parsed, Layout { sidebar: false, sidebar_width: agent::SIDEBAR_MAX, ..Layout::default() });
+        assert_eq!(parse_layout(r#"{"zoom":9999}"#).zoom, 100);
         assert_eq!(parse_layout("not json"), Layout::default());
     }
 

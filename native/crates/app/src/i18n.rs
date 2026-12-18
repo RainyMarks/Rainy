@@ -179,8 +179,8 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("native.updateInstall", "重启并安装", "Restart and install"),
     (
         "native.updateBusy",
-        "请先结束运行中的任务、程序、调试、终端及环境准备，并等科研流水线的当前步骤结束，再安装更新。",
-        "Finish running tasks, programs, debugging, terminals, and environment setup, and let the research pipeline's current step end, before installing the update.",
+        "请先结束运行中的任务、程序、调试、终端、环境准备及后台模型调用，再安装更新。",
+        "Finish running tasks, programs, debugging, terminals, environment setup and background model calls before installing the update.",
     ),
     ("native.checkUpdates", "检查更新…", "Check for updates…"),
     ("native.updateDownloading", "正在下载更新 {version}：{percent}%", "Downloading update {version}: {percent}%"),

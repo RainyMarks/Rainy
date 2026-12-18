@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rainy_protocol::chat::{AssistantBlock, ImageContent, QueuedMessage, TranscriptEntry};
+use tokio_util::sync::CancellationToken;
 
 use super::super::context::{SESSION_REFERENCE, build_context, model_user_text};
 use super::super::llm::{Message, Part, UserContent};
@@ -13,10 +14,90 @@ use crate::error::{HostError, HostResult};
 use crate::locale::l;
 use crate::text::now_ms;
 
+/// Complete under the same lock as the transition to idle, before a later chat turn can replace the answer.
+pub(super) fn finish_collaboration(inner: &mut super::Inner, aborted: bool, reply: &str, failure: Option<&str>) {
+    let Some(result) = inner.collaboration.take() else { return };
+    let outcome = if aborted {
+        Err(HostError::new("aborted", l("成员已停止。", "The member stopped.")))
+    } else if let Some(error) = failure.or(inner.error.as_deref()) {
+        Err(HostError::other(error))
+    } else if reply.trim().is_empty() {
+        Err(HostError::other(l("成员未返回公开答复。", "The member returned no public answer.")))
+    } else {
+        Ok(reply.to_owned())
+    };
+    let _ = result.send(outcome);
+}
+
 impl Session {
+    pub(super) fn check_collaboration(&self) -> HostResult<()> {
+        if self.inner.lock().unwrap().collaboration.is_some() {
+            return Err(busy("成员正在协作，请在项目协作中补充消息或停止。", "This member is busy. Send a follow-up or stop in project collaboration."));
+        }
+        Ok(())
+    }
+
+    async fn record_collaboration(&self, text: String) {
+        self.append(TranscriptEntry::Context {
+            id: uuid::Uuid::new_v4().to_string(), ts: now_ms() as f64, label: "collaboration".into(), text, reverted: None,
+        }).await;
+    }
+
+    /// Only a confirmed steer consumes a peer delivery. Otherwise the room schedules the same member after its turn.
+    pub async fn steer_collaboration(&self, text: String, cancel: &CancellationToken) -> bool {
+        let turn = {
+            let inner = self.inner.lock().unwrap();
+            if inner.collaboration.is_none() || !inner.approvals.is_empty() { return false; }
+            inner.external_turn.clone()
+        };
+        let Some(turn) = turn else { return false };
+        let sent = tokio::select! {
+            _ = cancel.cancelled() => false,
+            result = turn.steer(&text) => result.unwrap_or(false),
+        };
+        if sent { self.record_collaboration(text).await; }
+        sent
+    }
+
+    /// No chat references, implicit acceptance of edits or superseding approvals on peer delivery.
+    pub async fn collaborate(self: &Arc<Self>, prompt: String, cancel: &CancellationToken) -> HostResult<String> {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let backend = {
+            let mut inner = self.inner.lock().unwrap();
+            if is_busy(&inner) || inner.closing || !inner.approvals.is_empty() || inner.collaboration.is_some() || cancel.is_cancelled() {
+                return Err(busy("成员暂时不可用。", "This member is busy or unavailable."));
+            }
+            inner.starting = true;
+            inner.collaboration = Some(tx);
+            inner.chat.external_backend.clone()
+        };
+        let guard = StartGuard::new(self);
+        let started = if let Some(backend) = backend {
+            self.record_collaboration(prompt.clone()).await;
+            self.start_external_run_claimed(backend, prompt, Vec::new(), false, guard).await
+        } else {
+            self.start_run_claimed(vec![context_message("collaboration", prompt)], guard).await
+        };
+        if let Err(error) = started {
+            self.inner.lock().unwrap().collaboration = None;
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            result = &mut rx => result.map_err(|_| HostError::other(l("成员会话已关闭。", "The member chat closed.")))?,
+            _ = cancel.cancelled() => {
+                self.abort();
+                // Do not let the room reuse this chat until the interrupted turn has released it.
+                let _ = rx.await;
+                Err(HostError::new("aborted", l("已停止。", "Stopped.")))
+            }
+        }
+    }
+
     /// Send a message; while a run is active it is queued (sent when the run ends) or steers the run (sent before
     /// its next request). `true` when it was queued.
     pub async fn send(self: &Arc<Self>, text: &str, images: Vec<ImageContent>, steer: bool) -> HostResult<bool> {
+        self.check_collaboration()?;
         if text.trim().is_empty() && images.is_empty() {
             return Err(HostError::new("empty", l("消息不能为空。", "A message cannot be empty.")));
         }

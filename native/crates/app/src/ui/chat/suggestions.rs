@@ -61,7 +61,8 @@ impl ChatPane {
         let readiness_changed = self.composer_has_text != has_text;
         self.composer_has_text = has_text;
         let caret = state.cursor().min(text.len());
-        let trigger = text.is_char_boundary(caret).then(|| crate::ui::composer::find_trigger(&text[..caret])).flatten();
+        let trigger = text.is_char_boundary(caret).then(|| crate::ui::composer::find_trigger(&text[..caret])).flatten()
+            .filter(|trigger| !self.collab_visible || matches!(trigger, crate::ui::composer::Trigger::Reference { .. }));
         if trigger == self.trigger {
             if readiness_changed {
                 cx.notify();
@@ -84,11 +85,11 @@ impl ChatPane {
                 self.completion_seq = self.completion_seq.wrapping_add(1);
                 let has_chat = self.session_id(cx).is_some();
                 let query = query.to_lowercase();
-                // An external agent's chat: Rainy's /new, then the agent's own commands (Antigravity's /swarm, /teamwork…).
+                // An external agent's chat: Rainy's /new and /collab, then the agent's own commands (Antigravity's /swarm, /teamwork…).
                 let external = self.external_kind(cx);
                 let mut suggestions: Vec<Suggestion> = crate::ui::composer::COMMANDS
                     .iter()
-                    .filter(|(name, _)| name.starts_with(&query) && if external.is_some() { *name == "new" } else { *name != "compact" || has_chat })
+                    .filter(|(name, _)| name.starts_with(&query) && if external.is_some() { matches!(*name, "new" | "collab") } else { *name != "compact" || has_chat })
                     .map(|(name, description)| Suggestion::Command { name, description })
                     .collect();
                 if let Some(kind) = &external {
@@ -128,6 +129,7 @@ impl ChatPane {
                             .as_array()
                             .into_iter()
                             .flatten()
+                            .filter(|item| !this.collab_visible || item["kind"] != "session")
                             .filter_map(|item| {
                                 Some(Suggestion::Completion {
                                     kind: item["kind"].as_str()?.to_owned(),
@@ -217,7 +219,7 @@ impl ChatPane {
         }
     }
 
-    /// `/compact`, `/new` and `/research` (research mode); `/swarm` alone asks for its goal.
+    /// `/compact`, `/new` and `/collab`; `/swarm` alone asks for its goal.
     pub(super) fn run_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if crate::ui::composer::takes_text(name) {
             let text = format!("/{name} ");
@@ -240,7 +242,7 @@ impl ChatPane {
                     report_outcome(self.store.read(cx).call("chat.compact", json!({ "sessionId": session })), window, cx);
                 }
             }
-            "research" => self.set_research(true, cx),
+            "collab" => self.open_collab(window, cx),
             _ => self.store.update(cx, |store, cx| store.select(None, cx)),
         }
         cx.notify();

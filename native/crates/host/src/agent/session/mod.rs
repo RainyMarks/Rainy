@@ -234,6 +234,8 @@ pub(super) struct Inner {
     pub(super) status: &'static str,
     /// Atomically claimed while preparing/spawning a run so concurrent `send`/`retry` calls queue instead of racing.
     pub(super) starting: bool,
+    /// Only this turn's public final answer goes to its project room.
+    pub(super) collaboration: Option<oneshot::Sender<HostResult<String>>>,
     pub(super) error: Option<String>,
     pub(super) queue: Vec<QueuedMessage>,
     /// Queued messages (sent when the run ends), by queue id.
@@ -394,6 +396,7 @@ impl Session {
                     kept: file.kept.into_iter().collect(),
                     status: "idle",
                     starting: false,
+                    collaboration: None,
                     error: None,
                     queue: Vec::new(),
                     pending: HashMap::new(),
@@ -603,6 +606,7 @@ impl Session {
 
     /// Turn orchestration on with `executor`, or off; a running chat takes it at its next request.
     pub async fn set_orchestrate(&self, executor: Option<&ModelSelection>) -> HostResult<Option<ModelSelection>> {
+        self.check_collaboration()?;
         if self.chat().external_backend.is_some() && executor.is_some() {
             return Err(HostError::invalid(l(
                 "外部 Agent 对话由外部 CLI 自主编排，不支持双模型协作模式。",
@@ -762,6 +766,7 @@ impl Session {
 
     /// Change what the agent may do without asking; waiting calls follow the new mode.
     pub async fn set_permission(&self, mode: &str) -> HostResult<String> {
+        self.check_collaboration()?;
         if !matches!(mode, "read-only" | "ask" | "auto") {
             return Err(HostError::invalid("Unknown permission mode."));
         }
@@ -788,6 +793,7 @@ impl Session {
 
     /// Choose the model for this chat's next requests; a running chat takes it at its next request.
     pub async fn set_model(&self, selection: &ModelSelection) -> HostResult<ModelSelection> {
+        self.check_collaboration()?;
         if let Some(backend) = self.chat().external_backend {
             let model_id = selection.model.trim();
             let stored = ModelSelection {

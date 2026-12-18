@@ -19,7 +19,6 @@ pub mod optics;
 pub mod palette;
 pub mod prompt;
 pub mod quota;
-pub mod research;
 pub mod ide;
 pub mod save_dialog;
 pub mod settings;
@@ -165,6 +164,12 @@ pub fn format_tokens(tokens: f64) -> String {
     } else {
         format!("{:.1}M", tokens / 1_000_000.0)
     }
+}
+
+/// Local HH:MM for a Unix timestamp in milliseconds.
+pub fn clock(ts: f64) -> String {
+    if ts <= 0.0 { return String::new(); }
+    chrono::DateTime::from_timestamp_millis(ts as i64).map(|time| time.with_timezone(&chrono::Local).format("%H:%M").to_string()).unwrap_or_default()
 }
 
 const KIB: f64 = 1024.0;

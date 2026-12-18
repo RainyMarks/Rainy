@@ -118,7 +118,7 @@ fn hold_run_mutex() {
 #[cfg(not(windows))]
 fn hold_run_mutex() {}
 
-/// Whether a `--rainy-run` call (an autosci step, say) is running in this Windows session.
+/// Whether a `--rainy-run` call is running in this Windows session.
 #[cfg(windows)]
 pub fn run_in_progress() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;

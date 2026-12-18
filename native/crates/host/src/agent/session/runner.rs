@@ -510,6 +510,7 @@ impl Session {
         // before transitioning to `idle`/`error` under the same lock so no concurrent `send()` can be stranded.
         let (next, transitioned) = {
             let mut inner = self.inner.lock().unwrap();
+            super::messaging::finish_collaboration(&mut inner, aborted, &turn_end.reply, turn_end.failure.as_deref());
             let next = if inner.closing { None } else { take_queued(&mut inner) };
             if next.is_some() {
                 inner.starting = true;

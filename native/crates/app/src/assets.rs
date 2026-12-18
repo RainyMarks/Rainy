@@ -7,10 +7,14 @@ use gpui_kit::{AssetSource, SharedString};
 
 icon_assets!(ExtraIcons, [
     Archive, ArchiveRestore, Brain, Bug, CirclePlus, CircleStop, Clock, CodeXml, FilePen, FilePlus, FileSearch, FolderCog, FolderPlus, GitBranch, GitCompare, ListChecks, ListTree, MessageSquarePlus,
-    Paperclip, Pin, PinOff, Play, RotateCcw, Send, Shield, ShieldAlert, ShieldCheck, Sparkles, Square, SquarePen, Terminal, Trash, Users, Workflow, Wrench, Zap,
+    Paperclip, Pin, PinOff, Play, RotateCcw, Send, Shield, ShieldAlert, ShieldCheck, Sparkles, Square, SquarePen, Terminal, Trash, UserRound, Users, Workflow, Wrench, Zap,
 ]);
 
-const BRAND: &[(&str, &[u8])] = &[("brand/rainy-mark.svg", include_bytes!("../assets/brand/rainy-mark.svg"))];
+const BRAND: &[(&str, &[u8])] = &[
+    ("brand/rainy-mark.svg", include_bytes!("../assets/brand/rainy-mark.svg")),
+    ("brand/openai.svg", include_bytes!("../assets/brand/openai.svg")),
+    ("brand/gemini-color.svg", include_bytes!("../assets/brand/gemini-color.svg")),
+];
 
 /// Rainy's files first, then the selected icons, then GPUI Kit's component icons.
 pub struct RainyAssets;

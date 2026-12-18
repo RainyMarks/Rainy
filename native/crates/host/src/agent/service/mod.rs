@@ -1,6 +1,7 @@
 //! The agent side of the Host over RPC (3.x `agent/index.ts`): chats, models, MCP, skills, project memory, Git
 //! messages, map explanations, editor AI, proxy and permission settings.
 
+mod collaboration;
 mod handlers_config;
 mod handlers_session;
 mod handlers_tools;
@@ -97,6 +98,7 @@ pub struct Agent {
     pub(super) git: Git,
     /// The folder Settings → Skills last showed, for the status sent when an MCP server changes.
     pub(super) extensions_cwd: Mutex<Option<String>>,
+    rooms: collaboration::Rooms,
     /// What swarms act on chats through; the hub holds it weakly.
     swarm_chats: Mutex<Option<Arc<dyn super::swarm::Chats>>>,
 }
@@ -166,6 +168,7 @@ impl Agent {
             sessions: Arc::default(),
             opening: tokio::sync::Mutex::new(()),
             extensions_cwd: Mutex::new(None),
+            rooms: collaboration::Rooms::default(),
             swarm_chats: Mutex::new(None),
         });
         {
@@ -378,6 +381,7 @@ impl Agent {
         self.register_models();
         self.register_external();
         self.register_sessions();
+        self.register_collaboration();
         self.register_chat();
         self.register_tools();
         self.register_settings();

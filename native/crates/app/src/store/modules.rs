@@ -14,10 +14,7 @@ use super::Store;
 use crate::{boot, i18n};
 
 /// The modules Settings offers.
-/// The editor's Python tools, its JavaScript and TypeScript tools, PHP, and autosci (the research pipeline).
-pub const OFFERED: [&str; 4] = ["ide-python", "ide-web", "php", AUTOSCI];
-/// The research pipeline (`autosci/` in the repository), run by the research panel.
-pub const AUTOSCI: &str = "autosci";
+pub const OFFERED: [&str; 3] = ["ide-python", "ide-web", "php"];
 
 /// A downloaded archive on Windows says nothing about availability on the selected Linux target.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

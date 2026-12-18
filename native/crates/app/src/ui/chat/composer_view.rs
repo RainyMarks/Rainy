@@ -270,6 +270,7 @@ impl ChatPane {
                             .tooltip(tr(cx, "chat.attachImage"))
                             .on_click(cx.listener(|this, _, window, cx| this.choose_images(window, cx))),
                     )
+                    .child(self.project_mode(cx))
                     // The pickers give way in a narrow panel; the context share and the send button never leave it.
                     .child(h_flex().flex_1().min_w_0().overflow_hidden().gap_1().child(model_picker).child(permission_picker).children(where_picker))
                     .when_some(context, |this, context| {
@@ -290,7 +291,7 @@ impl ChatPane {
     /// right, and images above them; the bar grows with the text and the buttons stay on its last line. The pickers
     /// are under it (`render_composer_footer`).
     pub(super) fn render_composer_wide(&self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let busy = self.busy(cx);
+        let busy = !self.collab_visible && self.busy(cx);
         let creating = self.creating_here();
         let session = self.session_id(cx);
         let attachments = (!self.attachments.is_empty()).then(|| div().px_1().pt_1().child(self.render_attachments(cx)));
@@ -314,7 +315,7 @@ impl ChatPane {
                 h_flex()
                     .gap_2()
                     .items_end()
-                    .child(
+                    .when(!self.collab_visible, |row| row.child(
                         h_flex().h(px(COMPOSER_LINE)).items_center().child(
                             Button::new("attach-image")
                                 .ghost()
@@ -323,7 +324,7 @@ impl ChatPane {
                                 .tooltip(tr(cx, "agent.attach"))
                                 .on_click(cx.listener(|this, _, window, cx| this.choose_images(window, cx))),
                         ),
-                    )
+                    ))
                     .child(h_flex().flex_1().min_w_0().min_h(px(COMPOSER_LINE)).items_center().child(Textarea::new(&self.composer).appearance(false).py_0().w_full()))
                     .child(h_flex().h(px(COMPOSER_LINE)).items_center().child(action)),
             )
@@ -359,6 +360,11 @@ impl ChatPane {
     /// Under Agent mode's composer, on the right as in Claude: the model and its reasoning, the permission mode and how
     /// full the context is. The model gives way in a narrow window; the mode and the ring never leave it.
     pub(super) fn render_composer_footer(&self, locale: Locale, inside: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let bar = h_flex().flex_shrink_0().when(!inside, |bar| bar.mx_3().mt_1().mb_2())
+            .gap_1().items_center().child(self.project_mode(cx));
+        if self.collab_visible {
+            return bar.child(div().flex_1()).child(div().min_w_0().overflow_hidden().child(self.member_picker(cx)));
+        }
         let is_external = self.is_external_chat(cx);
         let chat_meta = (!is_external)
             .then(|| {
@@ -417,12 +423,7 @@ impl ChatPane {
                     render_context_breakdown_card(&session_id, revision, snapshot.as_ref(), locale, open_token, cx)
                 })
         });
-        h_flex()
-            .flex_shrink_0()
-            .when(!inside, |this| this.mx_3().mt_1().mb_2())
-            .gap_1()
-            .items_center()
-            .children(where_picker)
+        bar.children(where_picker)
             .child(div().flex_1())
             .child(h_flex().min_w_0().overflow_hidden().gap_1().child(model_picker))
             .child(div().flex_shrink_0().child(permission_picker))

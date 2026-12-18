@@ -167,7 +167,14 @@ impl Workbench {
                 .min_w_0()
                 .into_any_element()
             }
-            None => div().min_w_0().px_2().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().child(tr(cx, "chat.newChat")).into_any_element(),
+            None => {
+                let ide = self.ide.read(cx);
+                let title = match &ide.workspace {
+                    Some(project) if ide.collaborating() => format!("{} · {}", project.title, tr(cx, "collab.short")).into(),
+                    _ => tr(cx, "chat.newChat"),
+                };
+                div().min_w_0().px_2().truncate().text_sm().child(title).into_any_element()
+            }
         };
         let changes = self.chat.read(cx).changes().read(cx).count();
         let tool = |id: &'static str, icon: Icon, label: &str, value: Tool| {

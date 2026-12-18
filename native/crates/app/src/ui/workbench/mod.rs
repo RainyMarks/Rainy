@@ -41,7 +41,7 @@ use crate::ui::ide::terminal_panel::{BottomTab, TerminalPanel};
 use crate::ui::ide::{
     AttachFolder, CheckUpdates, CloseFile, CommandPalette, CompareWithSaved, DebugFile, ExportHtml, ExportPdf, FindInFiles, FindReferences, FocusEditor,
     FormatDocument, GitRefresh, GoToLine, MarkdownFocus, MarkdownSource, MarkdownTypewriter, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings,
-    QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer,
+    QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer, ZoomIn, ZoomOut, ZoomReset,
     ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleFiles, ToggleTerminal,
     choose_folder, editor_commands, quick_open, run_dialog,
 };
@@ -205,9 +205,8 @@ pub struct WorkbenchHandle(pub WeakEntity<Workbench>);
 impl Global for WorkbenchHandle {}
 
 impl Workbench {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ide = Ide::global(cx);
-        let layout = crate::placement::read_layout(&store.read(cx).paths.user_data);
         let history = cx.new(|cx| HistoryPanel::new(store.clone(), window, cx));
         let chat = cx.new(|cx| ChatPane::new(store.clone(), window, cx));
         let files = cx.new(|cx| FileTree::new(ide.clone(), cx));
@@ -360,7 +359,7 @@ impl Workbench {
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
                 StoreEvent::PrefsChanged => {
                     let prefs = this.store.read(cx).prefs.clone();
-                    theme::apply(&prefs, Some(window), cx);
+                    theme::apply(&prefs, this.layout.zoom, Some(window), cx);
                 }
                 StoreEvent::SelectionChanged if this.sidebar_peek => {
                     this.sidebar_peek = false;
@@ -392,7 +391,7 @@ impl Workbench {
             cx.observe_window_appearance(window, |this, window, cx| {
                 let prefs = this.store.read(cx).prefs.clone();
                 if prefs.theme == "system" {
-                    theme::apply(&prefs, Some(window), cx);
+                    theme::apply(&prefs, this.layout.zoom, Some(window), cx);
                 }
             }),
         ];
@@ -583,6 +582,15 @@ impl Workbench {
         let docked = self.agent() && self.tool == Some(Tool::Changes);
         let changes = self.chat.read(cx).changes();
         changes.update(cx, |changes, cx| changes.set_docked(docked, cx));
+    }
+
+    fn zoom(&mut self, percent: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let percent = percent.clamp(70, 160);
+        if self.layout.zoom == percent { return; }
+        self.layout.zoom = percent;
+        self.save_layout(cx);
+        theme::apply(&self.store.read(cx).prefs.clone(), percent, Some(window), cx);
+        cx.refresh_windows();
     }
 
     /// Keep the layout for the next start.
@@ -816,6 +824,9 @@ impl Render for Workbench {
             .size_full()
             .key_context("Workbench")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(this.layout.zoom + 10, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(this.layout.zoom - 10, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(100, window, cx)))
             .on_action(cx.listener(|this, _: &AgentMode, window, cx| this.set_mode(Mode::Agent, window, cx)))
             .on_action(cx.listener(|this, _: &IdeMode, window, cx| this.set_mode(Mode::Ide, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleMode, window, cx| {
@@ -875,6 +886,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.agent_visible = true;
                 this.sidebar_peek = false;
+                this.chat.update(cx, |chat, cx| chat.new_project_chat(cx));
                 this.store.update(cx, |store, cx| store.select(None, cx));
                 if this.agent() {
                     this.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));

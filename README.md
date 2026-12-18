@@ -13,7 +13,7 @@ with an editor, Office previews and SSH remote development, in one ~16.4 MB Wind
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.1-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.1.1-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -117,6 +117,7 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - The chats are on the left: **New chat** (Ctrl+N) and **Search** (Ctrl+Alt+K, searching titles, folders and message content), followed by pinned chats and each project as a foldable group (hover a project to start a chat there or open its menu); archived chats open in their own window from the bottom of the sidebar. A spinner marks a chat at work, a dot marks one waiting for your approval or with an unread reply, and background chats notify you through Windows notifications. **Ctrl+B** shows or hides the sidebar.
 - The buttons at the right of the title bar open the **Files** (the file tree and the editor), the **Terminal** and the chat's **Changes** in a panel, on the left of the conversation by default so the order is the same as in IDE mode: file tree, editor, chat. A button on the panel's header moves it to the right, and Rainy remembers. A file you open from a tool card or a change you review opens the files panel by itself. In a narrow window the sidebar and the panel make room first, so the conversation stays readable.
 - The two buttons at the left of the title bar switch between Agent mode and **IDE mode** (the classic layout with the files, the editor and the AI pane side by side) at any time, as does **Ctrl+Shift+A**. Nothing is interrupted: the selected chat, its draft, running work, open files and terminals stay as they are, and this computer remembers your choice.
+- Use **Ctrl++** or **Ctrl+=** to zoom in, **Ctrl+-** to zoom out and **Ctrl+0** to restore the original scale. Rainy remembers the setting on this computer. Document previews keep their own shortcuts.
 
 ### An AI agent: let it work, keep the final say
 
@@ -129,8 +130,10 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 - **External CLI agents & teams**: enable **Codex** (`codex app-server`), **Antigravity** (`agy acp`) or any ACP agent in **Settings → Models**; view their remaining usage quotas, slash commands and active teams/sub-agents live in the **Swarm** panel. Antigravity runs through the official CLI's `agy acp` interface, a use that section 6 of the [Antigravity terms](https://antigravity.google/terms/) expressly permits (see the [FAQ](#faq-antigravity)).
 - **Use Rainy from other agents**: in **Settings → Models → Use from other agents**, add Rainy as an MCP server to **Claude Code**, **Codex** or **Antigravity** with one click, and they can use Rainy's web search, page reading and read-only sub-agents on your own models (`web_search`, `web_fetch`, `list_models`, `subagent`). Rainy does not need to be open. You can also copy the command, such as `claude mcp add --scope user rainy -- "<Rainy folder>\RainyAgent.exe" --rainy-mcp`.
 - **Orchestrator**: pick "A plans · B executes" in the model menu. The current model reads the code and writes a plan, then hands it to a faster or cheaper model that edits files and runs the tests; when the executor keeps failing or finds the plan wrong, it hands the turn back for a revised plan. Both share the same conversation.
+- **Project collaboration**. Open a folder and choose **Solo** or **Collaborate** below the composer. Pick 2–8 models on first use. The member picker at the bottom right edits the team. Rainy remembers the mode and team per project. You can also type `/collab`. Use `@` to reference project files, for example “Check the data split and metrics in @experiment-log.md together. Discuss which idea to pursue before starting any new experiments.”
+  Your message goes to the whole team. Members work concurrently and can start a public reply with `@name` to ask a question or hand off work. Codex can receive peer updates while working. Members without live steering pick them up after their current turn. Add an update, stop the team or open a member chat to review tools, approvals and changes. Switching to Solo leaves ongoing work running.
+  Members have separate chats starting with your default permissions. Public posts go to participating services and use their quotas. A run allows up to 16 automatic handoffs and ignores duplicate requests. Changing the team or pressing Ctrl+N in an idle team starts fresh member chats on the next message and keeps previous posts visible.
 - **Swarm**: type `/swarm <task>` and the chat becomes a coordinator. It splits a large task among named workers (`@parser`, `@tests`, …), each working in a separate chat, optionally in its own worktree. Everyone talks over one board with @mentions. Workers automatically report to the coordinator at the end of each turn. The coordinator splits, checks and reports without editing files itself. Expand the **Swarm** row in the chat to read board updates or the arrow beside the coordinator in the sidebar to see its workers. The **Swarm** panel shows the board and member status. Click a member to open its chat, or **Stop all** to stop every member at once.
-- **Research mode**: type `/research` and the chat area turns into the research pipeline, without a window of its own. Pick a task folder (`baseline/` holds the best existing method's code, `task.toml` names the evaluation command and the metric; a template can be written here too, and a project that is a task itself is picked for you) and the models you configured in Rainy reproduce the baseline, propose and screen ideas, implement and run the experiments and audit the results; it shows the stage, the spending, each idea's score and the log, and you can pause at any time and continue, with another model if you like. **Exit** returns to the chat while the pipeline keeps running. The orchestrator, [autosci](autosci/README.md), is downloaded in **Settings → Tools** (under 100 KB) and needs Python 3.11 or later on this PC.
 - **Long chats keep every detail**: click the context meter for a per-segment **context breakdown** (system, instructions, MCP, tools, history, recall); when the context fills up, older tool outputs leave it first, then an earlier span is folded into an index that `recall` reads back verbatim.
 - **Customizable prompts & extensions**: **Settings → Prompts** customizes the built-in prompts per model family, global prompt and `AGENTS.md`/`CLAUDE.md` files; add skills in `.rainy/skills`, MCP servers in Settings, or one-click computer use via [Windows-MCP](https://github.com/CursorTouch/Windows-MCP).
 
@@ -224,7 +227,6 @@ Rainy downloads stable updates in the background and then offers **Later** or **
 | JavaScript / TypeScript tools | about 11 MB | **Settings → Tools**: TypeScript 7 and js-debug |
 | Ubuntu development packages | about 165 MB | When you install the development tools; deleted once installed |
 | PHP | about 38 MB | **Settings → Tools** |
-| Research pipeline (autosci) | under 100 KB | **Settings → Tools** or research mode (`/research`); once installed, updated automatically with each version |
 
 <a id="connect-a-model"></a>
 ## Connect a model
@@ -261,14 +263,14 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.1
+## What's new in 5.1.1
+
+- **Multiple models in one project.** Open a folder and switch between Solo and Collaborate below the composer. Rainy remembers your choice of 2–8 models per project. Members work concurrently and use `@name` to ask questions or hand off work. Avatars and names identify each speaker. Add a message, stop the team or open a member chat to review approvals and changes.
+- **Cross-check experiments.** Use `@` to reference project files. Members can compare ideas, challenge assumptions and check scripts against logs. With the team idle, Ctrl+N keeps the members and starts fresh chats for the next task.
+- **Zoom the desktop interface.** Ctrl++ or Ctrl+= zooms in, Ctrl+- zooms out and Ctrl+0 resets the scale. Rainy remembers zoom on this computer.
+- **Retired AutoSci.** The automated research panel, `/research` and the optional download have been removed. Experiment management, regular chats and swarms remain available.
 
 [Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
-
-- **Swarm** shows the entire board. Reports stay folded in the conversation and new posts preserve your reading position.
-- **Long chats** open on the latest page. Scrolling up loads previous messages. Replies stream block by block, and tool images and full diffs load on demand.
-- **Home effects** respond faster during interaction and stop at rest. The sidebar reuses the project and worker order across repaints.
-- **WSL and SSH** need about 10 MB for the first transfer. Add Linux development tools from Settings whenever you need completion, formatting or debugging.
 
 [Read the full changelog →](CHANGELOG.md)
 
@@ -349,10 +351,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.0/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.1/environment-components
 ```
 
-Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.0` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
+Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.1` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
 
 For development, `pnpm run build` builds the viewer pages into `dist/renderer`; the native interface and Host live in `native/`: `cd native && cargo build -p rainy -p rainy-host` builds both (copy `rainy-host.exe` into `tmp/dev-resources/windows-host/`), and `bash native/scripts/run-ui.sh` starts the window with the scratch data folder `tmp/ui-data`. Developers can start with the [architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md).
 

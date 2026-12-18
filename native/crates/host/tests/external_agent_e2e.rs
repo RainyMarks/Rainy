@@ -162,6 +162,22 @@ for raw in sys.stdin:
                     send({"id": inner.get("id"), "result": {}})
                     send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "interrupted"}}})
                     break
+        elif "live_case" in text:
+            record({"waiting_for_peer": True})
+            for line in sys.stdin:
+                peer = json.loads(line)
+                if peer.get("method") == "turn/steer":
+                    assert peer["params"]["expectedTurnId"] == turn_id
+                    assert "camera split" in peer["params"]["input"][0]["text"]
+                    send({"id": peer["id"], "result": {"turnId": turn_id}})
+                    send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "reply", "delta": "received while active"}})
+                    send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+                    break
+        elif "collab_case" in text:
+            answer = "sources verified" if "check sources" in text and "echo_case" not in text else "@Neon: compare datasets"
+            send({"method": "item/reasoning/textDelta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "private", "delta": "private-draft"}})
+            send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "reply", "delta": answer}})
+            send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
         elif "team_v2" in text:
             # Multi-agent v2: the agent is started by `spawnAgent` and is through when a wait says so.
             child = "thread-v2-abcdef"
@@ -228,6 +244,8 @@ for raw in sys.stdin:
             send({"method": "thread/tokenUsage/updated", "params": {"threadId": tid, "turnId": turn_id, "tokenUsage": {"last": {"inputTokens": 80, "outputTokens": 20, "cachedInputTokens": 10, "cacheWriteInputTokens": 0, "reasoningOutputTokens": 5, "totalTokens": 115}, "total": {"inputTokens": 80, "outputTokens": 20, "cachedInputTokens": 10, "cacheWriteInputTokens": 0, "reasoningOutputTokens": 5, "totalTokens": 115}}}})
             send({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": turn_id, "itemId": "msg-2", "delta": f"Done ({decision.get('decision')})."}})
             send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+    elif method == "turn/steer":
+        send({"id": req_id, "error": {"code": -32001, "message": "turn already finished"}})
     elif method == "turn/interrupt":
         send({"id": req_id, "result": {}})
 "#;
@@ -351,6 +369,17 @@ for raw in sys.stdin:
                     record({"method": "session/cancel", "params": inner.get("params")})
                     send({"id": req_id, "result": {"stopReason": "cancelled"}})
                     break
+        elif "collab_case" in text or "live_case" in text:
+            answer = "datasets checked" if "compare datasets" in text and "echo_case" not in text else "@Astra: check sources"
+            if "live_case" in text:
+                for _ in range(200):
+                    time.sleep(0.025)
+                    with open("codex_mock_log.jsonl", encoding="utf-8") as f:
+                        if "waiting_for_peer" in f.read():
+                            break
+                answer = "@Astra: camera split"
+            send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}}})
+            send({"id": req_id, "result": {"stopReason": "end_turn"}})
         elif "reject_perm" in text:
             send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "acp-tc-2", "title": "Run rm", "kind": "execute", "rawInput": {"command": "rm -rf tmp"}}}})
             send({"id": "acp-perm-2", "method": "session/request_permission", "params": {
@@ -389,6 +418,78 @@ for raw in sys.stdin:
             send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f" ({ans.get('outcome', {}).get('optionId')})"}}}})
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
 "#;
+
+#[tokio::test]
+async fn project_collaboration_across_cli_chats() {
+    let work = tempfile::tempdir().unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let cwd = work.path().to_string_lossy();
+    let ws = rpc.call("ide", json!({"op":"workspaces.open","path":cwd})).await.unwrap();
+    let project = json!({"workspaceId":ws["workspaceId"]});
+    let mut members = Vec::new();
+    for (kind, name, model, script) in [
+        ("codex", "Astra", "gpt-5.3-codex", MOCK_CODEX_PY),
+        ("antigravity", "Neon", "gemini-3-pro", MOCK_ACP_PY),
+    ] {
+        let binary = write_mock_cli(work.path(), &format!("mock-{kind}"), script);
+        rpc.call("external.configure", json!({"config":{"kind":kind,"enabled":true,"binary":binary,"args":[],"defaultModel":model}})).await.unwrap();
+        rpc.call("external.probe", json!({"kind":kind,"cwd":cwd})).await.unwrap();
+        members.push(json!({"name":name,"model":{"provider":format!("external:{kind}"),"model":model}}));
+    }
+    let mut config = json!({"workspaceId":ws["workspaceId"],"members":members,"revision":0});
+    rpc.call("collab.configure", config.clone()).await.unwrap();
+    assert!(rpc.call("collab.configure", config.clone()).await.is_err());
+    let mut send = json!({"workspaceId":ws["workspaceId"],"text":"collab_case","revision":1});
+    rpc.call("collab.send", send.clone()).await.unwrap();
+    let board = rpc.wait_for_room(&project, false).await;
+    let posts = board["posts"].as_array().unwrap();
+    assert_eq!(posts.len(), 5, "{posts:?}");
+    assert!(!board.to_string().contains("private-draft"));
+    for (name, peer, answer) in [("Astra", "Neon", "check sources"), ("Neon", "Astra", "compare datasets")] {
+        let replies: Vec<_> = posts.iter().filter(|p| p["from"] == name).collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["to"], json!([peer]));
+        assert_eq!(replies[1]["to"], json!([]));
+        let id = &replies[0]["sessionId"];
+        assert_eq!(replies[1]["sessionId"], *id);
+        let chat = rpc.call("sessions.get", json!({"sessionId":id})).await.unwrap();
+        let prompts: Vec<_> = chat["entries"].as_array().unwrap().iter().filter(|e| e["label"] == "collaboration").map(|e| e["text"].as_str().unwrap()).collect();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains(peer) && !prompts[0].contains(answer));
+        assert!(prompts[1].contains(answer) && !prompts[1].contains("private-draft"));
+    }
+    // A normal completion stops here. Only an addressed peer is asked to work again.
+    config["members"][1]["role"] = json!("review");
+    config["revision"] = board["revision"].clone();
+    let reset = rpc.call("collab.configure", config).await.unwrap();
+    assert_eq!(reset["topic"], 2);
+    send["text"] = json!("slow_turn");
+    send["revision"] = reset["revision"].clone();
+    rpc.call("collab.send", send.clone()).await.unwrap();
+    let running = rpc.wait_for_room(&project, true).await;
+    assert_eq!(running["active"].as_array().unwrap().len(), 2);
+    assert!(rpc.call("chat.send", json!({"sessionId":running["active"][0]["sessionId"],"text":"bypass"})).await.is_err());
+    send = json!({"workspaceId":ws["workspaceId"],"revision":running["revision"],"text":"follow-up"});
+    rpc.call("collab.send", send).await.unwrap();
+    rpc.call("collab.stop", project.clone()).await.unwrap();
+    let stopped = rpc.wait_for_room(&project, false).await;
+    assert_eq!(stopped["posts"][6]["text"], "follow-up");
+    assert_eq!(stopped["posts"][7]["notice"], true);
+    assert_eq!(stopped["posts"][7]["topic"], 2);
+    assert!(stopped["active"].as_array().unwrap().is_empty());
+    rpc.call("collab.send", json!({"workspaceId":ws["workspaceId"],"revision":stopped["revision"],"text":"live_case","newTopic":true})).await.unwrap();
+    let board = rpc.wait_for_room(&project, false).await;
+    let live = &board["posts"].as_array().unwrap()[8..];
+    assert_eq!(live.len(), 3, "{live:?}");
+    assert_eq!(live[2]["text"], "received while active");
+    let chat = rpc.call("sessions.get", json!({"sessionId":live[2]["sessionId"]})).await.unwrap();
+    assert!(chat["entries"].to_string().contains("camera split"));
+    assert!(!chat["entries"].to_string().contains("collab_case"));
+    rpc.call("collab.send", json!({"workspaceId":ws["workspaceId"],"revision":board["revision"],"text":"collab_case echo_case","newTopic":true})).await.unwrap();
+    let echo = rpc.wait_for_room(&project, false).await;
+    assert_eq!(echo["posts"].as_array().unwrap().len(), 14, "each addressed message is delivered once");
+}
 
 #[tokio::test]
 async fn codex_app_server_probe_stream_approval_resume_and_abort() {

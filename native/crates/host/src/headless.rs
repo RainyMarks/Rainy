@@ -1,7 +1,6 @@
-//! One headless agent call for another program (`RainyAgent.exe --rainy-run`, autosci's `rainy` backend): a JSON
+//! One headless agent call for another program (`RainyAgent.exe --rainy-run`): a JSON
 //! request arrives on stdin, the agent works on one of the user's models, and one JSON result line goes to stdout.
-//! Progress goes out as `RAINY_PROGRESS` lines, which the carrier turns into the caller's stderr. The protocol is
-//! `autosci/docs/rainy-integration.md`, section 3.
+//! Progress goes out as `RAINY_PROGRESS` lines, which the carrier turns into the caller's stderr.
 //!
 //! A call never asks anyone: `read` runs the read-only tools, `auto` the chat's tools in the `workspace` permission
 //! mode. With a `schema`, the model hands its result to `submit_result`, whose parameters are that schema. The
@@ -81,7 +80,7 @@ pub struct Request {
     pub error: Option<String>,
 }
 
-/// The tokens a budget counts, as autosci's ledger does: cache reads cost a tenth of fresh input.
+/// Cache reads count for a tenth of fresh input against the token budget.
 pub fn equivalent_tokens(usage: &UsageSummary) -> f64 {
     usage.input + usage.cache_write + usage.output + 0.1 * usage.cache_read
 }

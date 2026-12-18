@@ -19,10 +19,15 @@ impl Ide {
         let saved = self.state.as_ref().filter(|_| !self.loading).map(|state| &state.data["layout"]);
         let read = |key: &str| saved.and_then(|layout| layout[key].as_f64()).map(|value| value as f32);
         Some(PaneLayout {
+            collaboration: changed.collaboration.or_else(|| saved.and_then(|layout| layout["collaboration"].as_bool())),
             sidebar_width: changed.sidebar_width.or_else(|| read("sidebarWidth")),
             agent_width: changed.agent_width.or_else(|| read("agentWidth")),
             bottom_height: changed.bottom_height.or_else(|| read("bottomHeight")),
         })
+    }
+
+    pub fn collaborating(&self) -> bool {
+        self.layout().and_then(|layout| layout.collaboration).unwrap_or(false)
     }
 
     /// Change pane sizes of the shown project; they are saved with its state a moment later. Without a project nothing
@@ -30,11 +35,13 @@ impl Ide {
     pub fn set_layout(&mut self, patch: PaneLayout, cx: &mut Context<Self>) {
         let Some(id) = self.workspace_id() else { return };
         let mut layout = self.layout.take().filter(|(project, _)| *project == id).map(|(_, layout)| layout).unwrap_or_default();
+        layout.collaboration = patch.collaboration.or(layout.collaboration);
         layout.sidebar_width = patch.sidebar_width.or(layout.sidebar_width);
         layout.agent_width = patch.agent_width.or(layout.agent_width);
         layout.bottom_height = patch.bottom_height.or(layout.bottom_height);
         self.layout = Some((id, layout));
         self.schedule_state_save(cx);
+        if patch.collaboration.is_some() { cx.notify(); }
     }
 
     /// Save tabs, the active file and expanded folders a moment after the last change.
@@ -185,6 +192,7 @@ impl Ide {
             if !data["layout"].is_object() {
                 data["layout"] = json!({});
             }
+            if let Some(enabled) = layout.collaboration { data["layout"]["collaboration"] = json!(enabled); }
             for (key, value) in [("sidebarWidth", layout.sidebar_width), ("agentWidth", layout.agent_width), ("bottomHeight", layout.bottom_height)] {
                 if let Some(value) = value {
                     data["layout"][key] = json!(value.round() as i64);

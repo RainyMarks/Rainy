@@ -730,7 +730,7 @@ impl Session {
     }
 
     async fn finish_external_run(&self, provider: &str, model: &str) -> Option<(String, Vec<ImageContent>)> {
-        let run = {
+        let (run, collaboration) = {
             let mut inner = self.inner.lock().unwrap();
             inner.streaming = None;
             inner.stream_sent = None;
@@ -738,7 +738,12 @@ impl Session {
             inner.stop_after_step = false;
             inner.refused.clear();
             inner.external_turn = None;
-            inner.run.take()
+            let run = inner.run.take();
+            let outcome = run.as_ref().filter(|_| inner.collaboration.is_some()).map(|run| {
+                let (reply, error) = super::runner::turn_outcome(&inner.entries[run.from.min(inner.entries.len())..]);
+                (run.aborted, reply, error)
+            });
+            (run, outcome)
         };
         if let Some(run) = run {
             if run.aborted {
@@ -761,6 +766,9 @@ impl Session {
 
         let (next, transitioned) = {
             let mut inner = self.inner.lock().unwrap();
+            if let Some((aborted, reply, error)) = collaboration {
+                super::messaging::finish_collaboration(&mut inner, aborted, &reply, error.as_deref());
+            }
             let next = if inner.closing {
                 None
             } else {
