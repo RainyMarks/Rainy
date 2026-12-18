@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.1.2 · 2026-12-17
+
+- **Automatic model refresh.** Rainy shows the cached list at startup, then asks Codex and Antigravity for the current account’s models and reasoning levels. It checks again every 15 minutes while open. Chat and project collaboration use the same catalog.
+- **Complete Codex catalogs.** Rainy follows pagination, removes duplicates and filters hidden models. A failed or empty refresh leaves the last successful list available.
+- **Keep existing selections.** New chats skip unavailable defaults. Rainy keeps the models explicitly selected for existing chats and team members.
+
 ## 5.1.1 · 2026-12-17
 
 - **Multiple models in one project.** Open a folder and switch between Solo and Collaborate below the composer. Rainy remembers your choice of 2–8 models per project. Members work concurrently and use `@name` to ask questions or hand off work. Avatars and names identify each speaker. Add a message, stop the team or open a member chat to review approvals and changes.

@@ -256,13 +256,16 @@ impl ExternalAgentsCard {
     }
 
     fn load_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.store.read(cx).external_revision;
         let call = self.store.read(cx).call("external.status", json!({}));
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let _ = this.update_in(cx, |this, window, cx| match result.map(serde_json::from_value::<ExternalStatusResponse>) {
                 Ok(Ok(resp)) => {
                     this.error = None;
-                    this.apply_agents(resp.agents, None, window, cx);
+                    if this.store.read(cx).external_revision == revision {
+                        this.apply_agents(resp.agents, None, window, cx);
+                    }
                     this.refresh_quotas(false, cx);
                 }
                 Ok(Err(err)) => {

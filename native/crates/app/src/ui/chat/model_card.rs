@@ -141,7 +141,7 @@ pub(super) fn external_ref_from_status(agent: &ExternalAgentStatus) -> ExternalB
 pub(super) fn external_default_selection(agent: &ExternalAgentStatus, model_id: Option<&str>) -> ModelSelection {
     let model = model_id
         .map(str::to_owned)
-        .or_else(|| agent.default_model.clone())
+        .or_else(|| agent.default_model.clone().filter(|id| agent.models.is_empty() || agent.models.iter().any(|m| &m.id == id)))
         .or_else(|| agent.models.iter().find(|m| m.is_default == Some(true)).map(|m| m.id.clone()))
         .or_else(|| agent.models.first().map(|m| m.id.clone()))
         .unwrap_or_else(|| "default".to_owned());

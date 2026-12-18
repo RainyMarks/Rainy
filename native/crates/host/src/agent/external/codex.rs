@@ -174,12 +174,24 @@ impl CodexProcess {
     /// Query models advertised by Codex via `model/list`.
     pub async fn list_models(&self, cancel: &CancellationToken) -> HostResult<Vec<ExternalModelInfo>> {
         self.touch();
-        let value = self
-            .rpc
-            .request("model/list", json!({}), RPC_TIMEOUT, cancel)
-            .await
-            .map_err(|err| codex_error("model/list", err, &self.rpc.stderr_tail()))?;
-        Ok(parse_codex_models(&value))
+        let mut params = json!({});
+        let mut models = Vec::new();
+        let mut cursors = HashSet::new();
+        let mut ids = HashSet::new();
+        // Publish only a complete catalog. A partial read must not retire the rest of the user's models.
+        loop {
+            let page = self.rpc.request("model/list", params, RPC_TIMEOUT, cancel).await
+                .map_err(|err| codex_error("model/list", err, &self.rpc.stderr_tail()))?;
+            let invalid = || HostError::other(l("Codex 返回的模型分页无效。", "Invalid Codex model list page."));
+            if !page["data"].is_array() { return Err(invalid()); }
+            models.extend(parse_codex_models(&page).into_iter().filter(|m| ids.insert(m.id.clone())));
+            match &page["nextCursor"] {
+                Value::Null => return Ok(models),
+                Value::String(cursor) if cursor.is_empty() => return Ok(models),
+                Value::String(cursor) if cursors.len() < 64 && cursors.insert(cursor.clone()) => params = json!({ "cursor": cursor }),
+                _ => return Err(invalid()),
+            }
+        }
     }
 
     /// The account's usage limits via `account/rateLimits/read`: no thread, no turn, nothing used up.

@@ -18,28 +18,41 @@ use crate::locale::l;
 use crate::settings::{ModelSelection, check_server};
 
 impl Agent {
-    pub(super) fn register_external(self: &Arc<Self>) {
-        // The models of Codex and Antigravity, while none are known, are listed in the background (neither opens a
-        // conversation); `external.changed` carries them.
-        self.on("external.status", |agent, _: Value| async move {
-            let background = agent.clone();
+    fn refresh_catalogs(self: &Arc<Self>) {
+        for kind in ["codex", "antigravity"] {
+            let services = self.services.clone();
             tokio::spawn(async move {
-                let (external, home) = (&background.services.external, &background.services.env.home);
-                let (codex, agy) = tokio::join!(external.list_models_if_unknown("codex", home), external.list_models_if_unknown("antigravity", home));
-                if codex || agy {
-                    background.services.rpc.emit("external.changed", external.status());
+                if services.external.refresh_models(kind, false, &services.env.home).await {
+                    services.rpc.emit("external.changed", services.external.status());
                 }
             });
-            Ok(agent.services.external.status())
+        }
+    }
+
+    pub(super) fn register_external(self: &Arc<Self>) {
+        // Start only when the desktop requests the catalog. Headless Hosts never need a polling task.
+        self.on("external.status", |agent, _: Value| async move {
+            let status = agent.services.external.status();
+            agent.refresh_catalogs();
+            agent.model_watch.call_once(|| {
+                let weak = Arc::downgrade(&agent);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                        let Some(agent) = weak.upgrade() else { break };
+                        agent.refresh_catalogs();
+                    }
+                });
+            });
+            Ok(status)
         });
-        // Read an agent's usage limits again (Codex and Antigravity), unless read within the last minute and not
-        // `force`d, and its models while none are known; the answer and `external.changed` carry them.
+        // The card can also explicitly refresh the selected agent before the next periodic check.
         self.on("external.quota", |agent, params: Value| async move {
             let kind = params.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
             let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
             let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or_else(|| agent.services.env.home.clone());
             let external = &agent.services.external;
-            let (quota, models) = tokio::join!(external.refresh_quota(&kind, force, &cwd), external.list_models_if_unknown(&kind, &cwd));
+            let (quota, models) = tokio::join!(external.refresh_quota(&kind, force, &cwd), external.refresh_models(&kind, force, &cwd));
             if quota || models {
                 agent.services.rpc.emit("external.changed", external.status());
             }
@@ -56,11 +69,9 @@ impl Agent {
                 }
                 None => agent.services.env.home.clone(),
             };
-            agent
-                .services
-                .external
-                .probe(params.kind.as_deref(), params.binary.as_deref(), params.args.as_deref(), &cwd)
-                .await
+            let status = agent.services.external.probe(params.kind.as_deref(), params.binary.as_deref(), params.args.as_deref(), &cwd).await?;
+            agent.services.rpc.emit("external.changed", &status);
+            Ok(status)
         });
         self.on("external.configure", |agent, params: ExternalConfigureParams| async move {
             let status = agent.services.external.configure(params.config, params.remove).await?;

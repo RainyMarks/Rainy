@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rainy_protocol::chat::{
     ExternalAgentConfig, ExternalAgentStatus, ExternalBackendRef, ExternalCommand, ExternalModelInfo, ExternalQuota, ExternalStatusResponse, PendingApproval,
@@ -41,8 +41,8 @@ const QUOTA_FRESH_MS: i64 = 60_000;
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(40);
 /// `agy models` asks Google's servers too.
 const AGY_MODELS_TIMEOUT: Duration = Duration::from_secs(30);
-/// Models that could not be listed are not asked for again sooner.
-const MODELS_RETRY_MS: i64 = 60_000;
+/// Opening Settings and the model card together should not launch another pair of CLIs.
+const CATALOG_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// User decision answering an external agent's approval/permission prompt.
 #[derive(Debug, Clone)]
@@ -170,21 +170,29 @@ pub struct ExternalManager {
     /// The models each kind of agent last listed, kept in `external-models.json` so the model menu has them after
     /// a restart without starting the agent (a probe over ACP leaves an empty conversation in Antigravity's history).
     known_models: Mutex<HashMap<String, Vec<ExternalModelInfo>>>,
-    models_write_lock: Mutex<()>,
     models_file: PathBuf,
-    /// When each kind's models were last listed for want of any known ones.
-    models_asked: Mutex<HashMap<String, i64>>,
+    /// Not persisted: the first status after each restart always revalidates the disk cache.
+    models_asked: Mutex<HashMap<String, Instant>>,
+    models_reading: Mutex<HashSet<String>>,
     /// Each kind's usage limits as last read, and the kinds being read now.
     quotas: Mutex<HashMap<String, ExternalQuota>>,
     quota_reading: Mutex<HashSet<String>>,
 }
 
-struct QuotaReadingGuard<'a> {
+struct ReadingGuard<'a> {
     set: &'a Mutex<HashSet<String>>,
     kind: String,
 }
 
-impl Drop for QuotaReadingGuard<'_> {
+impl<'a> ReadingGuard<'a> {
+    fn claim(set: &'a Mutex<HashSet<String>>, kind: &str) -> Option<Self> {
+        let kind = kind.to_owned();
+        if !set.lock().ok()?.insert(kind.clone()) { return None; }
+        Some(Self { set, kind })
+    }
+}
+
+impl Drop for ReadingGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut reading) = self.set.lock() {
             reading.remove(&self.kind);
@@ -219,7 +227,7 @@ impl ExternalManager {
             stop_reaper: CancellationToken::new(),
             commands: Mutex::new(HashMap::new()),
             known_models: Mutex::new(known_models),
-            models_write_lock: Mutex::new(()),
+            models_reading: Mutex::new(HashSet::new()),
             models_file,
             models_asked: Mutex::new(HashMap::new()),
             quotas: Mutex::new(HashMap::new()),
@@ -253,8 +261,10 @@ impl ExternalManager {
             .into_iter()
             .map(|cfg| {
                 let cached = cache.get(&cfg.kind);
-                let (installed, binary_path, version, models, error) = match cached {
-                    Some(hit) => (hit.installed, hit.binary_path.clone(), hit.version.clone(), hit.models.clone(), hit.error.clone()),
+                // A failed probe may update the error but must not mask a usable catalog.
+                let models = self.known_models.lock().ok().and_then(|known| known.get(&cfg.kind).cloned()).unwrap_or_default();
+                let (installed, binary_path, version, error) = match cached {
+                    Some(hit) => (hit.installed, hit.binary_path.clone(), hit.version.clone(), hit.error.clone()),
                     None => {
                         let cmd = command_name_for(&cfg);
                         let resolved = resolve_cli(&cmd, &env);
@@ -263,7 +273,6 @@ impl ExternalManager {
                             resolved.is_some(),
                             resolved.map(|p| p.to_string_lossy().into_owned()),
                             None,
-                            self.known_models.lock().ok().and_then(|known| known.get(&cfg.kind).cloned()).unwrap_or_default(),
                             missing,
                         )
                     }
@@ -347,8 +356,8 @@ impl ExternalManager {
                 }
                 check_external_agent(&cfg)?;
             }
-            let result = probe_one(&cfg, &env, cwd).await;
-            self.remember_models(&cfg.kind, result.models.clone());
+            let mut result = probe_one(&cfg, &env, cwd).await;
+            self.remember_models(&cfg.kind, std::mem::take(&mut result.models));
             if let Ok(mut cache) = self.cache.lock() {
                 cache.insert(cfg.kind.clone(), result);
             }
@@ -372,6 +381,10 @@ impl ExternalManager {
             }
             Ok(())
         })?;
+        // Invalidate any outstanding read of the previous executable and allow an immediate refresh.
+        if let Ok(mut asked) = self.models_asked.lock() {
+            asked.remove(&target_kind);
+        }
         if let Ok(mut cache) = self.cache.lock() {
             cache.remove(&target_kind);
         }
@@ -430,79 +443,61 @@ impl ExternalManager {
         if models.is_empty() {
             return false;
         }
-        // Serialize read-modify-write + disk persistence so concurrent probes never overwrite newer model lists.
-        let Ok(_write_guard) = self.models_write_lock.lock() else { return false };
+        let Ok(mut asked) = self.models_asked.lock() else { return false };
+        asked.insert(kind.to_owned(), Instant::now());
+        self.save_models(kind, models)
+    }
+
+    /// Call with models_asked held to serialize the snapshot and its atomic write.
+    fn save_models(&self, kind: &str, models: Vec<ExternalModelInfo>) -> bool {
         let snapshot = {
             let Ok(mut known) = self.known_models.lock() else { return false };
             if known.get(kind) == Some(&models) {
                 return false;
             }
-            known.insert(kind.to_owned(), models.clone());
+            known.insert(kind.to_owned(), models);
             KnownModels { version: 1, models: known.iter().map(|(kind, models)| (kind.clone(), models.clone())).collect() }
         };
-        if let Ok(mut cache) = self.cache.lock()
-            && let Some(hit) = cache.get_mut(kind)
-        {
-            hit.models = models;
-        }
         if let Err(error) = crate::store::write_json(&self.models_file, &snapshot) {
             log::warn!("could not save {}: {error}", self.models_file.display());
         }
         true
     }
 
-    /// List the models of Codex (`model/list`) or Antigravity (`agy models`) while none are known, so the model menu
-    /// offers them before the first chat (which lists them again); neither opens a conversation. At most once a
-    /// minute per kind. Whether what is known changed.
-    pub async fn list_models_if_unknown(&self, kind: &str, cwd: &Path) -> bool {
-        if !matches!(kind, "codex" | "antigravity") || self.known_models.lock().map_or(true, |known| known.get(kind).is_some_and(|models| !models.is_empty())) {
+    /// Refresh only conversation-free catalogs. A newer probe, chat or configuration wins over a late result.
+    pub async fn refresh_models(&self, kind: &str, force: bool, cwd: &Path) -> bool {
+        if !matches!(kind, "codex" | "antigravity") || self.closed.load(Ordering::Acquire) {
             return false;
         }
+        let Some(_reading) = ReadingGuard::claim(&self.models_reading, kind) else { return false };
+        let started = Instant::now();
         {
             let Ok(mut asked) = self.models_asked.lock() else { return false };
-            let now = quota::now_ms();
-            if asked.get(kind).is_some_and(|at| now - at < MODELS_RETRY_MS) {
+            if !force && asked.get(kind).is_some_and(|at| at.elapsed() < CATALOG_COOLDOWN) {
                 return false;
             }
-            asked.insert(kind.to_owned(), now);
+            asked.insert(kind.to_owned(), started);
         }
         let Some(cfg) = self.effective_configs().into_iter().find(|cfg| cfg.kind == kind && cfg.enabled) else { return false };
         let env = external_env();
         let Some(binary) = resolve_cli(&command_name_for(&cfg), &env) else { return false };
         let listed = if kind == "codex" {
-            let args = if cfg.args.is_empty() { default_args(kind) } else { cfg.args.clone() };
-            self.list_codex_models(&binary, &args, cwd).await
+            list_codex_models(&binary, &cfg.args, cwd).await
         } else {
             list_agy_models(&binary, cwd, &env).await
         };
-        match listed {
-            Ok(models) => self.remember_models(kind, models),
-            Err(error) => {
-                log::info!("{kind}: {error}");
-                false
-            }
-        }
-    }
-
-    /// The models a Codex already running for a chat lists, else one started for this.
-    async fn list_codex_models(&self, binary: &Path, args: &[String], cwd: &Path) -> Result<Vec<ExternalModelInfo>, String> {
-        let running = self.codex_pool.lock().await.values().find(|process| process.is_alive()).cloned();
-        let started = running.is_none();
-        let process = match running {
-            Some(process) => process,
-            None => CodexProcess::spawn(binary, args, cwd).await.map_err(|error| error.message)?,
+        let Ok(models) = listed else {
+            log::info!("{kind}: model refresh failed; keeping the previous catalog");
+            return false;
         };
-        let cancel = CancellationToken::new();
-        let listed = tokio::time::timeout(PROBE_MODELS_TIMEOUT, process.list_models(&cancel)).await;
-        if started {
-            process.close().await;
-        }
-        match listed {
-            Ok(Ok(models)) if !models.is_empty() => Ok(models),
-            Ok(Ok(_)) => Err(l("Codex 没有列出模型。", "Codex listed no models.")),
-            Ok(Err(error)) => Err(error.message),
-            Err(_) => Err(l("Codex 获取模型列表超时。", "Codex's model list timed out.")),
-        }
+        let Ok(asked) = self.models_asked.lock() else { return false };
+        if asked.get(kind) != Some(&started) || self.closed.load(Ordering::Acquire) { return false; }
+        let recovered = self.cache.lock().is_ok_and(|mut cache| {
+            let stale = cache.get(kind).is_some_and(|hit| !hit.installed || hit.error.is_some());
+            if stale { cache.remove(kind); }
+            stale
+        });
+        self.save_models(kind, models) || recovered
     }
 
     pub fn remember_commands(&self, kind: &str, commands: Vec<ExternalCommand>) {
@@ -530,13 +525,7 @@ impl ExternalManager {
         if fresh && !force {
             return false;
         }
-        {
-            let Ok(mut reading) = self.quota_reading.lock() else { return false };
-            if !reading.insert(kind.to_owned()) {
-                return false;
-            }
-        }
-        let _guard = QuotaReadingGuard { set: &self.quota_reading, kind: kind.to_owned() };
+        let Some(_guard) = ReadingGuard::claim(&self.quota_reading, kind) else { return false };
         let read = self.read_quota(kind, cwd).await;
         drop(_guard);
         let quota = read.unwrap_or_else(|error| {
@@ -798,20 +787,9 @@ async fn probe_one(cfg: &ExternalAgentConfig, env: &std::collections::BTreeMap<s
     // `spawn` enforces its own 15s handshake timeout and always calls `rpc.close().await` on failure,
     // so we never drop an in-flight `spawn` future without cleaning up its child process group.
     let (models, error) = if cfg.kind == "codex" {
-        match CodexProcess::spawn(&binary, &probe_args, cwd).await {
-            Ok(proc) => {
-                let outcome = tokio::time::timeout(PROBE_MODELS_TIMEOUT, proc.list_models(&cancel)).await;
-                proc.close().await;
-                match outcome {
-                    Ok(Ok(models)) => (models, None),
-                    Ok(Err(err)) => (Vec::new(), Some(err.message)),
-                    Err(_) => (
-                        Vec::new(),
-                        Some(l("Codex 获取模型列表超时，请确认已运行 `codex login` 完成登录。", "Codex model list timed out; verify login with `codex login`.")),
-                    ),
-                }
-            }
-            Err(err) => (Vec::new(), Some(err.message)),
+        match list_codex_models(&binary, &probe_args, cwd).await {
+            Ok(models) => (models, None),
+            Err(error) => (Vec::new(), Some(error)),
         }
     } else {
         // Antigravity lists its models without the empty conversation a probe over ACP leaves in its history.
@@ -839,6 +817,19 @@ async fn probe_one(cfg: &ExternalAgentConfig, env: &std::collections::BTreeMap<s
     CachedProbe { installed: true, binary_path, version, models, error }
 }
 
+/// A fresh app-server sees CLI upgrades and account changes without interrupting active chats.
+async fn list_codex_models(binary: &Path, args: &[String], cwd: &Path) -> Result<Vec<ExternalModelInfo>, String> {
+    let process = CodexProcess::spawn(binary, args, cwd).await.map_err(|error| error.message)?;
+    let listed = tokio::time::timeout(PROBE_MODELS_TIMEOUT, process.list_models(&CancellationToken::new())).await;
+    process.close().await;
+    match listed {
+        Ok(Ok(models)) if !models.is_empty() => Ok(models),
+        Ok(Ok(_)) => Err(l("Codex 没有列出模型。", "Codex listed no models.")),
+        Ok(Err(error)) => Err(error.message),
+        Err(_) => Err(l("Codex 获取模型列表超时。", "Codex's model list timed out.")),
+    }
+}
+
 /// The models `agy models` lists (it opens no conversation), or what it said instead.
 async fn list_agy_models(binary: &Path, cwd: &Path, env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>) -> Result<Vec<ExternalModelInfo>, String> {
     let output = crate::process::run(binary, &["models"], cwd, env, 256 * 1024, Some(AGY_MODELS_TIMEOUT))
@@ -846,7 +837,7 @@ async fn list_agy_models(binary: &Path, cwd: &Path, env: &std::collections::BTre
         .map_err(|error| l(&format!("无法运行 agy 列出模型：{error}"), &format!("Could not run agy to list the models: {error}")))?;
     let text = crate::process::console_text(&output.stdout);
     let models = acp::parse_agy_models(&text);
-    if !models.is_empty() {
+    if output.success && output.stdout.len() < 256 * 1024 && !models.is_empty() {
         return Ok(models);
     }
     // The progress line comes first on stderr, an error after it.
@@ -1068,25 +1059,55 @@ mod tests {
         std::fs::read_to_string(calls).map(|text| text.lines().count()).unwrap_or(0)
     }
 
-    /// Until Antigravity's models are known, `agy models` lists them (no conversation), at most once a minute.
+    /// A persisted catalog is usable immediately but has no freshness claim after restart.
     #[tokio::test]
-    async fn lists_antigravity_models_while_none_are_known() {
+    async fn refreshes_saved_catalog_and_keeps_it_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mgr, calls) = fake_agy(dir.path(), "old\tOld model\n").await;
+        assert!(mgr.refresh_models("antigravity", false, dir.path()).await);
+        mgr.close().await;
+        let models = |m: &ExternalManager| m.status().agents.into_iter().find(|a| a.kind == "antigravity").unwrap().models;
+        let restart = || ExternalManager::new(Arc::new(Settings::load(dir.path(), None).unwrap()), cfg!(windows));
+        let mgr = restart();
+        assert_eq!(models(&mgr)[0].id, "old");
+        let list = dir.path().join("listed.txt");
+        std::fs::write(&list, "new-low\tNew (Low)\nnew-high\tNew (High)\n").unwrap();
+        let (a, b) = tokio::join!(mgr.refresh_models("antigravity", false, dir.path()), mgr.refresh_models("antigravity", true, dir.path()));
+        assert_ne!(a, b);
+        assert_eq!(runs(&calls), 2);
+        let updated = models(&mgr);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].id, "new");
+        assert_eq!(updated[0].reasoning_efforts, ["low", "high"]);
+        std::fs::write(&list, "offline\n").unwrap();
+        assert!(!mgr.refresh_models("antigravity", true, dir.path()).await);
+        assert_eq!(models(&mgr), updated);
+        assert_eq!(models(&restart()), updated);
+        std::fs::write(&list, "later\tLater\n").unwrap();
+        assert!(!mgr.refresh_models("antigravity", false, dir.path()).await);
+        assert!(mgr.refresh_models("antigravity", true, dir.path()).await);
+        assert_eq!(models(&mgr)[0].id, "later");
+        mgr.close().await;
+    }
+
+    #[tokio::test]
+    async fn throttles_antigravity_listing_after_success_and_failure() {
         let dir = tempfile::tempdir().unwrap();
         let (mgr, calls) = fake_agy(dir.path(), "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n").await;
-        assert!(!mgr.list_models_if_unknown("custom-acp", dir.path()).await, "only Codex and Antigravity");
-        assert!(mgr.list_models_if_unknown("antigravity", dir.path()).await);
+        assert!(!mgr.refresh_models("custom-acp", false, dir.path()).await, "only Codex and Antigravity");
+        assert!(mgr.refresh_models("antigravity", false, dir.path()).await);
         let agy = mgr.status().agents.into_iter().find(|agent| agent.kind == "antigravity").unwrap();
         assert_eq!(agy.models.len(), 1);
         assert_eq!(agy.models[0].id, "gemini-4-neon");
         assert_eq!(agy.models[0].reasoning_efforts, ["low", "high"]);
-        assert!(!mgr.list_models_if_unknown("antigravity", dir.path()).await, "known now");
+        assert!(!mgr.refresh_models("antigravity", false, dir.path()).await, "fresh");
         assert_eq!(runs(&calls), 1);
         mgr.close().await;
 
         let dir = tempfile::tempdir().unwrap();
         let (mgr, calls) = fake_agy(dir.path(), "Error: not signed in\n").await;
-        assert!(!mgr.list_models_if_unknown("antigravity", dir.path()).await);
-        assert!(!mgr.list_models_if_unknown("antigravity", dir.path()).await);
+        assert!(!mgr.refresh_models("antigravity", false, dir.path()).await);
+        assert!(!mgr.refresh_models("antigravity", false, dir.path()).await);
         assert_eq!(runs(&calls), 1, "not asked again within a minute");
         assert!(mgr.status().agents.into_iter().find(|agent| agent.kind == "antigravity").unwrap().models.is_empty());
         mgr.close().await;

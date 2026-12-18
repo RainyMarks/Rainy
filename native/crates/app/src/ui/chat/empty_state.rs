@@ -257,6 +257,11 @@ mod tests {
         assert_eq!(sel.model, "default");
         let backend = external_ref_from_status(&status);
         assert_eq!(external_model_display(&sel.model, Some(&status), &backend, Locale::En), "Codex");
+        let mut refreshed = status;
+        refreshed.default_model = Some("retired".to_owned());
+        refreshed.models.push(rainy_protocol::ExternalModelInfo { id: "new".into(), is_default: Some(true), ..Default::default() });
+        assert_eq!(external_default_selection(&refreshed, None).model, "new");
+        assert_eq!(external_default_selection(&refreshed, Some("explicit")).model, "explicit");
     }
 
     #[test]

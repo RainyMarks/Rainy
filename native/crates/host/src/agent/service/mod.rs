@@ -99,6 +99,7 @@ pub struct Agent {
     /// The folder Settings → Skills last showed, for the status sent when an MCP server changes.
     pub(super) extensions_cwd: Mutex<Option<String>>,
     rooms: collaboration::Rooms,
+    model_watch: std::sync::Once,
     /// What swarms act on chats through; the hub holds it weakly.
     swarm_chats: Mutex<Option<Arc<dyn super::swarm::Chats>>>,
 }
@@ -169,6 +170,7 @@ impl Agent {
             opening: tokio::sync::Mutex::new(()),
             extensions_cwd: Mutex::new(None),
             rooms: collaboration::Rooms::default(),
+            model_watch: std::sync::Once::new(),
             swarm_chats: Mutex::new(None),
         });
         {

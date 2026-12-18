@@ -342,12 +342,13 @@ impl Store {
         // Pin the last known entry before any event from this connection can overtake the snapshot.
         self.resume_chats(cx);
         let rpc_external = rpc.clone();
+        let revision = self.external_revision;
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             match rpc_external.request::<ExternalStatusResponse>("external.status", json!({})).await {
                 Ok(external) => {
                     let payload = serde_json::to_value(&external).unwrap_or(Value::Null);
                     let _ = this.update(cx, |store, cx| {
-                        if store.host_generation != generation || store.bootstrap != bootstrap {
+                        if store.host_generation != generation || store.bootstrap != bootstrap || store.external_revision != revision {
                             return;
                         }
                         store.external_agents = external.agents;
@@ -508,6 +509,7 @@ impl Store {
             }
             "external.changed" => {
                 if let Ok(status) = serde_json::from_value::<ExternalStatusResponse>(data.clone()) {
+                    self.external_revision = self.external_revision.wrapping_add(1);
                     self.external_agents = status.agents;
                     cx.notify();
                 }

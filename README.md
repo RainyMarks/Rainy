@@ -13,7 +13,7 @@ with an editor, Office previews and SSH remote development, in one ~16.4 MB Wind
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.1.1-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.1.2-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -263,12 +263,11 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.1.1
+## What's new in 5.1.2
 
-- **Multiple models in one project.** Open a folder and switch between Solo and Collaborate below the composer. Rainy remembers your choice of 2–8 models per project. Members work concurrently and use `@name` to ask questions or hand off work. Avatars and names identify each speaker. Add a message, stop the team or open a member chat to review approvals and changes.
-- **Cross-check experiments.** Use `@` to reference project files. Members can compare ideas, challenge assumptions and check scripts against logs. With the team idle, Ctrl+N keeps the members and starts fresh chats for the next task.
-- **Zoom the desktop interface.** Ctrl++ or Ctrl+= zooms in, Ctrl+- zooms out and Ctrl+0 resets the scale. Rainy remembers zoom on this computer.
-- **Retired AutoSci.** The automated research panel, `/research` and the optional download have been removed. Experiment management, regular chats and swarms remain available.
+- **Automatic model refresh.** Rainy shows the cached list at startup, then asks Codex and Antigravity for the current account’s models and reasoning levels. It checks again every 15 minutes while open. Chat and project collaboration use the same catalog.
+- **Complete Codex catalogs.** Rainy follows pagination, removes duplicates and filters hidden models. A failed or empty refresh leaves the last successful list available.
+- **Keep existing selections.** New chats skip unavailable defaults. Rainy keeps the models explicitly selected for existing chats and team members.
 
 [Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -351,10 +350,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.1/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.2/environment-components
 ```
 
-Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.1` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
+Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.2` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
 
 For development, `pnpm run build` builds the viewer pages into `dist/renderer`; the native interface and Host live in `native/`: `cd native && cargo build -p rainy -p rainy-host` builds both (copy `rainy-host.exe` into `tmp/dev-resources/windows-host/`), and `bash native/scripts/run-ui.sh` starts the window with the scratch data folder `tmp/ui-data`. Developers can start with the [architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md).
 

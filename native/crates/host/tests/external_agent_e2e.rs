@@ -103,7 +103,11 @@ for raw in sys.stdin:
     elif method == "initialized":
         pass
     elif method == "model/list":
+        if params.get("cursor") == "second":
+            send({"id": req_id, "result": {"data": [{"id": "gpt-5.3-codex"}, {"id": "hidden", "hidden": True}, {"id": "new-model"}], "nextCursor": None}})
+            continue
         send({"id": req_id, "result": {
+            "nextCursor": "second",
             "data": [{
                 "id": "gpt-5.3-codex",
                 "model": "gpt-5.3-codex",
@@ -520,7 +524,7 @@ async fn codex_app_server_probe_stream_approval_resume_and_abort() {
         .expect("external.configure");
     assert!(cfg_res["agents"].as_array().unwrap().iter().any(|a| a["kind"] == "codex"));
 
-    // While no Codex models are known, `external.status` lists them in the background (`model/list`, no thread).
+    // The background catalog includes all visible pages, with overlapping models shown just once.
     let mut listed = Value::Null;
     for _ in 0..100 {
         let status = rpc.call("external.status", json!({})).await.expect("external.status");
@@ -532,6 +536,8 @@ async fn codex_app_server_probe_stream_approval_resume_and_abort() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(listed[0]["id"], "gpt-5.3-codex", "listed before any probe or chat");
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert_eq!(listed[1]["id"], "new-model");
 
     let probe_res = rpc
         .call("external.probe", json!({ "kind": "codex", "cwd": work.path().to_string_lossy() }))

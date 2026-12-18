@@ -225,6 +225,8 @@ pub struct Store {
     pub models: Option<ModelsStatus>,
     /// Detected & configured external CLI agents (`codex`, `antigravity`, custom `acp`).
     pub external_agents: Vec<ExternalAgentStatus>,
+    /// A live catalog event takes precedence over an earlier in-flight status snapshot.
+    pub external_revision: u64,
     /// External agent chosen for the next new chat (`None` uses built-in models).
     pub pending_external: Option<ExternalBackendRef>,
     /// Model & reasoning selection for the next new external-agent chat.
@@ -376,6 +378,7 @@ impl Store {
                 prefs: UiPreferences::default(),
                 models: None,
                 external_agents: Vec::new(),
+                external_revision: 0,
                 pending_external: None,
                 pending_external_model: None,
                 teams: HashMap::new(),
