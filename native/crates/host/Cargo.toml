@@ -36,7 +36,7 @@ fancy-regex = "0.20"
 ignore = "0.4"
 tokio-util = "0.7"
 portable-pty = "0.9"
-notify = { version = "8", default-features = false }
+notify = { version = "9", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
