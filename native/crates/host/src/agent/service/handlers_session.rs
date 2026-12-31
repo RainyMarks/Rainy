@@ -7,11 +7,12 @@ use rainy_protocol::chat::SessionSummary;
 use serde_json::{Value, json};
 
 use super::params::{
-    ApproveParams, ArchiveParams, BranchParams, CallsParams, CompleteParams, CreateParams, ForkParams, GetParams, ItemParams, ListParams, ModeSessionParams, OrchestrateParams, PathParams,
-    PinParams, RenameParams, SearchParams, SendParams, SessionRef, SetModelParams, TeamMemberParams, TeamParams, BulkParams,
+    ApproveParams, ArchiveParams, BranchParams, BulkParams, CallsParams, CompleteParams, CreateParams, ForkParams, GetParams, ItemParams, ListParams, ModeSessionParams,
+    OrchestrateParams, PathParams, PinParams, RenameParams, SearchParams, SendParams, SessionRef, SetModelParams, TeamMemberParams, TeamParams,
 };
 use super::{Agent, no_worktree, not_found_chat, permission_mode};
 use crate::agent::complete;
+use crate::agent::external::team::AntigravityTeam;
 use crate::agent::external::{check_backend_ref, external_provider_id};
 use crate::agent::session::{Session, summary_of};
 use crate::agent::store::{ChatFile, MetaPatch, NewChat, Parent, valid_id};
@@ -21,6 +22,52 @@ use crate::settings::ModelSelection;
 
 /// The most chats one `sessions.bulk` request takes.
 const MAX_BULK: usize = 1000;
+const DEFAULT_ENTRY_SEARCH_LIMIT: usize = 100;
+const MAX_ENTRY_SEARCH_LIMIT: usize = 500;
+const MAX_ENTRY_SEARCH_QUERY_CHARS: usize = 500;
+
+/// Minimal seam over [`AntigravityTeam`] so idle-team refresh ordering is unit-testable without mutating `HOME`.
+trait IdleTeamReader {
+    fn refresh(&mut self) -> bool;
+    fn has_members(&self) -> bool;
+    fn snapshot(&self, after: Option<u64>) -> rainy_protocol::chat::ExternalTeam;
+    fn activity(&self, member_id: &str, limit: usize) -> Option<Vec<rainy_protocol::chat::TeamActivity>>;
+}
+
+impl IdleTeamReader for AntigravityTeam {
+    fn refresh(&mut self) -> bool {
+        AntigravityTeam::refresh(self)
+    }
+
+    fn has_members(&self) -> bool {
+        AntigravityTeam::has_members(self)
+    }
+
+    fn snapshot(&self, after: Option<u64>) -> rainy_protocol::chat::ExternalTeam {
+        AntigravityTeam::snapshot(self, after)
+    }
+
+    fn activity(&self, member_id: &str, limit: usize) -> Option<Vec<rainy_protocol::chat::TeamActivity>> {
+        AntigravityTeam::activity(self, member_id, limit)
+    }
+}
+
+/// Populate and snapshot an idle Antigravity team from disk without opening a full [`Session`].
+fn load_idle_antigravity_team(mut team: impl IdleTeamReader, session_id: String, after: Option<u64>) -> Option<rainy_protocol::chat::ExternalTeam> {
+    team.refresh();
+    if !team.has_members() {
+        return None;
+    }
+    let mut snapshot = team.snapshot(after);
+    snapshot.session_id = session_id;
+    Some(snapshot)
+}
+
+/// Populate an idle Antigravity team from disk and read one member's recent activity steps.
+fn load_idle_antigravity_member(mut team: impl IdleTeamReader, member_id: &str) -> Option<Vec<rainy_protocol::chat::TeamActivity>> {
+    team.refresh();
+    team.activity(member_id, 120)
+}
 
 impl Agent {
     /// Archives or restores a chat; archiving stops a reply that is still running.
@@ -126,36 +173,68 @@ impl Agent {
         });
         self.on("sessions.get", |agent, params: GetParams| async move {
             let id = &params.session_id;
-            let snapshot = if let Some(session) = agent.live(id) {
-                session.page_snapshot(params.limit, params.after.as_deref())
-            } else if let Some(limit) = params.limit {
+            if let Some(session) = agent.live(id) {
+                return Ok(session.page_snapshot(params.limit, params.after.as_deref()));
+            }
+            if let Some(limit) = params.limit {
                 let (page, resumed_after) = agent.services.store.read_window(id, None, limit, params.after.clone()).await?;
                 // A send may have started while the file was being read.
                 if let Some(session) = agent.live(id) {
-                    session.page_snapshot(Some(limit), params.after.as_deref())
-                } else {
-                    let chat = agent.services.store.get(id).ok_or_else(not_found_chat)?;
-                    let session = Session::from_file(agent.services.clone(), ChatFile { chat, entries: Vec::new(), kept: Vec::new() });
-                    let mut snapshot = session.snapshot(None);
-                    snapshot.entries = page.entries;
-                    snapshot.has_earlier = Some(page.has_earlier);
-                    snapshot.resumed_after = resumed_after;
-                    snapshot
+                    return Ok(session.page_snapshot(Some(limit), params.after.as_deref()));
                 }
-            } else {
-                agent.session(id).await?.page_snapshot(None, params.after.as_deref())
-            };
-            Ok(snapshot)
+                let chat = agent.services.store.get(id).ok_or_else(not_found_chat)?;
+                let session = Session::from_file(agent.services.clone(), ChatFile { chat, entries: Vec::new(), kept: Vec::new() });
+                let mut snapshot = session.snapshot(None);
+                snapshot.entries = page.entries;
+                snapshot.has_earlier = Some(page.has_earlier);
+                snapshot.earlier_count = page.earlier_count;
+                snapshot.resumed_after = resumed_after;
+                return Ok(snapshot);
+            }
+            Ok(agent.session(id).await?.page_snapshot(None, params.after.as_deref()))
         });
         self.on("sessions.history", |agent, params: rainy_protocol::HistoryRequest| async move {
-            if !(1..=400).contains(&params.limit) || params.before.is_empty() || params.before.len() > 1024 {
+            let valid_anchor = |anchor: Option<&str>| anchor.is_some_and(|s| !s.is_empty() && s.len() <= 1024);
+            let has_before = params.before.is_some();
+            let has_around = params.around.is_some();
+            if !(1..=400).contains(&params.limit) || (has_before == has_around) {
+                return Err(HostError::invalid(l("历史记录分页参数无效。", "Invalid history page parameters.")));
+            }
+            if let Some(around) = params.around {
+                if !valid_anchor(Some(&around)) {
+                    return Err(HostError::invalid(l("历史记录分页参数无效。", "Invalid history page parameters.")));
+                }
+                if let Some(session) = agent.live(&params.session_id) {
+                    return session.around(&around, params.limit);
+                }
+                return agent.services.store.read_around(&params.session_id, around, params.limit).await;
+            }
+            let before = params.before.unwrap_or_default();
+            if !valid_anchor(Some(&before)) {
                 return Err(HostError::invalid(l("历史记录分页参数无效。", "Invalid history page parameters.")));
             }
             if let Some(session) = agent.live(&params.session_id) {
-                session.earlier(&params.before, params.limit)
+                session.earlier(&before, params.limit)
             } else {
-                agent.services.store.page(&params.session_id, Some(params.before), params.limit).await
+                Ok(agent.services.store.read_window(&params.session_id, Some(before), params.limit, None).await?.0)
             }
+        });
+        self.on("sessions.searchEntries", |agent, params: rainy_protocol::SessionSearchEntriesRequest| async move {
+            let query = params.query.trim();
+            if query.chars().count() > MAX_ENTRY_SEARCH_QUERY_CHARS {
+                return Err(HostError::invalid(l("搜索关键词过长。", "Search query is too long.")));
+            }
+            if query.is_empty() {
+                if agent.services.store.get(&params.session_id).is_none() {
+                    return Err(not_found_chat());
+                }
+                return Ok(rainy_protocol::SessionSearchEntriesResponse::default());
+            }
+            let limit = params.limit.unwrap_or(DEFAULT_ENTRY_SEARCH_LIMIT).clamp(1, MAX_ENTRY_SEARCH_LIMIT);
+            if let Some(session) = agent.live(&params.session_id) {
+                return Ok(session.search_entries(query, limit));
+            }
+            agent.services.store.search_entries(&params.session_id, query.to_owned(), limit).await
         });
         self.on("sessions.rename", |agent, params: RenameParams| async move {
             let title = params.title.trim();
@@ -200,7 +279,16 @@ impl Agent {
                 return agent.summary(&params.session_id);
             }
             let now = (crate::text::now_ms() as f64).max(chat.updated_at);
-            agent.set_meta(&params.session_id, MetaPatch { read_at: Some(now), ..MetaPatch::default() }).await
+            // Update `readAt` in memory + debounced `index.json` without appending repetitive `.jsonl` meta lines.
+            let updated = agent.services.store.mark_read(&params.session_id, now)?;
+            let changed = if let Some(session) = agent.live(&params.session_id) {
+                session.sync_chat(updated);
+                session.summary()
+            } else {
+                summary_of(&updated, "idle", false)
+            };
+            agent.services.rpc.emit("sessions.changed", &changed);
+            Ok(changed)
         });
         self.on("sessions.search", |agent, params: SearchParams| async move {
             let words: Vec<String> = params.query.split_whitespace().map(str::to_lowercase).take(8).collect();
@@ -304,8 +392,42 @@ impl Agent {
         self.on("chat.compact", |agent, params: SessionRef| async move { Ok(json!({ "message": agent.session(&params.session_id).await?.compact_now().await? })) });
         self.on("session.contextBreakdown", |agent, params: SessionRef| async move { agent.session(&params.session_id).await?.context_breakdown() });
         // The team an external agent runs for a chat (an Antigravity swarm or teamwork, Codex sub-agents).
-        self.on("external.team", |agent, params: TeamParams| async move { Ok(agent.session(&params.session_id).await?.external_team(params.after)) });
-        self.on("external.teamMember", |agent, params: TeamMemberParams| async move { agent.session(&params.session_id).await?.team_activity(&params.member_id).await });
+        // Idle chats read lightweight stored metadata directly instead of loading full transcripts into Host RAM.
+        self.on("external.team", |agent, params: TeamParams| async move {
+            if let Some(session) = agent.live(&params.session_id) {
+                return Ok(session.external_team(params.after));
+            }
+            let chat = agent.services.store.get(&params.session_id).ok_or_else(not_found_chat)?;
+            let is_antigravity = chat.external_backend.as_ref().is_some_and(|backend| backend.kind == "antigravity");
+            let Some(thread_id) = chat.external_thread_id.filter(|_| is_antigravity) else {
+                return Ok(None);
+            };
+            let session_id = params.session_id;
+            let after = params.after;
+            tokio::task::spawn_blocking(move || AntigravityTeam::locate(&thread_id).and_then(|team| load_idle_antigravity_team(team, session_id, after)))
+                .await
+                .map_err(|error| HostError::other(error.to_string()))
+        });
+        self.on("external.teamMember", |agent, params: TeamMemberParams| async move {
+            if let Some(session) = agent.live(&params.session_id) {
+                return session.team_activity(&params.member_id).await;
+            }
+            let not_found_member = || HostError::new("not-found", l("这个成员不在当前对话的团队里。", "This member is not in this chat's team."));
+            let chat = agent.services.store.get(&params.session_id).ok_or_else(not_found_chat)?;
+            let kind = chat.external_backend.as_ref().map(|backend| backend.kind.as_str());
+            let thread_id = chat.external_thread_id.ok_or_else(not_found_member)?;
+            if kind == Some("antigravity") {
+                let member_id = params.member_id;
+                return tokio::task::spawn_blocking(move || {
+                    AntigravityTeam::locate(&thread_id).and_then(|team| load_idle_antigravity_member(team, &member_id))
+                })
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(not_found_member);
+            }
+            agent.services.external.codex_activity(&thread_id, &params.member_id, 120).await.ok_or_else(not_found_member)
+        });
         self.on("chat.contextBreakdown", |agent, params: SessionRef| async move { agent.session(&params.session_id).await?.context_breakdown() });
         self.on("chat.retry", |agent, params: SessionRef| async move { agent.session(&params.session_id).await?.retry().await.map(|()| Value::Null) });
         self.on("chat.stopCommand", |agent, params: ItemParams| async move { agent.session(&params.session_id).await?.stop_command(params.command_id()?).await });
@@ -334,8 +456,21 @@ impl Agent {
             Ok(json!({ "base": base, "current": current }))
         });
         self.on("chat.keep", |agent, params: CallsParams| async move {
-            let ids = params.checked()?;
-            agent.session(&params.session_id).await?.keep(ids).await.map(|()| Value::Null)
+            let ids = params.checked()?.to_vec();
+            agent.session(&params.session_id).await?.keep(&ids).await?;
+            // Clean up kept snapshot records & unreferenced content-addressed blobs when no forked chat inherits this session.
+            let has_fork = agent
+                .services
+                .store
+                .list()
+                .iter()
+                .any(|chat| chat.parent.as_ref().is_some_and(|parent| parent.session_id == params.session_id));
+            if !has_fork {
+                let snapshots = agent.services.snapshots.clone();
+                let session_id = params.session_id;
+                let _ = tokio::task::spawn_blocking(move || snapshots.discard(&session_id, &ids)).await;
+            }
+            Ok(Value::Null)
         });
         self.on("chat.revert", |agent, params: CallsParams| async move {
             let ids = params.checked()?;
@@ -352,5 +487,243 @@ impl Agent {
             items.extend(complete::chats(&agent.services.store.list(), &params.query, params.session_id.as_deref()));
             Ok(items)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use crate::env::HostEnv;
+    use rainy_protocol::TranscriptEntry;
+
+    async fn test_agent(root: &Path) -> (Arc<Host>, Arc<Agent>) {
+        let env = HostEnv::for_tests(root);
+        crate::store::create_private_dir(&env.home).unwrap();
+        crate::store::create_private_dir(&env.tmp).unwrap();
+        let settings = Arc::new(crate::settings::Settings::load(&env.home, None).unwrap());
+        let network = Arc::new(crate::network::Network::new(env.windows, None));
+        let projects = Arc::new(crate::projects::Projects::load(env.home.join("projects.json")).unwrap());
+        let registry = Arc::new(crate::registry::Registry::new(env.carrier_state_root.clone(), env.target_id.clone()));
+        let activity = Arc::new(crate::activity::Activity::default());
+        let rpc = Arc::new(crate::rpc::RpcHub::default());
+        let server = crate::server::HostServer::new(env.renderer_root(), Vec::new);
+        let runtime = crate::runtime::Runtime::new(env.clone(), projects.clone(), registry.clone(), activity.clone()).unwrap();
+        let (control, _commands) = crate::control::ControlInput::start();
+        let maps = Arc::new(crate::map::ProjectMaps::new(projects.clone()));
+        let sysinfo = Arc::new(crate::sysinfo::SysInfo::new());
+        let experiments = Arc::new(crate::experiments::Experiments::open(&env.home));
+        let host = Arc::new(Host {
+            env,
+            settings,
+            network,
+            projects,
+            registry,
+            activity,
+            rpc,
+            server,
+            runtime,
+            control,
+            ide: std::sync::OnceLock::new(),
+            maps,
+            sysinfo,
+            experiments,
+        });
+        let agent = Agent::start(&host, None).await.unwrap();
+        (host, agent)
+    }
+
+    async fn rpc_call(host: &Host, method: &str, params: Value) -> HostResult<Value> {
+        let raw = host.rpc.dispatch_json(method, params).await?;
+        Ok(serde_json::from_str(&raw).unwrap())
+    }
+
+    #[test]
+    fn rpc_search_entries_around_earlier_count_idle_team_and_read_at_debounce() {
+        // Use an explicit runtime with `shutdown_background` because `ControlInput::start()` spawns a blocking
+        // stdin reader task that does not terminate until process exit on Windows.
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, agent) = test_agent(dir.path()).await;
+            let created = rpc_call(&host, "sessions.create", json!({ "cwd": dir.path() })).await.unwrap();
+            let session_id = created["id"].as_str().unwrap().to_owned();
+            let entries: Vec<TranscriptEntry> = (0..25)
+                .map(|i| TranscriptEntry::User {
+                    id: format!("e{i}"),
+                    ts: (1000 + i) as f64,
+                    text: if i == 7 || i == 19 { format!("Needle entry {i}") } else { format!("regular message {i}") },
+                    images: None,
+                })
+                .collect();
+            agent.services.store.append(&session_id, &entries).await.unwrap();
+
+            // 1. sessions.get returns exact earlierCount on idle paged reads.
+            let tail = rpc_call(&host, "sessions.get", json!({ "sessionId": session_id, "limit": 5 })).await.unwrap();
+            assert_eq!(tail["entries"].as_array().unwrap().len(), 5);
+            assert_eq!(tail["hasEarlier"], true);
+            assert_eq!(tail["earlierCount"], 20);
+
+            // 2. sessions.history supports both `before` and `around`, each emitting exact `earlierCount`.
+            let before = rpc_call(&host, "sessions.history", json!({ "sessionId": session_id, "before": "e20", "limit": 5 })).await.unwrap();
+            assert_eq!(before["entries"][0]["id"], "e15");
+            assert_eq!(before["earlierCount"], 15);
+            let around = rpc_call(&host, "sessions.history", json!({ "sessionId": session_id, "around": "e7", "limit": 6 })).await.unwrap();
+            assert_eq!(around["entries"].as_array().unwrap().len(), 6);
+            assert_eq!(around["entries"][0]["id"], "e4");
+            assert_eq!(around["earlierCount"], 4);
+
+            // 3. sessions.searchEntries finds matches with snippets and indices.
+            let searched = rpc_call(&host, "sessions.searchEntries", json!({ "sessionId": session_id, "query": "needle", "limit": 10 })).await.unwrap();
+            assert_eq!(searched["truncated"], false);
+            assert_eq!(searched["matches"].as_array().unwrap().len(), 2);
+            assert_eq!(searched["matches"][0]["entryId"], "e7");
+            assert_eq!(searched["matches"][0]["index"], 7);
+            assert_eq!(searched["matches"][1]["entryId"], "e19");
+            assert_eq!(searched["matches"][1]["index"], 19);
+
+            // 4. external.team on an idle chat does NOT load the session into live `agent.sessions`.
+            assert!(agent.sessions.lock().unwrap().is_empty());
+            let team = rpc_call(&host, "external.team", json!({ "sessionId": session_id })).await.unwrap();
+            assert!(team.is_null());
+            assert!(agent.sessions.lock().unwrap().is_empty(), "idle external.team must not load Session into RAM");
+
+            // 5. sessions.read updates readAt without appending a `.jsonl` meta line.
+            let jsonl_path = agent.services.store.chat_path(&session_id);
+            let len_before = std::fs::metadata(&jsonl_path).unwrap().len();
+            let read_summary = rpc_call(&host, "sessions.read", json!({ "sessionId": session_id })).await.unwrap();
+            assert!(read_summary["readAt"].as_f64().is_some());
+            assert_eq!(std::fs::metadata(&jsonl_path).unwrap().len(), len_before);
+
+            // 6. Live open session serves identical exact `earlierCount`, `around`, `before`, and `searchEntries` from memory.
+            let _live_full = rpc_call(&host, "sessions.get", json!({ "sessionId": session_id })).await.unwrap();
+            assert!(agent.live(&session_id).is_some(), "unbounded sessions.get opens live session");
+            let live_tail = rpc_call(&host, "sessions.get", json!({ "sessionId": session_id, "limit": 5 })).await.unwrap();
+            assert_eq!(live_tail["entries"].as_array().unwrap().len(), 5);
+            assert_eq!(live_tail["earlierCount"], 20);
+            let live_before = rpc_call(&host, "sessions.history", json!({ "sessionId": session_id, "before": "e20", "limit": 5 })).await.unwrap();
+            assert_eq!(live_before["entries"][0]["id"], "e15");
+            assert_eq!(live_before["earlierCount"], 15);
+            let live_around = rpc_call(&host, "sessions.history", json!({ "sessionId": session_id, "around": "e7", "limit": 6 })).await.unwrap();
+            assert_eq!(live_around["entries"].as_array().unwrap().len(), 6);
+            assert_eq!(live_around["entries"][0]["id"], "e4");
+            assert_eq!(live_around["earlierCount"], 4);
+            let live_search = rpc_call(&host, "sessions.searchEntries", json!({ "sessionId": session_id, "query": "needle", "limit": 10 })).await.unwrap();
+            assert_eq!(live_search["matches"].as_array().unwrap().len(), 2);
+            assert_eq!(live_search["matches"][0]["entryId"], "e7");
+            assert_eq!(live_search["matches"][1]["entryId"], "e19");
+
+            agent.close().await;
+        });
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn idle_antigravity_team_helpers_refresh_members_posts_and_member_activity() {
+        struct MockIdleTeam {
+            refreshed: bool,
+            populate_on_refresh: bool,
+            last_after: std::cell::Cell<Option<u64>>,
+            last_limit: std::cell::Cell<Option<usize>>,
+        }
+
+        impl IdleTeamReader for MockIdleTeam {
+            fn refresh(&mut self) -> bool {
+                self.refreshed = true;
+                self.populate_on_refresh
+            }
+
+            fn has_members(&self) -> bool {
+                self.refreshed && self.populate_on_refresh
+            }
+
+            fn snapshot(&self, after: Option<u64>) -> rainy_protocol::chat::ExternalTeam {
+                assert!(self.refreshed, "snapshot must only be read after refresh()");
+                self.last_after.set(after);
+                let mut posts = vec![
+                    rainy_protocol::chat::TeamPost {
+                        seq: 1,
+                        from: "coordinator".into(),
+                        to: vec!["parser".into()],
+                        text: "@parser go".into(),
+                        ts: 0.0,
+                        time: None,
+                    },
+                    rainy_protocol::chat::TeamPost {
+                        seq: 2,
+                        from: "parser".into(),
+                        to: vec!["coordinator".into()],
+                        text: "@coordinator done".into(),
+                        ts: 0.0,
+                        time: None,
+                    },
+                ];
+                if let Some(after) = after {
+                    posts.retain(|post| post.seq > after);
+                }
+                rainy_protocol::chat::ExternalTeam {
+                    session_id: "raw-acp-thread".into(),
+                    source: "antigravity".into(),
+                    members: vec![
+                        rainy_protocol::chat::TeamMember {
+                            id: "lead-idle-1".into(),
+                            name: "lead".into(),
+                            kind: "lead".into(),
+                            status: "idle".into(),
+                            ..Default::default()
+                        },
+                        rainy_protocol::chat::TeamMember {
+                            id: "w1".into(),
+                            name: "parser".into(),
+                            kind: "worker".into(),
+                            status: "waiting".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    posts,
+                    ..Default::default()
+                }
+            }
+
+            fn activity(&self, member_id: &str, limit: usize) -> Option<Vec<rainy_protocol::chat::TeamActivity>> {
+                assert!(self.refreshed, "activity must only be read after refresh()");
+                self.last_limit.set(Some(limit));
+                (self.populate_on_refresh && member_id == "w1").then(|| {
+                    vec![rainy_protocol::chat::TeamActivity {
+                        kind: "tool".into(),
+                        title: "Read a.rs".into(),
+                        detail: None,
+                        ts: 0.0,
+                    }]
+                })
+            }
+        }
+
+        let snap = load_idle_antigravity_team(
+            MockIdleTeam { refreshed: false, populate_on_refresh: true, last_after: std::cell::Cell::new(None), last_limit: std::cell::Cell::new(None) },
+            "rainy-s1".into(),
+            Some(1),
+        )
+        .expect("idle team should refresh before checking has_members");
+        assert_eq!(snap.session_id, "rainy-s1");
+        assert_eq!(snap.members.len(), 2);
+        assert_eq!(snap.members[1].name, "parser");
+        assert_eq!(snap.posts.len(), 1);
+        assert_eq!(snap.posts[0].seq, 2);
+
+        let empty = load_idle_antigravity_team(
+            MockIdleTeam { refreshed: false, populate_on_refresh: false, last_after: std::cell::Cell::new(None), last_limit: std::cell::Cell::new(None) },
+            "rainy-s1".into(),
+            None,
+        );
+        assert!(empty.is_none());
+
+        let activity = load_idle_antigravity_member(
+            MockIdleTeam { refreshed: false, populate_on_refresh: true, last_after: std::cell::Cell::new(None), last_limit: std::cell::Cell::new(None) },
+            "w1",
+        )
+        .expect("idle member activity should refresh before calling activity");
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].kind, "tool");
     }
 }

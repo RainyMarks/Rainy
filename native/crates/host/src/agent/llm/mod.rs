@@ -478,25 +478,8 @@ impl Llm {
             emit(event, message);
         };
         let emit = &mut timed;
-        let mut events = sse::Events::default();
-        let mut body = response.bytes_stream();
-        loop {
-            let chunk = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, body.next()).await {
-                Err(_) => {
-                    let seconds = STREAM_IDLE_TIMEOUT.as_secs();
-                    return Err(l(&format!("模型在 {seconds} 秒内没有返回数据，请求已超时。"), &format!("The model sent nothing for {seconds} seconds, so the request timed out.")));
-                }
-                Ok(None) => break,
-                Ok(Some(Err(error))) => return Err(transport_error(&error)),
-                Ok(Some(Ok(chunk))) => chunk,
-            };
-            for (name, data) in events.push(&chunk) {
-                reader.event(&name, &data, output, emit)?;
-            }
-        }
-        for (name, data) in events.finish() {
-            reader.event(&name, &data, output, emit)?;
-        }
+        let body = response.bytes_stream();
+        read_sse_stream(body, &mut *reader, output, emit, STREAM_IDLE_TIMEOUT).await?;
         reader.finish(output, emit)?;
         log::debug!("[llm] {} ({sent}): first block after {} ms", model.id, first_block.unwrap_or_else(|| started.elapsed()).as_millis());
         if let Some((slot, plan)) = threaded
@@ -595,6 +578,91 @@ impl Llm {
     }
 }
 
+/// Stream SSE chunks into `reader`, enforcing `idle_timeout` strictly against semantic SSE progress (deltas, block
+/// lifecycle events, usage updates, or stop reasons) rather than raw TCP bytes or `: keep-alive` / `ping` comments.
+async fn read_sse_stream<S, B, E>(
+    mut body: S,
+    reader: &mut dyn Reader,
+    output: &mut AssistantMessage,
+    emit: &mut (dyn FnMut(Event, &AssistantMessage) + Send),
+    idle_timeout: Duration,
+) -> Result<(), String>
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: Into<StreamReadError>,
+{
+    let mut events = sse::Events::default();
+    let mut last_progress = Instant::now();
+    let timeout_error = || {
+        let seconds = idle_timeout.as_secs();
+        l(&format!("模型在 {seconds} 秒内没有返回数据，请求已超时。"), &format!("The model sent nothing for {seconds} seconds, so the request timed out."))
+    };
+    loop {
+        let remaining = idle_timeout.checked_sub(last_progress.elapsed()).ok_or_else(timeout_error)?;
+        let chunk = match tokio::time::timeout(remaining, body.next()).await {
+            Err(_) => return Err(timeout_error()),
+            Ok(None) => break,
+            Ok(Some(Err(error))) => return Err(error.into().0),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        for (name, data) in events.push(chunk.as_ref()) {
+            if is_keepalive_event(&name, &data) {
+                continue;
+            }
+            let mut emitted = false;
+            let stop_before = output.stop_reason.clone();
+            let usage_before = (output.usage.input, output.usage.output, output.usage.cache_read, output.usage.cache_write);
+            let mut track = |event: Event, msg: &AssistantMessage| {
+                emitted = true;
+                emit(event, msg);
+            };
+            reader.event(&name, &data, output, &mut track)?;
+            let usage_after = (output.usage.input, output.usage.output, output.usage.cache_read, output.usage.cache_write);
+            if emitted || output.stop_reason != stop_before || usage_after != usage_before {
+                last_progress = Instant::now();
+            }
+        }
+        if last_progress.elapsed() >= idle_timeout {
+            return Err(timeout_error());
+        }
+    }
+    for (name, data) in events.finish() {
+        reader.event(&name, &data, output, emit)?;
+    }
+    Ok(())
+}
+
+struct StreamReadError(String);
+
+impl From<reqwest::Error> for StreamReadError {
+    fn from(error: reqwest::Error) -> Self {
+        Self(transport_error(&error))
+    }
+}
+
+#[cfg(test)]
+impl From<String> for StreamReadError {
+    fn from(error: String) -> Self {
+        Self(error)
+    }
+}
+
+fn is_keepalive_event(name: &str, data: &str) -> bool {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || name.eq_ignore_ascii_case("ping") {
+        return true;
+    }
+    if trimmed.starts_with('{')
+        && trimmed.len() <= 64
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && matches!(val.get("type").and_then(Value::as_str), Some("ping" | "keepalive"))
+    {
+        return true;
+    }
+    false
+}
+
 /// The wait a failed response asks for in `retry-after-ms` or `retry-after` (seconds). A value that is no number of
 /// seconds a `Duration` holds, such as `NaN`, `inf` or `1e30`, is ignored like one that does not parse.
 fn retry_delay(milliseconds: Option<&str>, seconds: Option<&str>) -> Option<Duration> {
@@ -672,7 +740,8 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
         }
         answered.clear();
     };
-    for message in messages {
+    let last_user_idx = messages.iter().rposition(|message| matches!(message, Message::User { .. }));
+    for (msg_idx, message) in messages.iter().enumerate() {
         match message {
             Message::User { content, timestamp } => {
                 close(&mut result, &mut pending, &mut answered);
@@ -700,6 +769,9 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
                     continue;
                 }
                 let same = reply.provider == model.provider && reply.api == model.api.as_str() && reply.model == model.id;
+                // On a model switch (cache already invalidated), drop stale foreign Thinking blocks from completed
+                // prior turns instead of converting them into plain assistant text; preserve current-turn thinking.
+                let prior_turn = last_user_idx.is_some_and(|u| msg_idx < u);
                 let source = reply.clone();
                 let mut reply = reply.clone();
                 reply.content = source
@@ -710,6 +782,7 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
                         AssistantBlock::Thinking { redacted: Some(true), .. } => same.then_some(block),
                         AssistantBlock::Thinking { ref thinking_signature, .. } if same && thinking_signature.as_deref().is_some_and(|signature| !signature.is_empty()) => Some(block),
                         AssistantBlock::Thinking { thinking, .. } if thinking.trim().is_empty() => None,
+                        AssistantBlock::Thinking { .. } if !same && prior_turn => None,
                         AssistantBlock::Thinking { thinking, .. } if !same => Some(AssistantBlock::Text { text: thinking, text_signature: None, rest: Map::new() }),
                         AssistantBlock::Text { text, .. } if !same => Some(AssistantBlock::Text { text, text_signature: None, rest: Map::new() }),
                         AssistantBlock::ToolCall { id, name, arguments, mut rest } if !same => {
@@ -723,6 +796,9 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
                         other => Some(other),
                     })
                     .collect();
+                if reply.content.is_empty() {
+                    continue;
+                }
                 pending = reply.content.iter().filter_map(|block| if let AssistantBlock::ToolCall { id, name, .. } = block { Some((id.clone(), name.clone())) } else { None }).collect();
                 result.push(Message::Assistant(reply));
             }
@@ -875,5 +951,63 @@ mod tests {
         let preview = preview_arguments(r#"{"path": "src/a.rs", "content": "fn main() {\n"#);
         assert_eq!(preview.get("path"), Some(&json!("src/a.rs")));
         assert!(!preview.contains_key("content"));
+    }
+
+    #[tokio::test]
+    async fn sse_keepalives_and_pings_do_not_bypass_idle_timeout() {
+        struct NoopReader;
+        impl Reader for NoopReader {
+            fn event(&mut self, _name: &str, _data: &str, _output: &mut AssistantMessage, _emit: &mut dyn FnMut(Event, &AssistantMessage)) -> Result<(), String> {
+                Ok(())
+            }
+            fn finish(&mut self, _output: &mut AssistantMessage, _emit: &mut dyn FnMut(Event, &AssistantMessage)) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let model = Model::from_setup(&test_support::setup(Api::Responses, "https://api.deepseek.com", "deepseek-flash"), 8000);
+        let mut output = empty_reply(&model);
+        let mut reader = NoopReader;
+        let mut emit = |_: Event, _: &AssistantMessage| {};
+        // Stream emits `: keep-alive` comments and `ping` events every 15ms forever; idle_timeout of 60ms must fire.
+        let body = futures::stream::unfold(0u32, |n| async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let chunk: Vec<u8> = if n % 2 == 0 {
+                b": keep-alive\n\n".to_vec()
+            } else {
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n".to_vec()
+            };
+            Some((Ok::<Vec<u8>, String>(chunk), n + 1))
+        });
+        let err = read_sse_stream(Box::pin(body), &mut reader, &mut output, &mut emit, Duration::from_millis(60)).await.unwrap_err();
+        output.stop_reason = "error".into();
+        output.error_message = Some(err.clone());
+        assert!(retryable(&output) || err.contains("超时"), "timeout error must be retryable: {err}");
+    }
+
+    #[test]
+    fn replay_strips_prior_turn_foreign_thinking_on_model_switch() {
+        let old_model = Model::from_setup(&test_support::setup(Api::Completions, "https://old.example/v1", "old-m"), 8000);
+        let new_model = Model::from_setup(&test_support::setup(Api::Responses, "https://new.example/v1", "new-m"), 8000);
+        let make_reply = |think: &str, text: &str| {
+            let mut reply = empty_reply(&old_model);
+            reply.stop_reason = "stop".into();
+            reply.content = vec![
+                AssistantBlock::Thinking { thinking: think.into(), thinking_signature: Some("reasoning_content".into()), redacted: None, rest: Map::new() },
+                AssistantBlock::Text { text: text.into(), text_signature: None, rest: Map::new() },
+            ];
+            Message::Assistant(reply)
+        };
+        let messages = vec![
+            Message::user("turn 1"),
+            make_reply("stale foreign thought", "answer 1"),
+            Message::user("turn 2"),
+            make_reply("current foreign thought", "answer 2"),
+        ];
+        let replayed = replay(&messages, &new_model, &|id, _| id.to_owned());
+        let Message::Assistant(first) = &replayed[1] else { panic!() };
+        assert_eq!(first.content.len(), 1);
+        assert!(matches!(&first.content[0], AssistantBlock::Text { text, .. } if text == "answer 1"));
+        let Message::Assistant(second) = &replayed[3] else { panic!() };
+        assert_eq!(second.content.len(), 2, "current-turn foreign thinking stays when switching mid-turn");
     }
 }

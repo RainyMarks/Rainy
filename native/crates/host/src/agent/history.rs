@@ -7,7 +7,7 @@ use rainy_protocol::chat::{AssistantBlock, ResultContent, TranscriptEntry};
 use regex::Regex;
 use serde_json::Value;
 
-use super::budget::estimate_text;
+use super::budget::{TextCost, estimate_text};
 use super::changes;
 use crate::text::truncate_chars;
 
@@ -111,7 +111,10 @@ fn excerpt(line: &str, at: usize, width: usize) -> String {
 
 /// How a search matches a line: the byte where the match starts.
 pub enum Pattern {
-    Text(String),
+    /// Pure ASCII query matched case-insensitively with zero per-line allocation.
+    Ascii(Vec<u8>),
+    /// Non-ASCII query matched case-insensitively (skips pure-ASCII lines with zero allocation).
+    Unicode(String),
     Regex(Regex),
 }
 
@@ -122,14 +125,35 @@ impl Pattern {
         }
         if regex {
             regex::RegexBuilder::new(query).case_insensitive(true).size_limit(1 << 20).build().map(Self::Regex).map_err(|error| format!("invalid regular expression: {error}"))
+        } else if query.is_ascii() {
+            Ok(Self::Ascii(query.as_bytes().iter().map(u8::to_ascii_lowercase).collect()))
         } else {
-            Ok(Self::Text(query.to_lowercase()))
+            Ok(Self::Unicode(query.to_lowercase()))
         }
     }
 
     fn find(&self, line: &str) -> Option<usize> {
         match self {
-            Self::Text(text) => {
+            Self::Ascii(needle) => {
+                let hay = line.as_bytes();
+                let n = needle.len();
+                if n == 0 || hay.len() < n {
+                    return None;
+                }
+                let first = needle[0];
+                let mut i = 0;
+                while i + n <= hay.len() {
+                    if hay[i].to_ascii_lowercase() == first && hay[i..i + n].eq_ignore_ascii_case(needle) {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            Self::Unicode(text) => {
+                if line.is_ascii() {
+                    return None;
+                }
                 let lower = line.to_lowercase();
                 // Offsets into the lowercased line hold for the line only where lowercasing kept every length.
                 lower.find(text.as_str()).map(|at| if lower.len() == line.len() && line.is_char_boundary(at) { at } else { 0 })
@@ -139,40 +163,116 @@ impl Pattern {
     }
 }
 
+/// Visit each searchable line of an entry in order without cloning or joining non-matching text blocks.
+fn visit_entry_lines(entry: &TranscriptEntry, mut visit: impl FnMut(usize, &str) -> bool) {
+    let mut line_no = 0usize;
+    let mut feed = |text: &str| -> bool {
+        for line in text.lines() {
+            line_no += 1;
+            if !visit(line_no, line) {
+                return false;
+            }
+        }
+        true
+    };
+    match entry {
+        TranscriptEntry::User { text, images, .. } => {
+            if !feed(text) {
+                return;
+            }
+            let count = images.as_ref().map_or(0, Vec::len);
+            if count > 0 {
+                let note = format!("[{count} attached image(s)]");
+                let _ = feed(&note);
+            }
+        }
+        TranscriptEntry::Context { text, .. } => {
+            let _ = feed(text);
+        }
+        TranscriptEntry::Assistant { message, .. } => {
+            for block in &message.content {
+                match block {
+                    AssistantBlock::Text { text, .. } if !text.trim().is_empty() => {
+                        if !feed(text) {
+                            return;
+                        }
+                    }
+                    AssistantBlock::ToolCall { name, arguments, .. } => {
+                        let line = format!("-> {name} {}", Value::Object(arguments.clone()));
+                        if !feed(&line) {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TranscriptEntry::ToolResult { content, .. } => {
+            for part in content {
+                match part {
+                    ResultContent::Text { text } => {
+                        if !feed(text) {
+                            return;
+                        }
+                    }
+                    ResultContent::Image { mime_type, .. } => {
+                        let note = format!("[image {mime_type}]");
+                        if !feed(&note) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Matching lines of the chat's entries, grouped by entry, within `limit` lines and about `tokens` tokens.
+/// Tracks output tokens incrementally in O(chunk) and stops scanning immediately once the limit is reached and
+/// additional matches are confirmed.
 pub fn search(entries: &[TranscriptEntry], pattern: &Pattern, kind: Kind, limit: usize, tokens: u64) -> String {
     let mut out = String::new();
-    let (mut shown, mut more_lines, mut more_entries) = (0, 0, 0);
-    for (index, entry) in entries.iter().enumerate() {
+    let mut out_cost = TextCost::default();
+    let mut shown = 0usize;
+    let mut truncated = false;
+    let push = |out: &mut String, out_cost: &mut TextCost, chunk: &str| {
+        out.push_str(chunk);
+        out_cost.add_str(chunk);
+    };
+    'entries: for (index, entry) in entries.iter().enumerate() {
         if !kind.takes(entry) {
             continue;
         }
-        let (Some(heading), Some(text)) = (heading(index + 1, entry), entry_text(entry)) else { continue };
-        let matches: Vec<(usize, &str, usize)> = text.lines().enumerate().filter_map(|(line_index, line)| pattern.find(line).map(|at| (line_index + 1, line, at))).collect();
-        if matches.is_empty() {
-            continue;
-        }
-        let room = limit.saturating_sub(shown);
-        if room == 0 || estimate_text(&out) >= tokens {
-            more_entries += 1;
-            more_lines += matches.len();
-            continue;
-        }
-        out.push_str(&heading);
-        out.push('\n');
-        for (line_number, line, at) in matches.iter().take(room) {
-            out.push_str(&format!("  {line_number}: {}\n", excerpt(line, *at, 240)));
-        }
-        shown += matches.len().min(room);
-        if matches.len() > room {
-            more_lines += matches.len() - room;
+        let Some(heading) = heading(index + 1, entry) else { continue };
+        let mut wrote_heading = false;
+        let mut hit_limit = false;
+        visit_entry_lines(entry, |line_number, line| {
+            let Some(at) = pattern.find(line) else { return true };
+            if shown >= limit || out_cost.tokens() >= tokens {
+                truncated = true;
+                hit_limit = true;
+                return false;
+            }
+            if !wrote_heading {
+                push(&mut out, &mut out_cost, &heading);
+                push(&mut out, &mut out_cost, "\n");
+                wrote_heading = true;
+            }
+            let row = format!("  {line_number}: {}\n", excerpt(line, at, 240));
+            push(&mut out, &mut out_cost, &row);
+            shown += 1;
+            true
+        });
+        if hit_limit {
+            break 'entries;
         }
     }
     if out.is_empty() {
         return "No entry of this chat matches.".into();
     }
-    if more_lines > 0 {
-        out.push_str(&format!("[{more_lines} more matching line(s){}. Narrow the query or the kind, or read an entry by number.]\n", if more_entries > 0 { format!(" in {more_entries} more entries") } else { String::new() }));
+    if truncated {
+        out.push_str("[More matching lines omitted (limit reached). Narrow the query or the kind, or read an entry by number.]\n");
     }
     out
 }
@@ -426,5 +526,15 @@ mod tests {
         let big = vec![entry(json!({ "kind": "toolResult", "id": "t", "ts": 1, "toolCallId": "c", "toolName": "bash", "content": [{ "type": "text", "text": long }], "isError": false }))];
         let shown = read(&big, &[1], None, 1000);
         assert!(estimate_text(&shown) < 1100 && shown.contains("line 1 of") && shown.contains("line 2000 of") && shown.contains("lines left out"));
+
+        // Early-stop truncation and Unicode case-insensitive search.
+        let many: Vec<TranscriptEntry> = (0..50)
+            .map(|i| entry(json!({ "kind": "user", "id": format!("u{i}"), "ts": i, "text": format!("needle match {i} 中文测试") })))
+            .collect();
+        let capped = search(&many, &Pattern::new("NEEDLE", false).unwrap(), Kind::User, 3, 4000);
+        assert!(capped.contains("#1 user") && capped.contains("#3 user") && !capped.contains("#4 user"));
+        assert!(capped.contains("More matching lines omitted"));
+        let zh = search(&many, &Pattern::new("中文测试", false).unwrap(), Kind::User, 2, 4000);
+        assert!(zh.contains("#1 user") && zh.contains("#2 user") && zh.contains("More matching lines omitted"));
     }
 }

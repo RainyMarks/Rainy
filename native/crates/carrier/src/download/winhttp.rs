@@ -16,7 +16,8 @@ mod platform {
     use windows_sys::Win32::Networking::WinHttp::*;
 
     use super::super::url::{Address, Span, is_loopback};
-    use super::super::{DownloadError, Options};
+    use super::super::{DownloadError, Options, Proxy};
+    use crate::proxy::ParsedProxy;
     use crate::text::wide;
 
     const CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -61,12 +62,26 @@ mod platform {
         unsafe { WinHttpOpen(agent.as_ptr(), access, proxy_ptr, bypass_ptr, WINHTTP_FLAG_ASYNC) }
     }
 
-    /// Acquire a pooled asynchronous session for `address` to preserve connection pooling and TLS session reuse.
-    fn session(address: &Address) -> Result<SessionRef, DownloadError> {
+    fn open_named_proxy(parsed: &ParsedProxy) -> Result<(SessionRef, Option<(String, String)>), DownloadError> {
+        let handle = open_async_session(WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(&parsed.server));
+        if handle.is_null() {
+            // SAFETY: reads the calling thread's last error.
+            return Err(DownloadError::Network(describe(unsafe { GetLastError() })));
+        }
+        let credentials = parsed
+            .username
+            .as_ref()
+            .map(|username| (username.clone(), parsed.password.clone().unwrap_or_default()));
+        Ok((SessionRef::Owned(Handle(handle)), credentials))
+    }
+
+    /// Acquire a pooled asynchronous session for `address` to preserve connection pooling and TLS session reuse,
+    /// honoring an explicit proxy override or falling back to `HTTPS_PROXY`/`HTTP_PROXY` when Windows is direct.
+    fn session(address: &Address, options: &Options) -> Result<(SessionRef, Option<(String, String)>), DownloadError> {
         static NO_PROXY: OnceLock<Result<SharedSession, u32>> = OnceLock::new();
         static AUTO_PROXY: OnceLock<Option<SharedSession>> = OnceLock::new();
 
-        if is_loopback(&address.host) {
+        let no_proxy = || {
             let shared = NO_PROXY.get_or_init(|| {
                 let handle = open_async_session(WINHTTP_ACCESS_TYPE_NO_PROXY, None);
                 if handle.is_null() {
@@ -76,35 +91,41 @@ mod platform {
                     Ok(SharedSession(handle as usize))
                 }
             });
-            return match shared {
-                Ok(session) => Ok(SessionRef::Shared(session.0 as *mut c_void)),
+            match shared {
+                Ok(session) => Ok((SessionRef::Shared(session.0 as *mut c_void), None)),
                 Err(code) => Err(DownloadError::Network(describe(*code))),
-            };
+            }
+        };
+
+        if is_loopback(&address.host) || options.proxy == Proxy::Direct {
+            return no_proxy();
+        }
+
+        if let Proxy::Manual(raw) = &options.proxy {
+            let parsed = crate::proxy::parse_proxy(raw)
+                .ok_or_else(|| DownloadError::Network("invalid proxy address".to_owned()))?;
+            return open_named_proxy(&parsed);
+        }
+
+        let target_url = address.url();
+        if let Some(env_proxy) = crate::proxy::environment_proxy(&target_url)
+            && crate::proxy::system_proxy(&target_url).is_none()
+        {
+            return open_named_proxy(&env_proxy);
         }
 
         if let Some(session) = AUTO_PROXY.get_or_init(|| {
             let handle = open_async_session(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None);
             (!handle.is_null()).then_some(SharedSession(handle as usize))
         }) {
-            return Ok(SessionRef::Shared(session.0 as *mut c_void));
+            return Ok((SessionRef::Shared(session.0 as *mut c_void), None));
         }
 
         // Fallback when `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` is unavailable.
-        let handle = match crate::proxy::system_proxy(&address.url()) {
-            Some(proxy) => {
-                let trimmed = proxy
-                    .strip_prefix("http://")
-                    .or_else(|| proxy.strip_prefix("https://"))
-                    .unwrap_or(&proxy);
-                open_async_session(WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(trimmed))
-            }
-            None => open_async_session(WINHTTP_ACCESS_TYPE_NO_PROXY, None),
-        };
-        if handle.is_null() {
-            // SAFETY: reads the calling thread's last error.
-            return Err(DownloadError::Network(describe(unsafe { GetLastError() })));
+        match crate::proxy::system_proxy(&target_url).as_deref().and_then(crate::proxy::parse_proxy) {
+            Some(parsed) => open_named_proxy(&parsed),
+            None => no_proxy(),
         }
-        Ok(SessionRef::Owned(Handle(handle)))
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -201,7 +222,7 @@ mod platform {
 
     impl AsyncRequest {
         fn open(address: &Address, options: &Options) -> Result<Self, DownloadError> {
-            let session = session(address)?;
+            let (session, proxy_auth) = session(address, options)?;
             let host = wide(address.host.trim_start_matches('[').trim_end_matches(']'));
             // SAFETY: valid session handle and NUL-terminated host string.
             let connection = unsafe { WinHttpConnect(session.as_ptr(), host.as_ptr(), address.port, 0) };
@@ -225,6 +246,26 @@ mod platform {
             };
             if request.is_null() {
                 return Err(last_error(options));
+            }
+            if let Some((username, password)) = proxy_auth {
+                let (user_w, pass_w) = (wide(&username), wide(&password));
+                // SAFETY: valid request handle and NUL-terminated UTF-16 credential strings.
+                let set_creds = unsafe {
+                    WinHttpSetCredentials(
+                        request,
+                        WINHTTP_AUTH_TARGET_PROXY,
+                        WINHTTP_AUTH_SCHEME_BASIC,
+                        user_w.as_ptr(),
+                        pass_w.as_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if set_creds == 0 {
+                    let error = last_error(options);
+                    // SAFETY: request has no callback installed yet; closing once is safe.
+                    unsafe { WinHttpCloseHandle(request) };
+                    return Err(error);
+                }
             }
 
             let state = AsyncState::new();

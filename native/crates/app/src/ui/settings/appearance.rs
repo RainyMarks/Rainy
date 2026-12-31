@@ -15,7 +15,6 @@ use serde_json::json;
 use super::widgets::TRANSITION_RING;
 use super::{group, heading, row, segmented, set_prefs};
 use crate::fonts::{self, CHOICES, FontLibrary, Use};
-use crate::i18n::Locale;
 use crate::store::Store;
 use crate::theme::{scheme_accent, themes_for};
 use crate::ui::tr;
@@ -41,6 +40,16 @@ const ACCENTS: [(&str, &str); 7] = [
 /// Match `theme::apply` clamps: UI font 11..=20, code font 10..=24.
 const UI_FONT_SIZES: std::ops::RangeInclusive<f32> = 11.0..=20.0;
 const CODE_FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=24.0;
+
+/// Step a font size preference by `delta` and return an exact integer so `prefs.set` sends JSON integers (`15`, not `15.0`).
+fn stepped_font_size(value: f32, delta: i64, range: &std::ops::RangeInclusive<f32>) -> i64 {
+    let min = range.start().round() as i64;
+    let max = range.end().round() as i64;
+    if !value.is_finite() {
+        return min;
+    }
+    (value.round() as i64).saturating_add(delta).clamp(min, max)
+}
 
 #[derive(Clone, Copy)]
 struct SwatchColors {
@@ -104,8 +113,9 @@ fn cached_swatch(scheme: &str, accent: &str, dark: bool) -> SwatchColors {
 fn font_row(used: Use, preference: &str, cx: &App) -> AnyElement {
     let t = |key: &str| tr(cx, &format!("settings.{key}"));
     let locale = Store::global(cx).read(cx).locale();
-    let name = |choice: &fonts::Choice| if locale == Locale::Zh { choice.zh } else { choice.en };
     let library = cx.global::<FontLibrary>();
+    let default_code = library.default_code_font();
+    let name = |choice: &fonts::Choice| fonts::choice_label(choice, locale, default_code);
     let current = fonts::first_family(preference).to_owned();
     let downloading = library.downloading.as_ref();
     let label: SharedString = match downloading.filter(|download| download.used == used) {
@@ -136,8 +146,9 @@ fn font_row(used: Use, preference: &str, cx: &App) -> AnyElement {
         .dropdown_menu(move |mut menu, _, _| {
             for (text, choice, ready) in &items {
                 let (choice, ready) = (*choice, *ready);
-                menu = menu.item(PopupMenuItem::new(text.clone()).checked(current == choice.family).on_click(move |_, window, cx| {
+                menu = menu.item(PopupMenuItem::new(text.clone()).checked(choice.matches_family(&current)).on_click(move |_, window, cx| {
                     if ready {
+                        fonts::clear_failed(used, cx);
                         set_prefs(json!({ used.pref(): choice.family }), window, cx);
                     } else {
                         fonts::download_font(choice, window, cx);
@@ -151,7 +162,10 @@ fn font_row(used: Use, preference: &str, cx: &App) -> AnyElement {
         Use::Code => ("codeFontTitle", "codeFontDescription"),
     };
     let description = match &library.failed {
-        Some((failed, error)) if *failed == used => i18n_format(cx, "settings.fontFailed", &[("error", error)]).into(),
+        Some((failed, error)) if *failed == used => {
+            let detail = crate::boot::download_message(locale, error);
+            i18n_format(cx, "settings.fontFailed", &[("error", &detail)]).into()
+        }
         _ => t(description),
     };
     row(cx, t(title), Some(description), picker)
@@ -297,6 +311,8 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
                 .map(|(field, value, range, title, description)| {
                     let min = *range.start();
                     let max = *range.end();
+                    let down = stepped_font_size(value, -1, &range);
+                    let up = stepped_font_size(value, 1, &range);
                     let stepper = h_flex()
                         .gap_1()
                         .items_center()
@@ -306,16 +322,16 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
                                 .xsmall()
                                 .icon(IconName::Minus)
                                 .disabled(value <= min)
-                                .on_click(move |_, window, cx| set_prefs(json!({ field: (value - 1.0).max(min) }), window, cx)),
+                                .on_click(move |_, window, cx| set_prefs(json!({ field: down }), window, cx)),
                         )
-                        .child(div().w(px(32.)).text_center().text_sm().child(format!("{value}")))
+                        .child(div().w(px(32.)).text_center().text_sm().child(format!("{}", value.round() as i64)))
                         .child(
                             Button::new(ElementId::Name(format!("{field}-up").into()))
                                 .outline()
                                 .xsmall()
                                 .icon(IconName::Plus)
                                 .disabled(value >= max)
-                                .on_click(move |_, window, cx| set_prefs(json!({ field: (value + 1.0).min(max) }), window, cx)),
+                                .on_click(move |_, window, cx| set_prefs(json!({ field: up }), window, cx)),
                         )
                         .child(div().text_xs().text_color(muted_foreground).child(t(cx, "fontSizeUnit")));
                     row(cx, t(cx, title), Some(t(cx, description)), stepper)
@@ -334,6 +350,7 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
         ))
         .child(h_flex().justify_end().child(
             Button::new("appearance-reset").ghost().small().label(t(cx, "appearanceReset")).on_click(|_, window, cx| {
+                fonts::clear_all_failed(cx);
                 set_prefs(
                     json!({ "theme": "system", "colorScheme": "graphite", "accent": "auto", "rainEffects": true, "optics": false, "uiFont": "", "codeFont": "", "uiFontSize": 14, "codeFontSize": 13 }),
                     window,
@@ -359,5 +376,22 @@ mod tests {
         let light = cached_swatch("unknown", "auto", false);
         let dark = cached_swatch("graphite", "blue", true);
         assert_ne!(light.background, dark.background);
+    }
+
+    #[test]
+    fn font_size_steppers_emit_clamped_json_integers() {
+        assert_eq!(stepped_font_size(14.0, 1, &UI_FONT_SIZES), 15);
+        assert_eq!(stepped_font_size(11.0, -1, &UI_FONT_SIZES), 11);
+        assert_eq!(stepped_font_size(20.0, 1, &UI_FONT_SIZES), 20);
+        assert_eq!(stepped_font_size(13.0, -1, &CODE_FONT_SIZES), 12);
+        assert_eq!(stepped_font_size(10.0, -1, &CODE_FONT_SIZES), 10);
+        assert_eq!(stepped_font_size(24.0, 1, &CODE_FONT_SIZES), 24);
+        assert_eq!(stepped_font_size(f32::MAX, 1, &UI_FONT_SIZES), 20);
+        assert_eq!(stepped_font_size(f32::MIN, -1, &CODE_FONT_SIZES), 10);
+        assert_eq!(stepped_font_size(f32::NAN, 1, &UI_FONT_SIZES), 11);
+        assert_eq!(stepped_font_size(f32::INFINITY, 1, &CODE_FONT_SIZES), 10);
+        let payload = json!({ "uiFontSize": stepped_font_size(14.0, 1, &UI_FONT_SIZES) });
+        assert_eq!(payload.to_string(), r#"{"uiFontSize":15}"#);
+        assert_eq!(payload["uiFontSize"].as_i64(), Some(15));
     }
 }

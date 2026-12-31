@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_protocol::reasoning::{Level, Reasoning};
@@ -472,8 +472,9 @@ fn model_card(store: &Entity<Store>, chat: Option<&Entity<ChatModel>>, popover: 
         }
         return div().text_sm().text_color(cx.theme().muted_foreground).child(i18n::text(locale, "chat.noModel")).into_any_element();
     };
-    // Opening the card reads the external agent's limits again (the Host keeps a reading under a minute old).
+    // Opening the card reads the external agent's limits again only if it is already authorized.
     if let Some(kind) = state.external.as_ref().map(|backend| backend.kind.clone())
+        && crate::ui::quota::can_refresh(store.read(cx), &kind)
         && card.read(cx).quota_asked.as_deref() != Some(kind.as_str())
     {
         card.update(cx, |card, _| card.quota_asked = Some(kind.clone()));
@@ -503,9 +504,35 @@ fn send_level(choice: LevelChoice, window: &mut Window, cx: &mut App) {
 /// The usage limits of the external agent `state` uses, for the card.
 fn quota_section(store: &Entity<Store>, state: &ModelState, locale: Locale, cx: &App) -> Option<AnyElement> {
     let backend = state.external.as_ref()?;
-    let agent = store.read(cx).external_agents.iter().find(|agent| agent.kind == backend.kind)?;
+    let agent = store.read(cx).external_agents.iter().find(|agent| agent.kind == backend.kind)?.clone();
     let model = Some(state.current.model.as_str()).filter(|model| !model.is_empty() && *model != "default");
-    crate::ui::quota::section(agent, model, locale, cx)
+    let section = crate::ui::quota::section(&agent, model, locale, cx)?;
+    if !agent.needs_authorization() {
+        return Some(section);
+    }
+    let store = store.clone();
+    let kind = agent.kind.clone();
+    let label = agent.label.clone();
+    let authorizing = agent.authorizing;
+    Some(
+        v_flex()
+            .gap_1()
+            .child(section)
+            .child(
+                h_flex().child(
+                    Button::new("model-card-authorize")
+                        .outline()
+                        .xsmall()
+                        .label(i18n::text(locale, if authorizing { "external.authorizing" } else { "external.authorize" }))
+                        .loading(authorizing)
+                        .disabled(authorizing)
+                        .on_click(move |_, window, cx| {
+                            crate::ui::quota::authorize(&store, kind.clone(), label.clone(), false, window, cx);
+                        }),
+                ),
+            )
+            .into_any_element(),
+    )
 }
 
 /// The card for a model with reasoning levels, laid out like the model list: the model, which opens the list; an
@@ -1085,6 +1112,51 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
 
             let backend_ref = external_ref_from_status(agent);
             let badge = external_badge_label(&backend_ref, locale);
+            if agent.needs_authorization() {
+                let idx = row_idx;
+                row_idx += 1;
+                let popover = popover.clone();
+                let subtitle = i18n::text(locale, if agent.authorizing { "external.authorizing" } else { "external.authRequired" });
+                rows.push(
+                    h_flex()
+                        .id(("ext-needs-auth", idx))
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(badge),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(agent.label.clone()))
+                                .child(div().text_xs().text_color(muted).overflow_hidden().text_ellipsis().whitespace_nowrap().child(subtitle)),
+                        )
+                        .child(Icon::new(IconName::ChevronRight).xsmall().text_color(muted))
+                        .on_click(move |_, window, cx| {
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                            if let Some(workbench) = cx.try_global::<crate::ui::workbench::WorkbenchHandle>().and_then(|handle| handle.0.upgrade()) {
+                                workbench.update(cx, |workbench, cx| workbench.open_settings(crate::ui::settings::Section::Models, window, cx));
+                            }
+                        })
+                        .into_any_element(),
+                );
+                continue;
+            }
             let starts_new = session.is_some();
 
             if !starts_new && !agent.models.is_empty() {

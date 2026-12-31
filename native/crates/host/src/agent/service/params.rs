@@ -87,6 +87,16 @@ pub(super) struct ExternalConfigureParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ExternalAuthorizeParams {
+    pub(super) kind: String,
+    #[serde(default)]
+    pub(super) cwd: Option<String>,
+    #[serde(default)]
+    pub(super) revoke: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct SearchParams {
     pub(super) query: String,
 }

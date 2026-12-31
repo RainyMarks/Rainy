@@ -10,7 +10,7 @@ use rainy_carrier::{ConnectionState, ExecutionTarget};
 use crate::store::{Phase, SshAutoReconnect};
 use crate::ui::agent::{self, Fit, IdeMode, Mode, ToggleSidebar, Tool};
 use crate::ui::history::ChatActions;
-use crate::ui::ide::{NewChat, OpenSettings, quick_open};
+use crate::ui::ide::{FindInChat, NewChat, OpenSettings, quick_open};
 use crate::ui::settings::Section;
 use crate::ui::{motion, tr, trf};
 
@@ -150,6 +150,27 @@ impl Workbench {
                 .tooltip_with_action(tr(cx, "agent.toggleSidebar"), &ToggleSidebar, None)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
         );
+        let has_selected_chat = summary.as_ref().is_some_and(|s| rainy_protocol::team_key(&s.id).is_none());
+        let chat_search = has_selected_chat.then(|| {
+            Button::new("agent-chat-search")
+                .ghost()
+                .small()
+                .icon(IconName::Search)
+                .tooltip_with_action(tr(cx, "chat.searchInChat"), &FindInChat, None)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.chat.update(cx, |chat, cx| chat.open_search(window, cx));
+                }))
+        });
+        let chat_outline = has_selected_chat.then(|| {
+            Button::new("agent-chat-outline")
+                .ghost()
+                .small()
+                .icon(Icon::new(gpui_kit::assets::IconName::ListTree))
+                .tooltip(tr(cx, "chat.outline"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.chat.update(cx, |chat, cx| chat.toggle_outline(window, cx));
+                }))
+        });
         let title = match summary {
             Some(summary) => {
                 let title: SharedString = if summary.title.is_empty() { tr(cx, "chat.newChat") } else { summary.title.clone().into() };
@@ -222,6 +243,8 @@ impl Workbench {
                         .flex_shrink_0()
                         .gap_1()
                         .items_center()
+                        .children(chat_search.map(title_control))
+                        .children(chat_outline.map(title_control))
                         .children(swarm.map(title_control))
                         .child(title_control(files))
                         .child(title_control(terminal))

@@ -17,7 +17,7 @@ use crate::settings::ModelSelection;
 use crate::store::{create_private_dir, read_json, write_atomic, write_json};
 
 mod pages;
-pub(super) use pages::{history_start, missing_anchor};
+pub(super) use pages::{SparseIndex, history_around, history_start, missing_anchor, search_entries_slice};
 
 #[derive(Clone, Copy, PartialEq)]
 enum ReadMode {
@@ -216,12 +216,12 @@ pub struct ChatStore {
     /// One writer per chat file at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     index_lock: Mutex<()>,
-    /// A sparse, disposable index of the last page boundary per chat. Appends do not move earlier lines.
-    page_offsets: Mutex<HashMap<String, (String, u64)>>,
+    /// Sparse disposable byte-offset index per chat (every ~100 entries plus recent anchors). Appends never shift earlier lines.
+    page_offsets: Mutex<HashMap<String, SparseIndex>>,
     /// What searches read of the chat files, kept so the next search reads only what was appended since.
     searched: Mutex<SearchCache>,
     /// What usage counts read of each chat file (`usage.rs`).
-    pub(super) tallied: Mutex<HashMap<String, super::usage::Tally>>,
+    pub(super) tallied: Mutex<super::usage::TallyCache>,
 }
 
 /// How much memory searches keep the chats' message texts in. When the history holds more, the newest chats keep theirs
@@ -303,22 +303,20 @@ thread_local! {
 }
 
 impl Searched {
-    /// Bring the texts up to date with the file at `path`.
+    /// Bring the texts up to date with the file at `path`, streaming lines incrementally via `JsonlTail::scan`.
     fn update(&mut self, path: &Path) -> std::io::Result<()> {
         #[cfg(test)]
         SEARCH_UPDATES.with(|count| count.set(count.get() + 1));
-        let from = self.read;
-        let delta = self.tail.update(path)?;
-        if delta.reset {
-            self.texts.clear();
-        }
-        let start = if delta.reset { 0 } else { from };
-        self.read = delta.offset;
-        if !delta.added.is_empty() {
-            for (at, block, text) in message_texts(&delta.added) {
-                self.texts.push(SearchedText { lower: text.to_lowercase(), line: start + at as u64, block });
+        let texts = &mut self.texts;
+        let scan = self.tail.scan(path, |event| match event {
+            super::util::TailEvent::Reset => texts.clear(),
+            super::util::TailEvent::Line { offset, text } => {
+                for (block, piece) in line_message_texts(text) {
+                    texts.push(SearchedText { lower: piece.to_lowercase(), line: offset, block });
+                }
             }
-        }
+        })?;
+        self.read = scan.offset;
         Ok(())
     }
 
@@ -330,38 +328,33 @@ impl Searched {
     }
 }
 
-/// The user's messages and the replies' text in chat file lines, each with the byte offset of its line in `lines` and
-/// its place among that line's texts.
-fn message_texts(lines: &str) -> Vec<(usize, usize, String)> {
-    let mut texts = Vec::new();
-    let mut next = 0;
-    for line in lines.split('\n') {
-        let at = next;
-        next += line.len() + 1;
-        // Cheap filter before parsing: images make lines large, and most lines are not messages.
-        if !line.contains("\"entry\"")
-            || !(line.contains("\"kind\":\"user\"") || line.contains("\"kind\":\"assistant\""))
-        {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let entry = &record["entry"];
-        let found: Vec<&str> = match entry["kind"].as_str() {
-            Some("user") => entry["text"].as_str().into_iter().collect(),
-            Some("assistant") => entry["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
-                .collect(),
-            _ => Vec::new(),
-        };
-        texts.extend(found.into_iter().enumerate().map(|(block, text)| (at, block, text.to_owned())));
+/// The user's message and assistant text blocks of one JSONL line, with their index within that line.
+fn line_message_texts(line: &str) -> Vec<(usize, String)> {
+    // Cheap filter before parsing: images make lines large, and most lines are not messages.
+    if !line.contains("\"entry\"")
+        || !(line.contains("\"kind\":\"user\"")
+            || line.contains("\"kind\":\"assistant\"")
+            || line.contains("\"kind\": \"user\"")
+            || line.contains("\"kind\": \"assistant\""))
+    {
+        return Vec::new();
     }
-    texts
+    let Ok(record) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    let entry = &record["entry"];
+    let found: Vec<&str> = match entry["kind"].as_str() {
+        Some("user") => entry["text"].as_str().into_iter().collect(),
+        Some("assistant") => entry["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+        _ => Vec::new(),
+    };
+    found.into_iter().enumerate().map(|(block, text)| (block, text.to_owned())).collect()
 }
 
 /// The message text `text` stands for, read as written from its line in the chat file at `path`; `None` when the line
@@ -371,8 +364,40 @@ fn written_text(path: &Path, text: &SearchedText) -> Option<String> {
     file.seek(SeekFrom::Start(text.line)).ok()?;
     let mut line = String::new();
     file.read_line(&mut line).ok()?;
-    let (_, _, written) = message_texts(line.trim_end_matches('\n')).into_iter().nth(text.block)?;
+    let (_, written) = line_message_texts(line.trim_end_matches(['\r', '\n'])).into_iter().nth(text.block)?;
     (written.to_lowercase() == text.lower).then_some(written)
+}
+
+/// Typed JSONL serializer keeping `"type"` first (even without `serde_json/preserve_order`) and avoiding `Value` DOM allocation.
+#[derive(Serialize)]
+struct EntryRecord<'a> {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    entry: &'a TranscriptEntry,
+}
+
+/// Typed JSONL serializer for `"review"` lines with `"type"` first.
+#[derive(Serialize)]
+struct ReviewRecord<'a> {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    kept: &'a [String],
+}
+
+/// Fast typed wrapper for `"type":"entry"` JSONL lines (supports both 3.x `"type"`-first and 4.x `BTreeMap` `"type"`-last orders).
+#[derive(Deserialize)]
+pub(super) struct EntryLineFast {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) entry: TranscriptEntry,
+}
+
+pub(super) fn is_fast_entry_candidate(line: &str) -> bool {
+    line.starts_with("{\"type\":\"entry\",") || line.ends_with(",\"type\":\"entry\"}")
+}
+
+fn serialize_entry_line(entry: &TranscriptEntry) -> HostResult<String> {
+    serde_json::to_string(&EntryRecord { record_type: "entry", entry }).map_err(|error| HostError::other(error.to_string()))
 }
 
 /// An entry as stored. 3.x wrote what pi-ai held, which a provider could leave in shapes entries do not take: a
@@ -512,6 +537,21 @@ impl ChatStore {
         self.path(id)
     }
 
+    /// Snapshot `(len, modified)` for every `<id>.jsonl` in the chat directory in one `read_dir` call.
+    pub(super) fn list_chat_files(&self) -> HashMap<String, (u64, Option<SystemTime>)> {
+        std::fs::read_dir(&self.dir)
+            .map(|dir| {
+                dir.flatten()
+                    .filter_map(|entry| {
+                        let id = entry.file_name().into_string().ok()?.strip_suffix(".jsonl")?.to_owned();
+                        let metadata = entry.metadata().ok()?;
+                        Some((id, (metadata.len(), metadata.modified().ok())))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.jsonl"))
     }
@@ -560,7 +600,9 @@ impl ChatStore {
             header["parent"] = json!(parent);
         }
         let mut lines = vec![header.to_string()];
-        lines.extend(new.entries.iter().map(|entry| json!({ "type": "entry", "entry": entry }).to_string()));
+        for entry in &new.entries {
+            lines.push(serialize_entry_line(entry)?);
+        }
         let meta = MetaPatch {
             title: (!chat.title.is_empty()).then(|| chat.title.clone()),
             model: chat.model.clone().map(Some),
@@ -592,8 +634,8 @@ impl ChatStore {
     }
 
     pub async fn read_review(self: &Arc<Self>, id: &str) -> HostResult<ChatFile> {
-        let external = self.get(id).ok_or_else(not_found)?.external_backend.is_some();
-        self.read_mode(id, if external { ReadMode::Full } else { ReadMode::Review }).await
+        self.require(id)?;
+        self.read_mode(id, ReadMode::Review).await
     }
 
     async fn read_mode(self: &Arc<Self>, id: &str, mode: ReadMode) -> HostResult<ChatFile> {
@@ -665,6 +707,17 @@ impl ChatStore {
             {
                 continue;
             }
+            // Fast path for full reads: deserialize `"type":"entry"` directly into `TranscriptEntry` without
+            // allocating an intermediate `serde_json::Value` DOM (matches both `"type"`-first and `BTreeMap` `"type"`-last orders);
+            // fall back to `Value` + `repair_entry` only on error.
+            if mode == ReadMode::Full
+                && is_fast_entry_candidate(line)
+                && let Ok(EntryLineFast { record_type, entry }) = serde_json::from_str::<EntryLineFast>(line)
+                && record_type == "entry"
+            {
+                entries.push(entry);
+                continue;
+            }
             // A crash can leave a partial line; records appended later start on the next one.
             let Ok(mut record) = serde_json::from_str::<Value>(line) else {
                 damaged += 1;
@@ -725,6 +778,11 @@ impl ChatStore {
         if damaged > 0 {
             log::warn!("chat {id}: skipped {damaged} damaged line(s)");
         }
+        // `mark_read` keeps `read_at` in `index.json` without appending repetitive `.jsonl` meta lines;
+        // merge the newest in-memory timestamp so opening a session never regresses `read_at`.
+        if let Some(indexed_read) = self.state.lock().unwrap().chats.get(id).and_then(|stored| stored.read_at) {
+            chat.read_at = Some(chat.read_at.map_or(indexed_read, |disk| disk.max(indexed_read)));
+        }
         Ok(Some(ChatFile { chat, entries, kept }))
     }
 
@@ -752,22 +810,40 @@ impl ChatStore {
         Ok(())
     }
 
+    async fn append_lines_locked(
+        self: &Arc<Self>,
+        id: &str,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        text: String,
+    ) -> HostResult<()> {
+        let store = self.clone();
+        let owned = id.to_owned();
+        // Move the owned per-chat lock into the blocking task so write ordering survives async future cancellation.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.append_lines(&owned, &text)
+        })
+        .await
+        .map_err(|error| HostError::other(error.to_string()))?
+    }
+
     fn require(&self, id: &str) -> HostResult<()> {
         if self.state.lock().unwrap().chats.contains_key(id) { Ok(()) } else { Err(not_found()) }
     }
 
-    /// Append entries.
+    /// Append entries off the async threads.
     pub async fn append(self: &Arc<Self>, id: &str, entries: &[TranscriptEntry]) -> HostResult<()> {
         if entries.is_empty() {
             return Ok(());
         }
         self.require(id)?;
-        let lines: String = entries.iter().map(|entry| format!("{}\n", json!({ "type": "entry", "entry": entry }))).collect();
-        {
-            let lock = self.lock(id);
-            let _guard = lock.lock().await;
-            self.append_lines(id, &lines)?;
+        let mut lines = String::new();
+        for entry in entries {
+            lines.push_str(&serialize_entry_line(entry)?);
+            lines.push('\n');
         }
+        let guard = self.lock(id).lock_owned().await;
+        self.append_lines_locked(id, guard, lines).await?;
         if let Some(chat) = self.state.lock().unwrap().chats.get_mut(id) {
             chat.updated_at = crate::text::now_ms() as f64;
         }
@@ -776,14 +852,31 @@ impl ChatStore {
     }
 
     /// Record that the user reviewed and kept the changes of some write and edit calls.
-    pub async fn keep(&self, id: &str, tool_call_ids: &[String]) -> HostResult<()> {
+    pub async fn keep(self: &Arc<Self>, id: &str, tool_call_ids: &[String]) -> HostResult<()> {
         if tool_call_ids.is_empty() {
             return Ok(());
         }
         self.require(id)?;
-        let lock = self.lock(id);
-        let _guard = lock.lock().await;
-        self.append_lines(id, &format!("{}\n", json!({ "type": "review", "kept": tool_call_ids })))
+        let mut line = serde_json::to_string(&ReviewRecord { record_type: "review", kept: tool_call_ids })
+            .map_err(|error| HostError::other(error.to_string()))?;
+        line.push('\n');
+        let guard = self.lock(id).lock_owned().await;
+        self.append_lines_locked(id, guard, line).await
+    }
+
+    /// Update `read_at` in memory and schedule a coalesced `index.json` write without appending `.jsonl` churn.
+    pub fn mark_read(self: &Arc<Self>, id: &str, read_at: f64) -> HostResult<StoredChat> {
+        let chat = {
+            let mut state = self.state.lock().unwrap();
+            let chat = state.chats.get_mut(id).ok_or_else(not_found)?;
+            if chat.read_at.is_some_and(|existing| existing >= read_at) {
+                return Ok(chat.clone());
+            }
+            chat.read_at = Some(read_at);
+            chat.clone()
+        };
+        self.schedule_index();
+        Ok(chat)
     }
 
     /// Record metadata changes; returns the updated summary.
@@ -793,15 +886,20 @@ impl ChatStore {
         if let Value::Object(fields) = serde_json::to_value(&patch).unwrap_or_default() {
             line.as_object_mut().unwrap().extend(fields);
         }
-        let chat = {
-            let lock = self.lock(id);
-            let _guard = lock.lock().await;
-            self.append_lines(id, &format!("{line}\n"))?;
-            let mut state = self.state.lock().unwrap();
-            let chat = state.chats.get_mut(id).ok_or_else(not_found)?;
+        let encoded = format!("{line}\n");
+        let guard = self.lock(id).lock_owned().await;
+        let store = self.clone();
+        let owned = id.to_owned();
+        let chat = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.append_lines(&owned, &encoded)?;
+            let mut state = store.state.lock().unwrap();
+            let chat = state.chats.get_mut(&owned).ok_or_else(not_found)?;
             patch.apply(chat);
-            chat.clone()
-        };
+            Ok::<StoredChat, HostError>(chat.clone())
+        })
+        .await
+        .map_err(|error| HostError::other(error.to_string()))??;
         self.schedule_index();
         Ok(chat)
     }
@@ -809,36 +907,54 @@ impl ChatStore {
     /// Give an untitled chat the title derived from its first message; a title the user set first is kept.
     pub async fn set_default_title(self: &Arc<Self>, id: &str, title: &str) -> HostResult<StoredChat> {
         self.require(id)?;
-        let lock = self.lock(id);
-        let _guard = lock.lock().await;
-        let untitled = self.get(id).is_some_and(|chat| chat.title.is_empty());
-        if untitled {
-            self.append_lines(id, &format!("{}\n", json!({ "type": "meta", "title": title })))?;
-            if let Some(chat) = self.state.lock().unwrap().chats.get_mut(id) {
-                chat.title = title.to_owned();
+        let guard = self.lock(id).lock_owned().await;
+        let store = self.clone();
+        let owned = id.to_owned();
+        let title = title.to_owned();
+        let (chat, changed) = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let untitled = store.get(&owned).is_some_and(|chat| chat.title.is_empty());
+            if untitled {
+                let encoded = format!("{}\n", json!({ "type": "meta", "title": title }));
+                store.append_lines(&owned, &encoded)?;
+                if let Some(chat) = store.state.lock().unwrap().chats.get_mut(&owned) {
+                    chat.title = title;
+                }
             }
+            let chat = store.get(&owned).ok_or_else(not_found)?;
+            Ok::<(StoredChat, bool), HostError>((chat, untitled))
+        })
+        .await
+        .map_err(|error| HostError::other(error.to_string()))??;
+        if changed {
             self.schedule_index();
         }
-        self.get(id).ok_or_else(not_found)
+        Ok(chat)
     }
 
-    /// Delete a chat file.
+    /// Delete a chat file off the async threads.
     pub async fn delete(self: &Arc<Self>, id: &str) -> HostResult<()> {
         if !valid_id(id) {
             return Err(not_found());
         }
-        {
-            let lock = self.lock(id);
-            let _guard = lock.lock().await;
-            match std::fs::remove_file(self.path(id)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        let guard = self.lock(id).lock_owned().await;
+        let store = self.clone();
+        let owned = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let path = store.path(&owned);
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(HostError::from(error)),
                 _ => {}
             }
-            // Still holding the lock, so a write waiting for it finds the chat gone.
-            let mut state = self.state.lock().unwrap();
-            state.chats.remove(id);
-            state.line_ended.remove(id);
-        }
+            // Still holding the owned per-chat lock, so a write waiting for it finds the chat gone.
+            let mut state = store.state.lock().unwrap();
+            state.chats.remove(&owned);
+            state.line_ended.remove(&owned);
+            Ok(())
+        })
+        .await
+        .map_err(|error| HostError::other(error.to_string()))??;
         self.locks.lock().unwrap().remove(id);
         self.page_offsets.lock().unwrap().remove(id);
         self.searched.lock().unwrap().take(id);
@@ -868,8 +984,11 @@ impl ChatStore {
         handle.spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             store.state.lock().unwrap().index_pending = false;
-            if let Err(error) = store.write_index() {
-                log::warn!("chat index write failed: {}", error.message);
+            let writer = store.clone();
+            match tokio::task::spawn_blocking(move || writer.write_index()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("chat index write failed: {}", error.message),
+                Err(error) => log::warn!("chat index writer task failed: {error}"),
             }
         });
     }
@@ -891,17 +1010,7 @@ impl ChatStore {
         let chats = self.list();
         // One listing of the chat folder gives every file's size and modification time; on Windows it opens no file,
         // where checking each file by opening it costs about a tenth of a millisecond with real-time protection on.
-        let files: HashMap<String, (u64, Option<SystemTime>)> = std::fs::read_dir(&self.dir)
-            .map(|dir| {
-                dir.flatten()
-                    .filter_map(|entry| {
-                        let id = entry.file_name().into_string().ok()?.strip_suffix(".jsonl")?.to_owned();
-                        let metadata = entry.metadata().ok()?;
-                        Some((id, (metadata.len(), metadata.modified().ok())))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let files = self.list_chat_files();
         let mut cache = self.searched.lock().unwrap();
         let listed: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
         let gone: Vec<String> = cache.chats.keys().filter(|id| !listed.contains(id.as_str())).cloned().collect();
@@ -1001,7 +1110,7 @@ impl ChatStore {
 }
 
 /// About 90 characters of `text` around the first place `word` (lower case) is, on one line.
-fn snippet(text: &str, word: &str) -> String {
+pub(super) fn snippet(text: &str, word: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let lower: Vec<char> = text.to_lowercase().chars().collect();
     let target: Vec<char> = word.chars().collect();
@@ -1278,5 +1387,54 @@ mod tests {
         assert_eq!(kept(&store).len(), 1);
         assert!(store.searched.lock().unwrap().releasing);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mark_read_avoids_jsonl_churn_and_external_read_review_skips_non_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::load(dir.path().to_owned()).unwrap();
+        let ext = ExternalBackendRef { kind: "codex".into(), binary: None, args: Vec::new(), label: None };
+        let chat = store.create(NewChat { cwd: "/w".into(), external_backend: Some(ext), ..NewChat::default() }).unwrap();
+        let user: TranscriptEntry = serde_json::from_value(json!({ "kind": "user", "id": "u1", "ts": 1, "text": "hello" })).unwrap();
+        let patch: TranscriptEntry = serde_json::from_value(json!({
+            "kind": "toolResult", "id": "t1", "ts": 2, "toolCallId": "c1", "toolName": "apply_patch",
+            "content": [{ "type": "text", "text": "huge output" }],
+            "details": { "files": [{ "changeId": "c1#0", "path": "a.rs", "operation": "update" }] },
+            "isError": false
+        }))
+        .unwrap();
+        store.append(&chat.id, &[user, patch]).await.unwrap();
+
+        let len_before = std::fs::metadata(store.path(&chat.id)).unwrap().len();
+        let next_read = chat.updated_at + 10_000.0;
+        let updated = store.mark_read(&chat.id, next_read).unwrap();
+        assert_eq!(updated.read_at, Some(next_read));
+        assert_eq!(std::fs::metadata(store.path(&chat.id)).unwrap().len(), len_before, "mark_read must not append jsonl meta lines");
+        // Reading the chat from disk merges the newer in-memory read_at.
+        let loaded = store.read(&chat.id).await.unwrap();
+        assert_eq!(loaded.chat.read_at, Some(next_read));
+
+        // Idle external chat read_review uses Review mode (skips user messages and strips toolResult content).
+        let review = store.read_review(&chat.id).await.unwrap();
+        assert_eq!(review.entries.len(), 1);
+        match &review.entries[0] {
+            TranscriptEntry::ToolResult { tool_name, content, .. } => {
+                assert_eq!(tool_name, "apply_patch");
+                assert!(content.is_empty());
+            }
+            other => panic!("unexpected review entry: {other:?}"),
+        }
+
+        // Typed serialization puts `"type"` first; fast-path reader accepts both `"type"`-first and `BTreeMap` `"type"`-last lines.
+        let disk = std::fs::read_to_string(store.path(&chat.id)).unwrap();
+        assert!(disk.lines().any(|l| l.starts_with("{\"type\":\"entry\",")));
+        let btree_line = r#"{"entry":{"id":"u2","kind":"user","text":"from-4x","ts":3},"type":"entry"}"#;
+        assert!(is_fast_entry_candidate(btree_line));
+        let parsed: EntryLineFast = serde_json::from_str(btree_line).unwrap();
+        assert_eq!(parsed.record_type, "entry");
+        assert_eq!(parsed.entry.id(), "u2");
+        store.append_lines(&chat.id, &format!("{btree_line}\n")).unwrap();
+        let full = store.read(&chat.id).await.unwrap();
+        assert_eq!(full.entries.last().unwrap().id(), "u2");
     }
 }

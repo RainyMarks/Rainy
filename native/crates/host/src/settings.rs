@@ -125,6 +125,12 @@ impl From<ModelSetup> for StoredModel {
 /// The model a chat or future chats use; the page reads the same type.
 pub use rainy_protocol::models::ModelSelection;
 
+/// Default per-call MCP timeout in seconds when `callTimeoutSec` is omitted.
+pub const DEFAULT_MCP_CALL_TIMEOUT_SEC: u64 = 120;
+/// Bounds accepted for per-server MCP `callTimeoutSec`.
+pub const MIN_MCP_CALL_TIMEOUT_SEC: u64 = 5;
+pub const MAX_MCP_CALL_TIMEOUT_SEC: u64 = 1800;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(default)]
@@ -149,6 +155,9 @@ pub struct McpServerConfig {
     /// Tools turned off in Settings; a tool the server adds later is on.
     #[serde(default, rename = "disabledTools", skip_serializing_if = "Vec::is_empty")]
     pub disabled_tools: Vec<String>,
+    /// Optional per-call timeout in seconds (`5..=1800`); omitted uses [`DEFAULT_MCP_CALL_TIMEOUT_SEC`].
+    #[serde(default, rename = "callTimeoutSec", skip_serializing_if = "Option::is_none")]
+    pub call_timeout_sec: Option<u64>,
 }
 
 impl McpServerConfig {
@@ -158,9 +167,9 @@ impl McpServerConfig {
         (self.tools.is_empty() || listed(&self.tools)) && !listed(&self.disabled_tools)
     }
 
-    /// Whether a connection made for `other` serves this config too: the tool switches never need a reconnect.
+    /// Whether a connection made for `other` serves this config too: tool switches and call timeout never need a reconnect.
     pub fn same_connection(&self, other: &Self) -> bool {
-        let bare = |config: &Self| Self { tools: Vec::new(), disabled_tools: Vec::new(), ..config.clone() };
+        let bare = |config: &Self| Self { tools: Vec::new(), disabled_tools: Vec::new(), call_timeout_sec: None, ..config.clone() };
         bare(self) == bare(other)
     }
 }
@@ -290,8 +299,28 @@ fn one_of(value: &Value, allowed: &[&str]) -> bool {
     value.as_str().is_some_and(|text| allowed.contains(&text))
 }
 
+fn int_value_between(value: &Value, min: i64, max: i64) -> Option<i64> {
+    let number = value.as_i64().or_else(|| {
+        let float = value.as_f64()?;
+        (float.is_finite() && float.fract() == 0.0 && float >= min as f64 && float <= max as f64).then_some(float as i64)
+    })?;
+    (min..=max).contains(&number).then_some(number)
+}
+
 fn int_between(value: &Value, min: i64, max: i64) -> bool {
-    value.as_i64().is_some_and(|number| (min..=max).contains(&number)) && value.as_f64().is_some_and(|number| number.fract() == 0.0)
+    int_value_between(value, min, max).is_some()
+}
+
+/// Retain accepted UI preferences and normalize integral float font sizes (from older clients/files) to integers.
+fn normalize_ui_prefs(ui: &mut Map<String, Value>) {
+    ui.retain(|key, value| valid_pref(key, value));
+    for (key, min, max) in [("uiFontSize", 11, 20), ("codeFontSize", 10, 24)] {
+        if let Some(value) = ui.get_mut(key)
+            && let Some(number) = int_value_between(value, min, max)
+        {
+            *value = Value::from(number);
+        }
+    }
 }
 
 /// Font families as Settings accepts them: up to four names of letters, digits and a few marks, optionally quoted.
@@ -336,7 +365,8 @@ pub fn valid_pref(key: &str, value: &Value) -> bool {
     match key {
         "locale" => one_of(value, &["zh", "en"]),
         "theme" => one_of(value, &["system", "light", "dark"]),
-        "uiFontSize" | "codeFontSize" => int_between(value, 12, 17),
+        "uiFontSize" => int_between(value, 11, 20),
+        "codeFontSize" => int_between(value, 10, 24),
         "busyEnter" => one_of(value, &["queue", "steer"]),
         "stepDetail" => one_of(value, &["compact", "standard", "detailed"]),
         "colorScheme" => one_of(value, &SCHEMES),
@@ -394,6 +424,9 @@ pub fn check_server(server: &McpServerConfig) -> HostResult<()> {
     }
     if !headers {
         return Err(HostError::invalid(l("MCP 请求头需要有效且互不相同的名称和值。", "MCP request headers need valid, distinct names and values.")));
+    }
+    if server.call_timeout_sec.is_some_and(|secs| !(MIN_MCP_CALL_TIMEOUT_SEC..=MAX_MCP_CALL_TIMEOUT_SEC).contains(&secs)) {
+        return Err(HostError::invalid(l("MCP 调用超时需在 5–1800 秒之间。", "MCP call timeout must be between 5 and 1800 seconds.")));
     }
     Ok(())
 }
@@ -457,7 +490,7 @@ fn parse_file(raw: Value) -> io::Result<SettingsData> {
     data.models.iter_mut().for_each(|model| {
         model.fix_endpoint();
     });
-    data.ui.retain(|key, value| valid_pref(key, value));
+    normalize_ui_prefs(&mut data.ui);
     check_data(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {}", error.message)))?;
     Ok(data)
 }
@@ -510,7 +543,7 @@ fn salvage(raw: Option<Value>) -> SettingsData {
             .collect(),
         ..SettingsData::default()
     };
-    data.ui.retain(|key, value| valid_pref(key, value));
+    normalize_ui_prefs(&mut data.ui);
     if check_data(&data).is_err() { SettingsData::default() } else { data }
 }
 
@@ -628,7 +661,7 @@ impl Settings {
         let mut inner = self.inner.lock().unwrap();
         let mut next = inner.data.clone();
         change(&mut next)?;
-        next.ui.retain(|key, value| valid_pref(key, value));
+        normalize_ui_prefs(&mut next.ui);
         check_data(&next)?;
         write_json(&self.file, &next)?;
         inner.data = next;
@@ -839,10 +872,15 @@ mod tests {
 
     #[test]
     fn tool_switches_keep_an_mcp_connection() {
-        let server = McpServerConfig { name: "files".into(), enabled: true, transport: "stdio".into(), command: Some("npx".into()), args: None, env: None, url: None, headers: None, tools: Vec::new(), disabled_tools: Vec::new() };
-        let switched = McpServerConfig { disabled_tools: vec!["write_file".into()], ..server.clone() };
+        let server = McpServerConfig { name: "files".into(), enabled: true, transport: "stdio".into(), command: Some("npx".into()), args: None, env: None, url: None, headers: None, tools: Vec::new(), disabled_tools: Vec::new(), call_timeout_sec: None };
+        let switched = McpServerConfig { disabled_tools: vec!["write_file".into()], call_timeout_sec: Some(300), ..server.clone() };
         assert!(server.same_connection(&switched));
         assert!(!server.same_connection(&McpServerConfig { command: Some("uvx".into()), ..server.clone() }));
+        assert!(check_server(&switched).is_ok());
+        assert!(check_server(&McpServerConfig { call_timeout_sec: Some(5), ..server.clone() }).is_ok());
+        assert!(check_server(&McpServerConfig { call_timeout_sec: Some(1800), ..server.clone() }).is_ok());
+        assert!(check_server(&McpServerConfig { call_timeout_sec: Some(4), ..server.clone() }).is_err());
+        assert!(check_server(&McpServerConfig { call_timeout_sec: Some(1801), ..server.clone() }).is_err());
     }
 
     #[test]
@@ -914,6 +952,49 @@ mod tests {
     }
 
     #[test]
+    fn validates_and_normalizes_font_size_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::load(dir.path(), None).unwrap();
+
+        // Integral JSON floats (from older clients/files) are accepted and normalized to integers.
+        let prefs = settings.set_prefs(Map::from_iter([("uiFontSize".to_owned(), json!(15.0)), ("codeFontSize".to_owned(), json!(18.0))])).unwrap();
+        assert_eq!(prefs["uiFontSize"].as_i64(), Some(15));
+        assert_eq!(prefs["codeFontSize"].as_i64(), Some(18));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["ui"]["uiFontSize"].as_i64(), Some(15));
+        assert_eq!(saved["ui"]["codeFontSize"].as_i64(), Some(18));
+
+        // Full UI (11..=20) and code (10..=24) ranges are accepted.
+        for size in [11, 20] {
+            let prefs = settings.set_prefs(Map::from_iter([("uiFontSize".to_owned(), json!(size))])).unwrap();
+            assert_eq!(prefs["uiFontSize"].as_i64(), Some(size));
+        }
+        for size in [10, 24] {
+            let prefs = settings.set_prefs(Map::from_iter([("codeFontSize".to_owned(), json!(size))])).unwrap();
+            assert_eq!(prefs["codeFontSize"].as_i64(), Some(size));
+        }
+
+        // Fractional, non-numeric, and out-of-range values are rejected.
+        for bad in [json!(10), json!(21), json!(15.5), json!("14"), json!(true)] {
+            assert!(settings.set_prefs(Map::from_iter([("uiFontSize".to_owned(), bad.clone())])).is_err(), "uiFontSize={bad}");
+        }
+        for bad in [json!(9), json!(25), json!(13.25), json!("13"), json!(null)] {
+            assert!(settings.set_prefs(Map::from_iter([("codeFontSize".to_owned(), bad.clone())])).is_err(), "codeFontSize={bad}");
+        }
+
+        // Persisted files normalize integral floats and drop out-of-range font sizes on load/salvage.
+        let parsed = parse_file(json!({ "version": 1, "ui": { "uiFontSize": 20.0, "codeFontSize": 10.0 } })).unwrap();
+        assert_eq!(parsed.ui["uiFontSize"].as_i64(), Some(20));
+        assert_eq!(parsed.ui["codeFontSize"].as_i64(), Some(10));
+        let dropped = parse_file(json!({ "version": 1, "ui": { "uiFontSize": 10, "codeFontSize": 25 } })).unwrap();
+        assert!(!dropped.ui.contains_key("uiFontSize"));
+        assert!(!dropped.ui.contains_key("codeFontSize"));
+        let salvaged = salvage(Some(json!({ "version": 1, "ui": { "uiFontSize": 11.0, "codeFontSize": 24.0 } })));
+        assert_eq!(salvaged.ui["uiFontSize"].as_i64(), Some(11));
+        assert_eq!(salvaged.ui["codeFontSize"].as_i64(), Some(24));
+    }
+
+    #[test]
     fn checks_fonts_like_the_page() {
         assert_eq!(font_families("'Microsoft YaHei', monospace"), Some(vec!["Microsoft YaHei".into(), "monospace".into()]));
         assert_eq!(font_families("霞鹜文楷"), Some(vec!["霞鹜文楷".into()]));
@@ -972,6 +1053,7 @@ mod tests {
                     label: None,
                     default_model: Some("gpt-5.3-codex".into()),
                     default_thinking: Some("high".into()),
+                    authorized: None,
                 });
                 Ok(())
             })
@@ -979,17 +1061,22 @@ mod tests {
         let reloaded = Settings::load(dir.path(), None).unwrap();
         assert_eq!(reloaded.get().external_agents.len(), 1);
         assert_eq!(reloaded.get().external_agents[0].kind, "codex");
-        // Salvage drops invalid custom ACP entries while preserving valid ones.
+        assert_eq!(reloaded.get().external_agents[0].authorized, None);
+        // Salvage drops invalid custom ACP entries while preserving valid ones (both legacy and authorized).
         let salvaged = salvage(Some(json!({
             "version": 1,
             "externalAgents": [
                 { "kind": "antigravity", "enabled": true, "args": ["acp"] },
+                { "kind": "codex", "enabled": true, "authorized": true },
                 { "kind": "BAD KIND!", "enabled": true },
                 { "kind": "custom-acp", "enabled": true }
             ]
         })));
-        assert_eq!(salvaged.external_agents.len(), 1);
+        assert_eq!(salvaged.external_agents.len(), 2);
         assert_eq!(salvaged.external_agents[0].kind, "antigravity");
+        assert_eq!(salvaged.external_agents[0].authorized, None);
+        assert_eq!(salvaged.external_agents[1].kind, "codex");
+        assert_eq!(salvaged.external_agents[1].authorized, Some(true));
     }
 
     #[test]

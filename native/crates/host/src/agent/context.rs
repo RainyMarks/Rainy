@@ -1,10 +1,10 @@
 //! The conversation a model sees, built from transcript entries (3.x `context.ts`): compactions and cleared tool
 //! outputs applied, entries the model never sees left out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use rainy_protocol::chat::{AssistantBlock, ResultContent, TranscriptEntry};
+use rainy_protocol::chat::{AssistantBlock, AssistantMessage, ResultContent, TranscriptEntry};
 use regex::Regex;
 
 use super::llm::{Message, Part, ToolResult, UserContent};
@@ -107,32 +107,121 @@ pub fn is_recall_mode(request: Option<&serde_json::Value>) -> bool {
     request.and_then(|request| request["mode"].as_str()) == Some("recall")
 }
 
-/// The conversation the model sees: a compaction replaces the items from its first through its last entry (which may
-/// include an earlier compaction) with its framed summary, and a cleared entry puts placeholders in place of the
-/// tool outputs it names.
+/// Whether a transcript entry produces a model-visible message (ignoring compactions, cleared markers, notices, turns,
+/// and failed/aborted replies).
+fn is_model_entry(entry: &TranscriptEntry) -> bool {
+    match entry {
+        TranscriptEntry::User { .. } | TranscriptEntry::Context { .. } | TranscriptEntry::ToolResult { .. } => true,
+        TranscriptEntry::Assistant { message, .. } => message.stop_reason != "error" && message.stop_reason != "aborted",
+        TranscriptEntry::Compaction { .. } | TranscriptEntry::Cleared { .. } | TranscriptEntry::Notice { .. } | TranscriptEntry::Turn { .. } => false,
+    }
+}
+
+/// Clone an assistant message while dropping `Thinking` blocks (reclaiming stale prior-turn reasoning tokens at
+/// cache-invalidation boundaries). Returns `None` if removing thinking leaves no model-visible blocks.
+fn assistant_without_thinking(message: &AssistantMessage) -> Option<Message> {
+    let content: Vec<AssistantBlock> = message.content.iter().filter(|block| !matches!(block, AssistantBlock::Thinking { .. })).cloned().collect();
+    if content.is_empty() {
+        return None;
+    }
+    Some(Message::Assistant(AssistantMessage {
+        content,
+        api: message.api.clone(),
+        provider: message.provider.clone(),
+        model: message.model.clone(),
+        usage: message.usage.clone(),
+        stop_reason: message.stop_reason.clone(),
+        error_message: message.error_message.clone(),
+        timestamp: message.timestamp,
+        rest: message.rest.clone(),
+    }))
+}
+
+/// The conversation the model sees: resolves effective compaction and cleared spans in a lightweight metadata pass
+/// first so compacted entries and cleared tool payloads are never cloned, then materializes only surviving items.
+/// At a cache-invalidation boundary (the latest applied `Compaction` or `Cleared`), stale `Thinking` blocks from
+/// completed turns strictly before that boundary's latest `User` message are stripped once and stay fixed thereafter,
+/// reclaiming prior-turn reasoning tokens with zero mid-run cache invalidations.
 pub fn build_context(entries: &[TranscriptEntry]) -> Vec<Item> {
-    let mut items: Vec<Item> = Vec::new();
+    // Pass 1: track surviving entry indices without cloning any payloads.
+    let mut slots: Vec<(usize, &str)> = Vec::new();
+    let mut active_tool_results: HashSet<&str> = HashSet::new();
+    let mut cleared: HashMap<&str, f64> = HashMap::new();
+    let mut latest_boundary: Option<usize> = None;
+
     for (index, entry) in entries.iter().enumerate() {
         match entry {
-            TranscriptEntry::Compaction { id, ts, first_id, last_id, summary, request, .. } => {
-                let first = items.iter().position(|item| item.entry_id == *first_id);
-                let last = items.iter().position(|item| item.entry_id == *last_id);
+            TranscriptEntry::Compaction { id, first_id, last_id, .. } => {
+                let first = slots.iter().position(|(_, sid)| *sid == first_id.as_str());
+                let last = slots.iter().position(|(_, sid)| *sid == last_id.as_str());
                 if let (Some(first), Some(last)) = (first, last)
                     && last >= first
                 {
-                    let recall = is_recall_mode(request.as_ref()).then(|| compaction_range(&entries[..index], first_id, last_id)).flatten();
-                    let message = Message::User { content: UserContent::Text(frame_summary(summary, recall)), timestamp: *ts };
-                    items.splice(first..=last, [Item { entry_id: id.clone(), number: index + 1, message }]);
+                    for (_, removed_id) in slots.splice(first..=last, [(index, id.as_str())]) {
+                        active_tool_results.remove(removed_id);
+                    }
+                    latest_boundary = Some(index);
                 }
             }
             TranscriptEntry::Cleared { ts, entry_ids, .. } => {
-                let cleared: HashSet<&str> = entry_ids.iter().map(String::as_str).collect();
-                for item in items.iter_mut().filter(|item| cleared.contains(item.entry_id.as_str())) {
-                    if let Message::ToolResult(result) = &mut item.message {
-                        result.content = vec![ResultContent::Text { text: cleared_output(item.number, &result.content) }];
-                        // Dated at the clearing, so a reply counted before it reads as stale (`llm::context_tokens`).
-                        result.timestamp = *ts;
+                let mut touched = false;
+                for eid in entry_ids {
+                    let id = eid.as_str();
+                    if active_tool_results.contains(id) && !cleared.contains_key(id) {
+                        touched = true;
                     }
+                    cleared.insert(id, *ts);
+                }
+                if touched {
+                    latest_boundary = Some(index);
+                }
+            }
+            TranscriptEntry::ToolResult { id, .. } => {
+                active_tool_results.insert(id.as_str());
+                slots.push((index, id.as_str()));
+            }
+            _ if is_model_entry(entry) => slots.push((index, entry.id())),
+            _ => {}
+        }
+    }
+
+    // Strip stale prior-turn Thinking blocks strictly before the latest user message at the most recent
+    // cache-invalidation boundary. The boundary index only advances on the next compaction/clearing, so the
+    // prefix remains byte-stable across subsequent turns and reloads.
+    let strip_thinking_before = latest_boundary.and_then(|boundary| {
+        entries[..boundary].iter().rposition(|entry| matches!(entry, TranscriptEntry::User { .. }))
+    });
+
+    // Pass 2: materialize only the surviving slots.
+    let mut items: Vec<Item> = Vec::with_capacity(slots.len());
+    for (index, _) in slots {
+        let entry = &entries[index];
+        match entry {
+            TranscriptEntry::Compaction { id, ts, first_id, last_id, summary, request, .. } => {
+                let recall = is_recall_mode(request.as_ref()).then(|| compaction_range(&entries[..index], first_id, last_id)).flatten();
+                let message = Message::User { content: UserContent::Text(frame_summary(summary, recall)), timestamp: *ts };
+                items.push(Item { entry_id: id.clone(), number: index + 1, message });
+            }
+            TranscriptEntry::ToolResult { id, tool_call_id, tool_name, content, is_error, details, .. } if cleared.contains_key(id.as_str()) => {
+                let cleared_ts = cleared[id.as_str()];
+                let placeholder = cleared_output(index + 1, content);
+                // Dated at the clearing, so a reply counted before it reads as stale (`llm::context_tokens`).
+                let message = Message::ToolResult(ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    content: vec![ResultContent::Text { text: placeholder }],
+                    is_error: *is_error,
+                    details: details.clone(),
+                    timestamp: cleared_ts,
+                });
+                items.push(Item { entry_id: id.clone(), number: index + 1, message });
+            }
+            TranscriptEntry::Assistant { id, message, .. }
+                if strip_thinking_before.is_some_and(|cutoff| index < cutoff)
+                    && message.content.iter().any(|block| matches!(block, AssistantBlock::Thinking { .. })) =>
+            {
+                if let Some(stripped) = assistant_without_thinking(message) {
+                    items.push(Item { entry_id: id.clone(), number: index + 1, message: stripped });
                 }
             }
             _ => {
@@ -151,6 +240,7 @@ pub fn cleared_ids(entries: &[TranscriptEntry]) -> HashSet<String> {
 }
 
 /// Whether the span `start..=end` can be cut out without separating a tool call from its result.
+#[cfg(test)]
 pub fn tool_pairs_balanced(items: &[Item], start: usize, end: usize) -> bool {
     let mut calls: HashSet<&str> = HashSet::new();
     for item in &items[start..=end] {
@@ -244,5 +334,56 @@ mod tests {
         let user = entry(json!({ "kind": "user", "id": "u1", "ts": 1, "text": raw }));
         let items = build_context(&[user]);
         assert!(matches!(&items[0].message, Message::User { content: UserContent::Text(text), .. } if text == &model_user_text(raw) && text == "compare @Old Chat with now"));
+    }
+
+    #[test]
+    fn strips_prior_turn_thinking_only_at_cache_invalidation_boundaries() {
+        let reply_with_thinking = |text: &str, think: &str| {
+            json!({
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": think, "thinkingSignature": "sig" },
+                    { "type": "text", "text": text }
+                ],
+                "api": "openai-responses", "provider": "p", "model": "m", "stopReason": "stop", "timestamp": 1, "usage": {}
+            })
+        };
+        let mut entries = vec![
+            entry(json!({ "kind": "user", "id": "u0", "ts": 1, "text": "old" })),
+            entry(json!({ "kind": "assistant", "id": "a0", "ts": 2, "message": reply_with_thinking("old reply", "old thought") })),
+            entry(json!({ "kind": "user", "id": "u1", "ts": 3, "text": "kept prior turn" })),
+            entry(json!({ "kind": "assistant", "id": "a1", "ts": 4, "message": reply_with_thinking("kept prior reply", "stale prior thought") })),
+            entry(json!({ "kind": "user", "id": "u2", "ts": 5, "text": "current turn" })),
+            entry(json!({ "kind": "assistant", "id": "a2", "ts": 6, "message": reply_with_thinking("active reply", "active thought") })),
+        ];
+        // Before any compaction/clearing, nothing is stripped (no mid-run cache busts).
+        let before = build_context(&entries);
+        let has_thinking = |items: &[Item], id: &str| {
+            items.iter().find(|item| item.entry_id == id).is_some_and(|item| {
+                matches!(&item.message, Message::Assistant(msg) if msg.content.iter().any(|b| matches!(b, AssistantBlock::Thinking { .. })))
+            })
+        };
+        assert!(has_thinking(&before, "a1"));
+        assert!(has_thinking(&before, "a2"));
+
+        // After compacting u0..a0, a1 (strictly before latest user u2 at compaction) loses thinking, while a2 keeps it.
+        entries.push(entry(json!({ "kind": "compaction", "id": "k1", "ts": 7, "firstId": "u0", "lastId": "a0", "summary": "idx", "tokensBefore": 100, "trigger": "auto", "request": { "mode": "recall" } })));
+        let after = build_context(&entries);
+        assert!(!has_thinking(&after, "a1"), "prior-turn thinking before compaction boundary should be stripped");
+        assert!(has_thinking(&after, "a2"), "current-turn thinking at compaction boundary must stay");
+
+        // Appending a new user turn AFTER k1 does NOT move the cutoff, preserving prompt cache stability for a2.
+        entries.push(entry(json!({ "kind": "user", "id": "u3", "ts": 8, "text": "next turn" })));
+        entries.push(entry(json!({ "kind": "assistant", "id": "a3", "ts": 9, "message": reply_with_thinking("next reply", "next thought") })));
+        let later = build_context(&entries);
+        assert!(!has_thinking(&later, "a1"));
+        assert!(has_thinking(&later, "a2"), "post-compaction boundary must stay stable across new turns");
+        assert!(has_thinking(&later, "a3"));
+
+        // A stale/no-op Cleared entry targeting nonexistent or already-compacted IDs must NOT shift the boundary.
+        entries.push(entry(json!({ "kind": "cleared", "id": "cl-noop", "ts": 10, "entryIds": ["a0", "missing"], "tokensBefore": 100, "tokensAfter": 100, "trigger": "auto" })));
+        let after_noop = build_context(&entries);
+        assert!(has_thinking(&after_noop, "a2"), "no-op Cleared must not shift thinking-strip boundary");
+        assert!(has_thinking(&after_noop, "a3"));
     }
 }

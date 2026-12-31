@@ -39,10 +39,10 @@ use crate::ui::ide::relations::RelationsView;
 use crate::ui::ide::search::SearchView;
 use crate::ui::ide::terminal_panel::{BottomTab, TerminalPanel};
 use crate::ui::ide::{
-    AttachFolder, CheckUpdates, CloseFile, CommandPalette, CompareWithSaved, DebugFile, ExportHtml, ExportPdf, FindInFiles, FindReferences, FocusEditor,
+    AttachFolder, CheckUpdates, CloseFile, CommandPalette, CompareWithSaved, DebugFile, ExportHtml, ExportPdf, FindInChat, FindInFiles, FindReferences, FocusEditor,
     FormatDocument, GitRefresh, GoToLine, MarkdownFocus, MarkdownSource, MarkdownTypewriter, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings,
     QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer, ZoomIn, ZoomOut, ZoomReset,
-    ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleFiles, ToggleTerminal,
+    ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleChatOutline, ToggleFiles, ToggleTerminal,
     choose_folder, editor_commands, quick_open, run_dialog,
 };
 use crate::ui::metrics::MetricsView;
@@ -956,6 +956,20 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SearchHistory, window, cx| this.search_chats(window, cx)))
+            .on_action(cx.listener(|this, _: &FindInChat, window, cx| {
+                if !this.agent() {
+                    this.agent_visible = true;
+                }
+                this.chat.update(cx, |chat, cx| chat.open_search(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleChatOutline, window, cx| {
+                if !this.agent() {
+                    this.agent_visible = true;
+                }
+                this.chat.update(cx, |chat, cx| chat.toggle_outline(window, cx));
+                cx.notify();
+            }))
             .on_action(|_: &AttachFolder, window, cx| crate::ui::ide::choose_folder_to_attach(window, cx))
             .on_action(cx.listener(|this, _: &GitRefresh, window, cx| this.git.update(cx, |git, cx| git.refresh(window, cx))))
             .on_action(cx.listener(|this, _: &CheckUpdates, _, cx| this.store.update(cx, |store, cx| store.check_updates(true, cx))))

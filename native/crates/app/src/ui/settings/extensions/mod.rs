@@ -47,6 +47,9 @@ pub struct McpServer {
     /// Tools turned off in the server's tool list; a tool the server adds later is on.
     #[serde(default, rename = "disabledTools", skip_serializing_if = "Vec::is_empty")]
     pub disabled_tools: Vec<String>,
+    /// Optional per-call timeout in seconds (`5..=1800`); omitted uses the Host default (120 s).
+    #[serde(default, rename = "callTimeoutSec", skip_serializing_if = "Option::is_none")]
+    pub call_timeout_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -355,7 +358,18 @@ mod tests {
             headers: None,
             tools: Vec::new(),
             disabled_tools: vec!["stale_tool".into(), "t2".into()],
+            call_timeout_sec: Some(300),
         };
+        let encoded = serde_json::to_value(&server).unwrap();
+        assert_eq!(encoded["callTimeoutSec"], 300);
+        assert_eq!(serde_json::from_value::<McpServer>(encoded).unwrap(), server);
+        assert_eq!(server_form::parse_call_timeout_sec(""), Ok(None));
+        assert_eq!(server_form::parse_call_timeout_sec(" 120 "), Ok(Some(120)));
+        assert_eq!(server_form::parse_call_timeout_sec("5"), Ok(Some(5)));
+        assert_eq!(server_form::parse_call_timeout_sec("1800"), Ok(Some(1800)));
+        assert!(server_form::parse_call_timeout_sec("4").is_err());
+        assert!(server_form::parse_call_timeout_sec("1801").is_err());
+        assert!(server_form::parse_call_timeout_sec("abc").is_err());
         let live = vec![
             McpTool { name: "t1".into(), description: String::new(), enabled: true },
             McpTool { name: "t2".into(), description: String::new(), enabled: false },

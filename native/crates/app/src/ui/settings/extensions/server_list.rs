@@ -173,6 +173,9 @@ impl ExtensionsPage {
                                 .text_sm()
                                 .child(server.name.clone())
                                 .child(Tag::secondary().outline().small().child(if server.transport == "stdio" { "stdio" } else { "HTTP" }))
+                                .when_some(server.call_timeout_sec, |this, secs| {
+                                    this.child(Tag::secondary().outline().small().child(format!("{secs}s")))
+                                })
                                 .child(tag.small().child(tr(cx, label))),
                         )
                         .child(div().text_xs().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).overflow_hidden().text_ellipsis().child(line))

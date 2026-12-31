@@ -115,6 +115,13 @@ impl ChatPane {
         self.composer.update(cx, |state, cx| state.set_value("", window, cx));
         self.suppress_typing_notify = false;
         self.composer_has_text = false;
+        if self.is_detached_tail(cx)
+            && let Some(id) = session.as_deref()
+        {
+            self.highlighted_entry = None;
+            self.pending_jump = None;
+            self.store.update(cx, |store, cx| store.reload_latest(id, cx));
+        }
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
         self.scrolled_up = false;

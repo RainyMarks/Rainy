@@ -245,6 +245,12 @@ if "--version" in sys.argv:
     print("agy 1.6.0-mock")
     sys.exit(0)
 
+if "--login" in sys.argv:
+    with open(os.path.join(os.getcwd(), "acp_mock_log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"login": True, "argv": sys.argv[1:]}) + "\n")
+    print("Signed in")
+    sys.exit(0)
+
 assert "acp" in sys.argv, f"expected acp subcommand, got {sys.argv}"
 
 def send(obj):
@@ -432,7 +438,11 @@ async fn mock_team(rpc: &mut RpcSession, dir: &Path) -> Vec<Value> {
         ("antigravity", "Neon", "gemini-3-pro", MOCK_ACP_PY),
     ] {
         let binary = write_mock_cli(dir, &format!("mock-{kind}"), script);
-        rpc.call("external.configure", json!({"config":{"kind":kind,"enabled":true,"binary":binary,"args":[],"defaultModel":model}})).await.unwrap();
+        let mut cfg = json!({"kind":kind,"enabled":true,"binary":binary,"args":[],"defaultModel":model});
+        if kind == "antigravity" {
+            cfg["authorized"] = json!(true);
+        }
+        rpc.call("external.configure", json!({"config":cfg})).await.unwrap();
         rpc.call("external.probe", json!({"kind":kind,"cwd":dir})).await.unwrap();
         members.push(json!({"name":name,"model":{"provider":format!("external:{kind}"),"model":model}}));
     }
@@ -932,7 +942,7 @@ async fn acp_antigravity_swarm_command_team_and_commands() {
     let mut rpc = RpcSession::new(ws);
     let work = tempfile::tempdir().expect("workdir");
     let mock_bin = write_mock_cli(work.path(), "mock-agy", MOCK_ACP_PY);
-    rpc.call("external.configure", json!({ "config": { "kind": "antigravity", "enabled": true, "binary": mock_bin.to_string_lossy(), "args": ["acp"] } }))
+    rpc.call("external.configure", json!({ "config": { "kind": "antigravity", "enabled": true, "authorized": true, "binary": mock_bin.to_string_lossy(), "args": ["acp"] } }))
         .await
         .expect("configure antigravity");
     let created = rpc
@@ -1034,7 +1044,7 @@ async fn acp_antigravity_probe_stream_permission_resume_and_abort() {
     let work = tempfile::tempdir().expect("workdir");
     let mock_bin = write_mock_cli(work.path(), "mock-agy", MOCK_ACP_PY);
 
-    // 1. Configure & probe mock Antigravity ACP binary.
+    // 1. Configure & explicitly authorize mock Antigravity ACP binary.
     rpc.call(
         "external.configure",
         json!({
@@ -1050,6 +1060,13 @@ async fn acp_antigravity_probe_stream_permission_resume_and_abort() {
     )
     .await
     .expect("configure antigravity");
+
+    let auth_res = rpc
+        .call("external.authorize", json!({ "kind": "antigravity", "cwd": work.path().to_string_lossy() }))
+        .await
+        .expect("authorize antigravity");
+    let agy_auth = auth_res["agents"].as_array().unwrap().iter().find(|a| a["kind"] == "antigravity").expect("agy row");
+    assert_eq!(agy_auth["authorized"], true);
 
     let probe_res = rpc
         .call("external.probe", json!({ "kind": "antigravity", "cwd": work.path().to_string_lossy() }))
@@ -1158,4 +1175,88 @@ async fn acp_antigravity_probe_stream_permission_resume_and_abort() {
     assert!(log.contains("\"session/set_model\""), "log={log}");
     assert!(log.contains("\"gemini-3-flash\""), "log={log}");
     assert!(log.contains("\"session/cancel\""), "log={log}");
+}
+
+#[tokio::test]
+async fn antigravity_requires_explicit_authorize_before_running_cli() {
+    let host = HostProcess::spawn();
+    let cookie = host.auth_cookie().await;
+    let ws = WsClient::connect(host.port, &cookie).await;
+    let mut rpc = RpcSession::new(ws);
+
+    let work = tempfile::tempdir().expect("workdir");
+    let mock_bin = write_mock_cli(work.path(), "mock-agy", MOCK_ACP_PY);
+    let log_path = work.path().join("acp_mock_log.jsonl");
+
+    // Configure Antigravity WITHOUT `authorized: true` (matches fresh installs and legacy settings.json).
+    rpc.call(
+        "external.configure",
+        json!({
+            "config": {
+                "kind": "antigravity",
+                "enabled": true,
+                "binary": mock_bin.to_string_lossy(),
+                "args": ["acp"]
+            }
+        }),
+    )
+    .await
+    .expect("configure antigravity");
+
+    // Startup discovery (`external.status`), `external.quota`, and `external.probe` must NEVER launch ACP or login.
+    let status = rpc.call("external.status", json!({})).await.expect("external.status");
+    let agy = status["agents"].as_array().unwrap().iter().find(|a| a["kind"] == "antigravity").expect("agy row");
+    assert_eq!(agy["installed"], true);
+    assert_eq!(agy["authRequired"], true);
+    assert_eq!(agy["authorized"], false);
+
+    let _ = rpc
+        .call("external.quota", json!({ "kind": "antigravity", "force": true, "cwd": work.path().to_string_lossy() }))
+        .await
+        .expect("external.quota");
+
+    let probed = rpc
+        .call("external.probe", json!({ "kind": "antigravity", "cwd": work.path().to_string_lossy() }))
+        .await
+        .expect("external.probe");
+    let agy_probed = probed["agents"].as_array().unwrap().iter().find(|a| a["kind"] == "antigravity").expect("agy row");
+    assert_eq!(agy_probed["version"], "agy 1.6.0-mock");
+    assert_eq!(agy_probed["authorized"], false);
+    assert!(agy_probed["models"].as_array().is_none_or(Vec::is_empty));
+    assert!(!log_path.exists(), "must not invoke agy acp or --login before explicit authorize");
+
+    // Sending a chat message while unauthorized fails cleanly without spawning `agy acp`.
+    let created = rpc
+        .call("sessions.create", json!({ "cwd": work.path().to_string_lossy(), "permission": "ask", "externalBackend": { "kind": "antigravity" } }))
+        .await
+        .expect("sessions.create");
+    let session_id = created["id"].as_str().unwrap().to_owned();
+    rpc.call("chat.send", json!({ "sessionId": session_id, "text": "hello" })).await.expect("chat.send");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let (event, data) = rpc.next_event(Duration::from_secs(5)).await;
+        if event == "session.state" && data["sessionId"] == session_id && data["status"] == "error" {
+            break;
+        }
+    }
+    assert!(!log_path.exists(), "unauthorized chat turn must not spawn agy acp");
+
+    // Explicit `external.authorize` runs `--login` once and unlocks model discovery.
+    let auth = rpc
+        .call("external.authorize", json!({ "kind": "antigravity", "cwd": work.path().to_string_lossy() }))
+        .await
+        .expect("external.authorize");
+    let agy_auth = auth["agents"].as_array().unwrap().iter().find(|a| a["kind"] == "antigravity").expect("agy row");
+    assert_eq!(agy_auth["authorized"], true);
+    assert_eq!(agy_auth["models"][0]["id"], "gemini-3-pro");
+    let log = std::fs::read_to_string(&log_path).expect("acp log after authorize");
+    assert!(log.contains("\"login\": true"), "log={log}");
+
+    // Revoking authorization clears `authorized` cleanly.
+    let revoked = rpc
+        .call("external.authorize", json!({ "kind": "antigravity", "revoke": true }))
+        .await
+        .expect("revoke");
+    let agy_rev = revoked["agents"].as_array().unwrap().iter().find(|a| a["kind"] == "antigravity").expect("agy row");
+    assert_eq!(agy_rev["authorized"], false);
 }

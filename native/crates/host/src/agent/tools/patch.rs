@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::encoding::{decode, encode, round_trips};
-use super::write::{MAX_SNAPSHOT_BYTES, diff_sides, editable};
+use super::write::{MAX_SNAPSHOT_BYTES, PreviewBudget, editable, write_compact_diff};
 use super::{Tool, ToolContext, ToolOutput, Updates, version_of};
 use crate::agent::llm::ToolSpec;
 
@@ -545,6 +545,7 @@ impl ApplyPatch {
         let context = &self.context;
         let mut summary = Vec::new();
         let mut files = Vec::new();
+        let mut preview_budget = PreviewBudget::default();
         for file in planned.iter().filter(|file| file.result != file.original) {
             match &file.result {
                 Some(bytes) => {
@@ -587,7 +588,7 @@ impl ApplyPatch {
             let mut entry = json!({ "changeId": change_id, "path": file.display, "operation": operation });
             let text = |bytes: &Option<Vec<u8>>| bytes.as_deref().map(|bytes| decode(bytes).map_or_else(|| String::from_utf8_lossy(bytes).into_owned(), |decoded| decoded.text).replace("\r\n", "\n"));
             let (before, after) = (text(&file.original), text(&file.result));
-            diff_sides(&mut entry, before.as_deref(), after.as_deref().unwrap_or_default());
+            write_compact_diff(&mut entry, before.as_deref(), after.as_deref().unwrap_or_default(), &mut preview_budget);
             if let Some(from) = &file.moved_from {
                 entry["movedFrom"] = json!(from);
             }

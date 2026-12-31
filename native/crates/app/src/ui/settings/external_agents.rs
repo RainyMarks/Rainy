@@ -42,6 +42,7 @@ pub struct ExternalAgentsCard {
     custom_args: Entity<InputState>,
     probing: bool,
     saving: bool,
+    authorizing: Option<String>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -194,6 +195,7 @@ impl ExternalAgentsCard {
             custom_args,
             probing: false,
             saving: false,
+            authorizing: None,
             error: None,
             _subscriptions: subscriptions,
         };
@@ -201,11 +203,52 @@ impl ExternalAgentsCard {
         card
     }
 
-    /// Ask the Host to read the usage limits of every installed agent that has them again.
+    /// Ask the Host to read the usage limits of every installed and authorized agent that has them again.
     fn refresh_quotas(&self, force: bool, cx: &mut Context<Self>) {
-        for agent in self.agents.iter().filter(|agent| agent.enabled && agent.installed) {
+        for agent in self.agents.iter().filter(|agent| agent.enabled && agent.installed && !agent.needs_authorization()) {
             crate::ui::quota::refresh(&self.store, &agent.kind, force, cx);
         }
+    }
+
+    fn authorize(&mut self, kind: String, label: String, revoke: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !revoke && (self.authorizing.as_deref() == Some(kind.as_str()) || self.agents.iter().any(|a| a.kind == kind && a.authorizing)) {
+            return;
+        }
+        if !revoke {
+            self.authorizing = Some(kind.clone());
+        }
+        self.error = None;
+        cx.notify();
+        let kind_done = kind.clone();
+        let call = self.store.read(cx).call("external.authorize", json!({ "kind": kind, "revoke": revoke }));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = call.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.authorizing.as_deref() == Some(kind_done.as_str()) {
+                    this.authorizing = None;
+                }
+                match result.map(serde_json::from_value::<ExternalStatusResponse>) {
+                    Ok(Ok(resp)) => {
+                        this.error = None;
+                        this.apply_agents(resp.agents, None, window, cx);
+                        let msg = if revoke {
+                            trf(cx, "external.revokedToast", &[("name", &label)])
+                        } else {
+                            trf(cx, "external.authorizedToast", &[("name", &label)])
+                        };
+                        window.push_notification(Notification::success(msg), cx);
+                        if !revoke {
+                            crate::ui::quota::refresh(&this.store, &kind_done, true, cx);
+                        }
+                    }
+                    Ok(Err(err)) => this.error = Some(err.to_string().into()),
+                    Err(err) if err.code == "aborted" => this.error = None,
+                    Err(err) => this.error = Some(crate::ui::error_text(cx, &err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_agents(&mut self, agents: Vec<ExternalAgentStatus>, force_sync_kind: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -373,6 +416,7 @@ impl ExternalAgentsCard {
             label: Some(agent.label.clone()),
             default_model: agent.default_model.clone(),
             default_thinking: agent.default_thinking.clone(),
+            authorized: agent.auth_required.then_some(agent.authorized),
         };
         self.configure(config, false, true, true, agent.label, window, cx);
     }
@@ -396,6 +440,7 @@ impl ExternalAgentsCard {
             label: Some(label.clone()),
             default_model: None,
             default_thinking: None,
+            authorized: None,
         };
         self.custom_name.update(cx, |input, cx| input.set_value("", window, cx));
         self.custom_binary.update(cx, |input, cx| input.set_value("", window, cx));
@@ -447,25 +492,36 @@ impl ExternalAgentsCard {
         if expanded {
             self.ensure_draft(agent, window, cx);
         }
+        let needs_auth = agent.needs_authorization();
+        let is_authorizing = agent.authorizing || self.authorizing.as_deref() == Some(agent.kind.as_str());
         let dot_color = if !agent.enabled {
             theme.muted_foreground.opacity(0.45)
-        } else if agent.installed {
-            theme.success
-        } else {
+        } else if !agent.installed || needs_auth {
             theme.warning
+        } else {
+            theme.success
         };
         let status_text: SharedString = if !agent.enabled {
             tr(cx, "external.disabled")
-        } else if agent.installed {
+        } else if !agent.installed {
+            tr(cx, "external.notInstalled")
+        } else if is_authorizing {
+            tr(cx, "external.authorizing")
+        } else if needs_auth {
+            tr(cx, "external.notAuthorized")
+        } else if agent.auth_required && agent.authorized {
+            match &agent.version {
+                Some(ver) if !ver.trim().is_empty() => format!("{} · {}", tr(cx, "external.authorized"), trf(cx, "external.version", &[("version", ver)])).into(),
+                _ => tr(cx, "external.authorized"),
+            }
+        } else {
             match &agent.version {
                 Some(ver) if !ver.trim().is_empty() => trf(cx, "external.version", &[("version", ver)]),
                 _ => tr(cx, "external.ready"),
             }
-        } else {
-            tr(cx, "external.notInstalled")
         };
         let mut meta_parts: Vec<String> = vec![status_text.to_string()];
-        if agent.installed && !agent.models.is_empty() {
+        if agent.installed && !needs_auth && !agent.models.is_empty() {
             meta_parts.push(trf(cx, "external.modelsCount", &[("count", &agent.models.len())]).to_string());
         }
         if let Some(path) = agent.binary_path.as_deref().filter(|s| !s.is_empty()) {
@@ -474,6 +530,12 @@ impl ExternalAgentsCard {
         let toggle_agent = agent.clone();
         let save_agent = agent.clone();
         let remove_agent = agent.clone();
+        let auth_kind = agent.kind.clone();
+        let auth_label = agent.label.clone();
+        let cancel_kind = agent.kind.clone();
+        let cancel_label = agent.label.clone();
+        let revoke_kind = agent.kind.clone();
+        let revoke_label = agent.label.clone();
         let toggle_key = key.clone();
         let is_custom = is_custom_kind(&agent.kind);
         let (def_install, def_login) = default_hints(&agent.kind, linux);
@@ -510,6 +572,42 @@ impl ExternalAgentsCard {
                                     .child(meta_parts.join(" · ")),
                             ),
                     )
+                    .when(agent.installed && agent.enabled && needs_auth, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("ext-auth-{index}")))
+                                .primary()
+                                .xsmall()
+                                .label(tr(cx, if is_authorizing { "external.authorizing" } else { "external.authorize" }))
+                                .loading(is_authorizing)
+                                .disabled(is_authorizing || self.probing || self.saving)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.authorize(auth_kind.clone(), auth_label.clone(), false, window, cx);
+                                })),
+                        )
+                        .when(is_authorizing, |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("ext-auth-cancel-{index}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(tr(cx, "external.cancelAuth"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.authorize(cancel_kind.clone(), cancel_label.clone(), true, window, cx);
+                                    })),
+                            )
+                        })
+                    })
+                    .when(agent.installed && agent.auth_required && agent.authorized, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("ext-auth-revoke-{index}")))
+                                .ghost()
+                                .xsmall()
+                                .label(tr(cx, "external.revokeAuth"))
+                                .disabled(self.probing || self.saving || is_authorizing)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.authorize(revoke_kind.clone(), revoke_label.clone(), true, window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Switch::new(SharedString::from(format!("ext-enable-{index}")))
                             .checked(agent.enabled)
@@ -523,6 +621,7 @@ impl ExternalAgentsCard {
                                     label: Some(toggle_agent.label.clone()),
                                     default_model: toggle_agent.default_model.clone(),
                                     default_thinking: toggle_agent.default_thinking.clone(),
+                                    authorized: toggle_agent.auth_required.then_some(toggle_agent.authorized),
                                 };
                                 this.configure(cfg, false, false, false, toggle_agent.label.clone(), window, cx);
                             })),
@@ -557,6 +656,7 @@ impl ExternalAgentsCard {
                                         label: Some(remove_agent.label.clone()),
                                         default_model: None,
                                         default_thinking: None,
+                                        authorized: None,
                                     };
                                     this.configure(cfg, true, false, false, remove_agent.label.clone(), window, cx);
                                 })),
@@ -564,12 +664,15 @@ impl ExternalAgentsCard {
                     }),
             );
 
+        if agent.installed && agent.enabled && needs_auth {
+            container = container.child(div().text_xs().text_color(theme.muted_foreground).child(tr(cx, "external.authHint")));
+        }
         if let Some(err) = agent.error.as_deref().filter(|s| !s.is_empty()) {
             // Why an agent was not found reads as a note; a found one that failed is an error.
             let color = if agent.installed { theme.danger } else { theme.muted_foreground };
             container = container.child(div().text_xs().text_color(color).child(err.to_owned()));
         }
-        if agent.enabled {
+        if agent.enabled && !needs_auth {
             let locale = self.store.read(cx).locale();
             if let Some(quota) = crate::ui::quota::section(agent, None, locale, cx) {
                 container = container.child(div().max_w(px(420.)).child(quota));
@@ -784,6 +887,9 @@ mod tests {
             error: None,
             commands: Vec::new(),
             quota: None,
+            auth_required: kind == "antigravity",
+            authorized: kind != "antigravity",
+            authorizing: false,
         };
         let existing = vec![make("codex"), make("antigravity"), make("my-acp")];
         assert_eq!(make_custom_kind("My ACP", "my-acp", &existing), "my-acp-2");

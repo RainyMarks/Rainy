@@ -144,6 +144,8 @@ pub struct TextViewState {
     pub(super) parsed_content: ParsedContent,
     pub(super) stream_fade: StreamFadeTracker,
     fade_tick: Option<Task<()>>,
+    /// One-shot trailing refresh timer when a large streaming code block reused its cached prefix highlights.
+    highlight_tick: Option<Task<()>>,
     /// Content format (markdown / html), used for bounded synchronous parsing
     /// of small full-replace updates.
     format: TextViewFormat,
@@ -244,6 +246,7 @@ impl TextViewState {
             parsed_content: Default::default(),
             stream_fade: StreamFadeTracker::default(),
             fade_tick: None,
+            highlight_tick: None,
             format,
             parsed_error: None,
             text: text.to_string(),
@@ -522,6 +525,7 @@ impl TextViewState {
         self.revision += 1;
         if !append {
             self.full_update_revision = self.revision;
+            self.highlight_tick = None;
             self.selection_revision = self.selection_revision.wrapping_add(1);
             // Old native layouts must not project a still-active gesture back
             // into replaced content, including while a large parse is pending.
@@ -607,6 +611,12 @@ impl TextViewState {
         match parsed_update.result {
             Ok(content) => {
                 let append = parsed_update.selection_compatible && !parsed_update.full_parse;
+                if append {
+                    inherit_code_block_highlights(
+                        &self.parsed_content.document.blocks,
+                        &content.document.blocks,
+                    );
+                }
                 if append && self.full_update_revision <= self.committed_revision {
                     self.splice_appended_blocks(&content.document);
                 }
@@ -1181,6 +1191,24 @@ impl Render for TextViewState {
         if let Some(block_ix) = reveal_block {
             self.list_state.scroll_to_reveal_item(block_ix);
         }
+        if self.highlight_tick.is_none()
+            && let Some(highlighter) = &self.code_block_highlighter
+            && let Some(delay) = pending_code_block_highlight_delay(
+                &self.parsed_content.document.blocks,
+                highlighter,
+                Instant::now(),
+            )
+        {
+            self.highlight_tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(delay + Duration::from_millis(5))
+                    .await;
+                _ = this.update(cx, |state, cx| {
+                    state.highlight_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
         content
     }
 }
@@ -1328,17 +1356,19 @@ fn parse_content(
         .flatten();
 
     let mut source = String::new();
-    if let Some(span) = last_span {
-        Arc::make_mut(&mut content.document.blocks).pop();
+    let popped_last = if let Some(span) = last_span {
+        let popped = Arc::make_mut(&mut content.document.blocks).pop();
         node_cx.offset = span.start;
         source.push_str(&content.document.source[span.start..]);
         source.push_str(&options.pending_text);
+        popped
     } else {
         if options.append {
             node_cx.offset = content.document.source.len();
         }
         source.push_str(&options.pending_text);
-    }
+        None
+    };
 
     let new_document = match format {
         TextViewFormat::Markdown => format::markdown::parse(&source, &mut node_cx),
@@ -1346,6 +1376,11 @@ fn parse_content(
     }?;
 
     if options.append {
+        if let (Some(node::BlockNode::CodeBlock(prev)), Some(node::BlockNode::CodeBlock(next))) =
+            (popped_last.as_ref(), new_document.blocks.first())
+        {
+            next.inherit_highlights_from(prev);
+        }
         content.document.source =
             format!("{}{}", content.document.source, options.pending_text).into();
         Arc::make_mut(&mut content.document.blocks)
@@ -1355,6 +1390,31 @@ fn parse_content(
     }
 
     Ok(content)
+}
+
+fn inherit_code_block_highlights(old_blocks: &[node::BlockNode], new_blocks: &[node::BlockNode]) {
+    let Some(last_ix) = old_blocks.len().checked_sub(1) else {
+        return;
+    };
+    if let (Some(node::BlockNode::CodeBlock(prev)), Some(node::BlockNode::CodeBlock(next))) =
+        (old_blocks.get(last_ix), new_blocks.get(last_ix))
+    {
+        next.inherit_highlights_from(prev);
+    }
+}
+
+fn pending_code_block_highlight_delay(
+    blocks: &[node::BlockNode],
+    highlighter: &Arc<CodeBlockHighlighterFn>,
+    now: Instant,
+) -> Option<Duration> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            node::BlockNode::CodeBlock(cb) => cb.take_pending_highlight_delay(highlighter, now),
+            _ => None,
+        })
+        .min()
 }
 
 #[cfg(test)]
@@ -3683,5 +3743,50 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn pending_code_block_highlight_scans_all_blocks_and_never_rearms_offscreen() {
+        let highlighter: Arc<CodeBlockHighlighterFn> = Arc::new(|block| {
+            let len = block.code().len();
+            if len == 0 { Vec::new() } else { vec![(0..len.min(8), gpui::HighlightStyle::default())] }
+        });
+        let base = "let x = 1;\n".repeat(250);
+        let first = node::CodeBlock::new(
+            base.clone().into(),
+            Some("rust".into()),
+            Some(Span { start: 0, end: base.len() }),
+        );
+        first.highlighted_styles(&highlighter);
+        let extended = format!("{base}let y = 2;\n");
+        let second = node::CodeBlock::new(
+            extended.clone().into(),
+            Some("rust".into()),
+            Some(Span { start: 0, end: extended.len() }),
+        );
+        second.inherit_highlights_from(&first);
+
+        // Place 5 trailing blocks after the code block (previously missed by `.take(3)`).
+        let blocks = vec![
+            BlockNode::CodeBlock(second),
+            BlockNode::HorizontalRule { span: None },
+            BlockNode::HorizontalRule { span: None },
+            BlockNode::HorizontalRule { span: None },
+            BlockNode::HorizontalRule { span: None },
+            BlockNode::HorizontalRule { span: None },
+        ];
+        assert!(
+            pending_code_block_highlight_delay(&blocks, &highlighter, Instant::now()).is_some(),
+            "throttled code block followed by >3 blocks must still schedule trailing highlight"
+        );
+        // Second call without an intervening throttled render must return None (no off-screen loop).
+        assert!(
+            pending_code_block_highlight_delay(
+                &blocks,
+                &highlighter,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .is_none()
+        );
     }
 }

@@ -3,7 +3,120 @@
 //! Reads the current user's proxy settings (manual proxy, bypass list including `<local>`, automatic detection and PAC
 //! scripts) through WinHTTP. Nothing here ever changes a setting.
 
+use std::fmt;
+
 use crate::text::wildcard_match;
+
+/// A validated HTTP(S) proxy ready for WinHTTP (`host:port` without scheme or embedded credentials).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedProxy {
+    pub server: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for ParsedProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedProxy")
+            .field("server", &self.server)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Mask any password embedded in a proxy URL before formatting or logging.
+pub fn redact_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_scheme = trimmed.find("://").is_some_and(|at| trimmed[..at].chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)));
+    let candidate = if has_scheme { trimmed.to_owned() } else { format!("http://{trimmed}") };
+    if let Ok(mut parsed) = url::Url::parse(&candidate) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+            let rendered = parsed.as_str().trim_end_matches('/').replace("%2A%2A%2A", "***");
+            return if has_scheme {
+                rendered
+            } else {
+                rendered.strip_prefix("http://").unwrap_or(&rendered).to_owned()
+            };
+        }
+        return trimmed.to_owned();
+    }
+    if trimmed.contains('@') { "<redacted>".to_owned() } else { trimmed.to_owned() }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = ((bytes[index + 1] as char).to_digit(16), (bytes[index + 2] as char).to_digit(16))
+        {
+            out.push(((hi << 4) | lo) as u8);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a user- or environment-supplied HTTP(S) proxy (`host:port` or `http(s)://[user:pass@]host[:port]`).
+/// Rejects SOCKS and non-HTTP schemes, empty hosts, invalid ports, and control characters.
+pub fn parse_proxy(text: &str) -> Option<ParsedProxy> {
+    let value = text.trim();
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let has_scheme = value.find("://").is_some_and(|at| value[..at].chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)));
+    let candidate = if has_scheme { value.to_owned() } else { format!("http://{value}") };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    let port = parsed.port_or_known_default().filter(|port| *port > 0)?;
+    let username = (!parsed.username().is_empty()).then(|| percent_decode(parsed.username()));
+    let password = parsed.password().map(percent_decode);
+    Some(ParsedProxy { server: format!("{host}:{port}"), username, password })
+}
+
+fn no_proxy_covers(entry: &str, host: &str) -> bool {
+    let lower = entry.to_ascii_lowercase();
+    let name = lower.trim_start_matches('*').trim_start_matches('.');
+    let name = name.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map_or(name, |(name, _)| name);
+    entry == "*" || host == name || host.ends_with(&format!(".{name}"))
+}
+
+fn environment_proxy_from(url: &str, https: Option<&str>, http: Option<&str>, no_proxy: Option<&str>) -> Option<ParsedProxy> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if let Some(list) = no_proxy
+        && list.split([' ', ',', '\t']).filter(|entry| !entry.is_empty()).any(|entry| no_proxy_covers(entry, &host))
+    {
+        return None;
+    }
+    let chosen = if parsed.scheme().eq_ignore_ascii_case("https") { https.or(http) } else { http.or(https) };
+    chosen.and_then(parse_proxy)
+}
+
+/// The proxy configured by `HTTPS_PROXY`/`HTTP_PROXY` for `url`, honoring `NO_PROXY` (aligned with `host/src/network.rs`).
+pub fn environment_proxy(url: &str) -> Option<ParsedProxy> {
+    let var = |names: [&str; 2]| names.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    let https = var(["HTTPS_PROXY", "https_proxy"]);
+    let http = var(["HTTP_PROXY", "http_proxy"]);
+    if https.is_none() && http.is_none() {
+        return None;
+    }
+    let no_proxy = var(["NO_PROXY", "no_proxy"]);
+    environment_proxy_from(url, https.as_deref(), http.as_deref(), no_proxy.as_deref())
+}
 
 /// The proxy for `url` from a manual setting such as `127.0.0.1:7890` or `http=a:1;https=b:2`, honoring the bypass list.
 /// Returns `http(s)://host:port`, or `None` for direct. SOCKS proxies count as none, as the Host cannot use them.
@@ -242,5 +355,44 @@ mod tests {
         assert_eq!(proxy_from_answer("DIRECT"), None);
         assert_eq!(proxy_from_answer("SOCKS5 a:1; HTTPS b:2"), Some("https://b:2".into()));
         assert_eq!(proxy_from_answer("127.0.0.1:7890"), Some("http://127.0.0.1:7890".into()));
+    }
+
+    #[test]
+    fn parses_manual_and_environment_proxies() {
+        assert_eq!(
+            parse_proxy("127.0.0.1:7890"),
+            Some(ParsedProxy { server: "127.0.0.1:7890".into(), username: None, password: None })
+        );
+        let auth = parse_proxy("http://alice:p%40ss@proxy.example:8080/").unwrap();
+        assert_eq!(
+            auth,
+            ParsedProxy { server: "proxy.example:8080".into(), username: Some("alice".into()), password: Some("p@ss".into()) }
+        );
+        let debug = format!("{auth:?}");
+        assert!(debug.contains("***") && !debug.contains("p@ss"), "leaked password in Debug: {debug}");
+        assert_eq!(redact_proxy("http://alice:secret@proxy.example:8080/"), "http://alice:***@proxy.example:8080");
+        assert_eq!(redact_proxy("alice:secret@proxy.example:8080"), "alice:***@proxy.example:8080");
+        assert_eq!(redact_proxy("127.0.0.1:7890"), "127.0.0.1:7890");
+        assert_eq!(redact_proxy("bad://user:secret@host with space"), "<redacted>");
+        assert_eq!(
+            parse_proxy("https://[::1]:8443"),
+            Some(ParsedProxy { server: "[::1]:8443".into(), username: None, password: None })
+        );
+        assert_eq!(parse_proxy("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy("   "), None);
+        assert_eq!(parse_proxy("127.0.0.1:7890\r\nX: 1"), None);
+
+        assert_eq!(
+            environment_proxy_from("https://github.com/a", Some("http://127.0.0.1:7890"), Some("http://127.0.0.1:8000"), Some("localhost,.corp.local")),
+            Some(ParsedProxy { server: "127.0.0.1:7890".into(), username: None, password: None })
+        );
+        assert_eq!(
+            environment_proxy_from("https://github.com/a", None, Some("127.0.0.1:8000"), Some("github.com")),
+            None
+        );
+        assert_eq!(
+            environment_proxy_from("https://release-assets.githubusercontent.com/a", Some("127.0.0.1:7890"), None, Some(".githubusercontent.com")),
+            None
+        );
     }
 }

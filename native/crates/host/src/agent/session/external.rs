@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use rainy_protocol::chat::{AssistantBlock, AssistantMessage, ExternalBackendRef, ExternalTeam, ImageContent, QueuedMessage, ResultContent, TeamActivity, TranscriptEntry, UsageSummary};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +21,11 @@ use super::{Answer, Approval, RunInfo, SUPERSEDED, Session, StartGuard, TOOL_UPD
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
 use crate::text::now_ms;
+
+/// How long an idle Antigravity team watcher stays alive after the chat and all team members go quiet before exiting
+/// so idle sessions can be evicted under LRU pressure (restarts cleanly on the next `send` or `external.team`).
+const AGY_WATCH_IDLE_GRACE: Duration = Duration::from_secs(45);
+static NEXT_AGY_WATCH_GEN: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
     /// Send a user message to an external CLI agent (`codex app-server --stdio` or ACP such as `agy acp`).
@@ -249,6 +255,9 @@ impl Session {
             };
             let provider = external_provider_id(&backend.kind);
             let model_name = req.model.clone().unwrap_or_else(|| "default".into());
+            if backend.kind == "antigravity" && chat.external_thread_id.is_some() {
+                let _ = self.watch_antigravity_team();
+            }
 
             let started = self.services.external.start_turn(&self.id, req, cancel.clone()).await;
             let reply_model = match started {
@@ -259,6 +268,9 @@ impl Session {
                     let mut reply = external_reply(&provider, &model_name);
                     reply.stop_reason = if err.code == "aborted" { "aborted".into() } else { "error".into() };
                     if err.code != "aborted" {
+                        if self.services.external.note_turn_error(&backend.kind, &err.message).await {
+                            self.services.rpc.emit("external.changed", self.services.external.status());
+                        }
                         reply.error_message = Some(err.message.clone());
                         self.inner.lock().unwrap().error = Some(err.message);
                     }
@@ -479,6 +491,9 @@ impl Session {
                                     if stop_reason == "error"
                                         && let Some(err) = error
                                     {
+                                        if self.services.external.note_turn_error(&backend.kind, &err).await {
+                                            self.services.rpc.emit("external.changed", self.services.external.status());
+                                        }
                                         self.inner.lock().unwrap().error = Some(err);
                                     }
                                     self.on_reply(&reply).await;
@@ -520,9 +535,10 @@ impl Session {
                     }
                     self.inner.lock().unwrap().external_turn = None;
                     self.services.rpc.emit("session.changes", json!({ "sessionId": self.id }));
-                    // The turn used some of the account's limits: read them again in the background (Codex usually sent them
-                    // during the turn already, and a reading less than a minute old is kept).
-                    {
+                    // The turn used some of the account's limits: read them again in the background only after a clean
+                    // turn on an authorized agent (Codex usually sent them during the turn already, and a reading less
+                    // than a minute old is kept).
+                    if reply.stop_reason == "stop" && self.services.external.is_authorized(&backend.kind) {
                         let (external, rpc, kind, cwd) = (self.services.external.clone(), self.services.rpc.clone(), backend.kind.clone(), PathBuf::from(&self.chat().cwd));
                         tokio::spawn(async move {
                             if external.refresh_quota(&kind, false, &cwd).await {
@@ -577,80 +593,153 @@ impl Session {
     }
 
     /// Follow the chat's Antigravity team (a swarm, teamwork or other subagents): read Antigravity's folder of the
-    /// conversation again every 1.5 s while anyone works, every 5 s otherwise, and tell the interface when it changed.
-    /// A new conversation's folder appears only once Antigravity works in it, so while the chat runs it is looked for
-    /// every 1.5 s; an idle chat without one is looked at again when it runs or is shown.
+    /// conversation again every 1.5 s while anyone works, every 5 s while idle, and stop after [`AGY_WATCH_IDLE_GRACE`]
+    /// of inactivity so idle chats become evictable; restarts cleanly on the next `send` or `external.team`.
     fn watch_antigravity_team(self: &Arc<Self>) -> Option<Arc<Mutex<AntigravityTeam>>> {
+        self.watch_antigravity_team_with(AGY_WATCH_IDLE_GRACE, Duration::from_millis(1500), Duration::from_secs(5))
+    }
+
+    fn spawn_antigravity_watch<C, P>(
+        self: &Arc<Self>,
+        watch_gen: u64,
+        idle_grace: Duration,
+        poll_fast: Duration,
+        poll_idle: Duration,
+        mut check: C,
+        mut poll: P,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        C: FnMut(&Arc<Self>) -> WatchCheck + Send + 'static,
+        P: FnMut(&Arc<Self>) -> BoxFuture<'static, Option<(u64, u64)>> + Send + 'static,
+    {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut idle_since: Option<tokio::time::Instant> = None;
+            loop {
+                let state = {
+                    let Some(session) = weak.upgrade() else { break };
+                    if session.inner.lock().unwrap().closing {
+                        break;
+                    }
+                    check(&session)
+                };
+                let wait = match state {
+                    WatchCheck::Stop => break,
+                    WatchCheck::Fast => {
+                        idle_since = None;
+                        poll_fast
+                    }
+                    WatchCheck::Idle => {
+                        let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                        let elapsed = since.elapsed();
+                        if elapsed >= idle_grace {
+                            break;
+                        }
+                        poll_idle.min(idle_grace.saturating_sub(elapsed))
+                    }
+                };
+                tokio::time::sleep(wait).await;
+                let Some(session) = weak.upgrade() else { break };
+                let changed = poll(&session).await;
+                if let Some((revision, last_post)) = changed {
+                    idle_since = None;
+                    session.services.rpc.emit("external.teamChanged", json!({ "sessionId": session.id, "revision": revision, "lastPost": last_post }));
+                }
+            }
+            if let Some(session) = weak.upgrade() {
+                {
+                    let mut inner = session.inner.lock().unwrap();
+                    if inner.agy_watch_gen == watch_gen {
+                        inner.agy_watch = None;
+                    }
+                }
+                let _ = session.services.trim_history.try_send(());
+            }
+        })
+    }
+
+    fn watch_antigravity_team_with(self: &Arc<Self>, idle_grace: Duration, poll_fast: Duration, poll_idle: Duration) -> Option<Arc<Mutex<AntigravityTeam>>> {
         let chat = self.chat();
         if chat.external_backend.as_ref()?.kind != "antigravity" {
             return None;
         }
         let conversation = chat.external_thread_id.clone()?;
-        {
+        let existing_team = {
             let inner = self.inner.lock().unwrap();
-            if let Some(team) = &inner.agy_team {
-                return Some(team.clone());
+            let watch_alive = inner.agy_watch.as_ref().is_some_and(|task| !task.is_finished());
+            if inner.closing || watch_alive {
+                return inner.agy_team.clone();
             }
-            if inner.closing || inner.agy_watch.as_ref().is_some_and(|task| !task.is_finished()) {
-                return None;
+            inner.agy_team.clone()
+        };
+        // Reuse any already-located team (refreshing it once) or check Antigravity's folder now.
+        let found = match existing_team {
+            Some(team) => {
+                team.lock().unwrap().refresh();
+                Some(team)
             }
-        }
-        // Two folder checks: found at once when it is there.
-        let found = AntigravityTeam::locate(&conversation).map(|mut team| {
-            team.refresh();
-            Arc::new(Mutex::new(team))
-        });
-        let weak = Arc::downgrade(self);
-        let mut follow = found.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let fast = {
-                    let Some(session) = weak.upgrade() else { break };
-                    if session.inner.lock().unwrap().closing {
-                        break;
-                    }
-                    let running = session.running();
-                    match &follow {
-                        None if !running => break,
-                        None => true,
-                        Some(team) => running || team.lock().unwrap().busy(),
-                    }
-                };
-                tokio::time::sleep(Duration::from_millis(if fast { 1500 } else { 5000 })).await;
-                let changed = match follow.clone() {
-                    None => {
-                        let conversation = conversation.clone();
-                        let located = tokio::task::spawn_blocking(move || {
-                            AntigravityTeam::locate(&conversation).map(|mut team| {
-                                team.refresh();
-                                team
+            None => AntigravityTeam::locate(&conversation).map(|mut team| {
+                team.refresh();
+                Arc::new(Mutex::new(team))
+            }),
+        };
+        // Allocate a unique monotonic id before spawning; commit it to `inner.agy_watch_gen` only if this task
+        // actually wins registration so a racing caller that aborts cannot clobber the active watcher's generation.
+        let watch_gen = NEXT_AGY_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+        let follow = Arc::new(Mutex::new(found.clone()));
+        let follow_check = follow.clone();
+        let follow_poll = follow;
+        let task = self.spawn_antigravity_watch(
+            watch_gen,
+            idle_grace,
+            poll_fast,
+            poll_idle,
+            move |session| {
+                let running = session.running();
+                let current = follow_check.lock().unwrap().clone();
+                match current {
+                    None if !running => WatchCheck::Stop,
+                    None => WatchCheck::Fast,
+                    Some(team) if running || team.lock().unwrap().busy() => WatchCheck::Fast,
+                    Some(_) => WatchCheck::Idle,
+                }
+            },
+            move |session| {
+                let current = follow_poll.lock().unwrap().clone();
+                let follow_slot = follow_poll.clone();
+                let conversation = conversation.clone();
+                let weak = Arc::downgrade(session);
+                Box::pin(async move {
+                    match current {
+                        None => {
+                            let located = tokio::task::spawn_blocking(move || {
+                                AntigravityTeam::locate(&conversation).map(|mut team| {
+                                    team.refresh();
+                                    team
+                                })
                             })
+                            .await
+                            .ok()
+                            .flatten()?;
+                            let marks = located.has_members().then(|| located.marks());
+                            let team = Arc::new(Mutex::new(located));
+                            if let Some(session) = weak.upgrade() {
+                                session.inner.lock().unwrap().agy_team = Some(team.clone());
+                            }
+                            *follow_slot.lock().unwrap() = Some(team);
+                            marks
+                        }
+                        Some(team) => tokio::task::spawn_blocking(move || {
+                            let mut team = team.lock().unwrap();
+                            (team.refresh() && team.has_members()).then(|| team.marks())
                         })
                         .await
                         .ok()
-                        .flatten();
-                        let Some(team) = located else { continue };
-                        let marks = team.has_members().then(|| team.marks());
-                        let team = Arc::new(Mutex::new(team));
-                        let Some(session) = weak.upgrade() else { break };
-                        session.inner.lock().unwrap().agy_team = Some(team.clone());
-                        follow = Some(team);
-                        marks
+                        .flatten(),
                     }
-                    Some(team) => tokio::task::spawn_blocking(move || {
-                        let mut team = team.lock().unwrap();
-                        (team.refresh() && team.has_members()).then(|| team.marks())
-                    })
-                    .await
-                    .ok()
-                    .flatten(),
-                };
-                let Some(session) = weak.upgrade() else { break };
-                if let Some((revision, last_post)) = changed {
-                    session.services.rpc.emit("external.teamChanged", json!({ "sessionId": session.id, "revision": revision, "lastPost": last_post }));
-                }
-            }
-        });
+                })
+            },
+        );
         let registered = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing || inner.agy_watch.as_ref().is_some_and(|existing| !existing.is_finished()) {
@@ -660,6 +749,7 @@ impl Session {
             if let Some(team) = &found {
                 inner.agy_team = Some(team.clone());
             }
+            inner.agy_watch_gen = watch_gen;
             inner.agy_watch = Some(task);
             found.clone()
         };
@@ -828,6 +918,12 @@ impl Session {
     }
 }
 
+enum WatchCheck {
+    Stop,
+    Fast,
+    Idle,
+}
+
 fn external_reply(provider: &str, model: &str) -> AssistantMessage {
     let mut rest = serde_json::Map::new();
     rest.insert("role".into(), json!("assistant"));
@@ -841,5 +937,74 @@ fn external_reply(provider: &str, model: &str) -> AssistantMessage {
         error_message: None,
         timestamp: now_ms() as f64,
         rest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn antigravity_watcher_exits_after_idle_grace_and_restarts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::tests::test_services(dir.path());
+        let backend = ExternalBackendRef { kind: "antigravity".into(), binary: None, args: Vec::new(), label: None };
+        let chat = services
+            .store
+            .create(super::super::super::store::NewChat {
+                cwd: dir.path().to_string_lossy().into_owned(),
+                external_backend: Some(backend),
+                ..Default::default()
+            })
+            .unwrap();
+        let updated = services
+            .store
+            .set_meta(&chat.id, MetaPatch { external_thread_id: Some(Some("conv-idle-test-1234".into())), ..MetaPatch::default() })
+            .await
+            .unwrap();
+        let session = Session::open(services, &chat.id).await.unwrap();
+        session.sync_chat(updated);
+
+        let busy = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let spawn = |session: &Arc<Session>, busy: Arc<AtomicBool>, polls: Arc<AtomicUsize>, grace: Duration| {
+            let watch_gen = NEXT_AGY_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+            let task = session.spawn_antigravity_watch(
+                watch_gen,
+                grace,
+                Duration::from_millis(15),
+                Duration::from_millis(20),
+                move |_| if busy.load(Ordering::SeqCst) { WatchCheck::Fast } else { WatchCheck::Idle },
+                move |_| {
+                    let count = polls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move { (count == 0).then_some((1, 1)) })
+                },
+            );
+            let mut inner = session.inner.lock().unwrap();
+            inner.agy_watch_gen = watch_gen;
+            inner.agy_watch = Some(task);
+        };
+
+        // Start watcher while idle: first poll returns a change (extending grace), then quiet polls exit cleanly.
+        spawn(&session, busy.clone(), polls.clone(), Duration::from_millis(60));
+        assert!(!session.is_evictable(), "active watcher must keep session pinned");
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(session.is_evictable(), "idle Antigravity watcher must exit so idle chats can be evicted");
+        assert!(session.inner.lock().unwrap().agy_watch.is_none());
+        assert!(polls.load(Ordering::SeqCst) >= 2);
+
+        // Restarting after exit pins the session again while busy, then exits cleanly once idle.
+        busy.store(true, Ordering::SeqCst);
+        spawn(&session, busy.clone(), Arc::new(AtomicUsize::new(1)), Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(!session.is_evictable(), "busy team must reset idle grace and stay watched");
+
+        busy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(session.is_evictable(), "watcher must exit once team becomes idle");
+        assert!(session.inner.lock().unwrap().agy_watch.is_none());
     }
 }

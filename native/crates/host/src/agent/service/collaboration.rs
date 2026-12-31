@@ -204,7 +204,7 @@ impl Agent {
             return self.services.models.resolve(Some(selection)).map(|_| None).ok_or_else(missing);
         };
         let agent = self.services.external.status().agents.into_iter()
-            .find(|a| a.kind == kind && a.enabled && a.installed).ok_or_else(missing)?;
+            .find(|a| a.kind == kind && a.enabled && a.installed && !a.needs_authorization()).ok_or_else(missing)?;
         if selection.model != "default" && !agent.models.iter().any(|model| model.id == selection.model)
             && !(agent.models.is_empty() && agent.default_model.as_ref() == Some(&selection.model))
         {

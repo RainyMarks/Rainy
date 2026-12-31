@@ -10,9 +10,9 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::super::budget::{Budget, estimate_messages, expected_tokens, resolve_budget};
+use super::super::budget::{Budget, calibration_key, estimate_added, estimate_messages_incremental, resolve_budget};
 use super::super::compaction::{self, CompactionRequest, SHARED_CACHE_WINDOW_MS, Strategy, add_usage};
-use super::super::context::{build_context, cleared_ids};
+use super::super::context::{Item, build_context, cleared_ids};
 use super::super::hooks;
 use super::super::llm::{self, Message, context_overflow};
 use super::super::models::Resolved;
@@ -38,7 +38,7 @@ impl Session {
         }
         let resolved = self.resolved().ok_or_else(no_model)?;
         let cancel = CancellationToken::new();
-        let (before, previous_status) = {
+        let (entries_before, previous_status) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
                 return Err(HostError::new("closed", l("对话正在关闭。", "This chat is closing.")));
@@ -49,8 +49,10 @@ impl Session {
             let prev = inner.status;
             inner.status = "compacting";
             inner.compact_cancel = Some(cancel.clone());
-            (build_context(&inner.entries).len(), prev)
+            (Arc::clone(&inner.entries), prev)
         };
+        let before = build_context(&entries_before).len();
+        drop(entries_before);
         self.publish_state();
         self.services.rpc.emit("sessions.changed", self.summary());
         let result = self.compact(&resolved, "manual", Some(cancel.clone()), None).await;
@@ -84,7 +86,8 @@ impl Session {
             }
             return Ok(l("还没有可以压缩的历史。", "There is no history to compact yet."));
         };
-        let after = build_context(&self.inner.lock().unwrap().entries).len();
+        let entries_after = Arc::clone(&self.inner.lock().unwrap().entries);
+        let after = build_context(&entries_after).len();
         let items = (before + 1).saturating_sub(after);
         Ok(l(&format!("已压缩 {items} 条历史（约 {tokens_before} tokens）。"), &format!("Compacted {items} history items (~{tokens_before} tokens).")))
     }
@@ -131,7 +134,7 @@ impl Session {
         let mcp_tools: HashSet<String> = self.services.mcp.tools(None).iter().map(|tool| tool.spec().name.clone()).collect();
         let system = self.system_prompt(&tools);
         let cancel = CancellationToken::new();
-        let messages = {
+        let entries = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
                 return Err(HostError::new("closed", l("对话正在关闭。", "This chat is closing.")));
@@ -147,8 +150,10 @@ impl Session {
                 cancel: cancel.clone(),
             });
             inner.error = None;
-            build_context(&inner.entries).into_iter().map(|item| item.message).collect()
+            Arc::clone(&inner.entries)
         };
+        let messages: Vec<Message> = build_context(&entries).into_iter().map(|item| item.message).collect();
+        drop(entries);
         self.set_status("running");
         self.services.memory.interrupt();
         let state = State {
@@ -369,7 +374,7 @@ impl Session {
             && matches!(self.free_context(resolved, &budget, budget.context_window, "overflow", Some(run_cancel), None).await, Ok(true))
         {
             self.notice("overflow-retry", l("上下文超出模型窗口，已自动压缩并重试。", "The context exceeded the model window, so the chat was compacted and the request retried.")).await;
-            if self.resume(state) {
+            if self.resume(state, true) {
                 return true;
             }
         }
@@ -392,19 +397,27 @@ impl Session {
             return false;
         }
         self.notice("auto-retry", l(&format!("请求失败，已自动重试（第 {attempt} 次）。"), &format!("The request failed, so it was retried automatically (attempt {attempt})."))).await;
-        self.resume(state)
+        // Preserve `inner.reported` on transient network retries when no compaction/clearing occurred;
+        // `Reported::covers` already validates prefix timestamps, system prompt length, and tool count.
+        self.resume(state, false)
     }
 
     /// Ask again from the transcript as it stands; whether there is anything to ask (not when it ends with a reply).
-    fn resume(&self, state: &mut State) -> bool {
-        let history: Vec<Message> = build_context(&self.inner.lock().unwrap().entries).into_iter().map(|item| item.message).collect();
+    fn resume(&self, state: &mut State, clear_reported: bool) -> bool {
+        let entries = Arc::clone(&self.inner.lock().unwrap().entries);
+        let history: Vec<Message> = build_context(&entries).into_iter().map(|item| item.message).collect();
+        drop(entries);
         if matches!(history.last(), Some(Message::Assistant(_))) {
             return false;
         }
         state.tools = self.tools();
         state.system = self.system_prompt(&state.tools);
         state.messages = history;
-        self.inner.lock().unwrap().reported = None;
+        if clear_reported {
+            let mut inner = self.inner.lock().unwrap();
+            inner.reported = None;
+            inner.last_estimate_prefix = None;
+        }
         true
     }
 
@@ -558,31 +571,53 @@ impl Session {
         if refit {
             state.tools = self.tools();
             state.system = self.system_prompt(&state.tools);
-            self.inner.lock().unwrap().reported = None;
+            let mut inner = self.inner.lock().unwrap();
+            inner.reported = None;
+            inner.last_estimate_prefix = None;
         }
-        state.reasoning = latest.thinking;
+        // Defer mid-turn thinking-level changes on `openai-responses` until the next user turn: DeepSeek and
+        // reasoning-aware Responses endpoints reject prior tool-call turns in the active turn that lack `reasoning_text`
+        // (HTTP 400), and toggling mid-turn also busts the prompt cache.
+        let mid_turn = state
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, Message::User { .. }))
+            .is_some_and(|last_user| state.messages[last_user + 1..].iter().any(|message| matches!(message, Message::Assistant(_))));
+        if refit || state.model.api != llm::Api::Responses || !mid_turn {
+            state.reasoning = latest.thinking;
+        }
         state.api_key = self.services.models.api_key(&latest.setup.provider);
         let Ok(budget) = resolve_budget(state.model.context_window, Some(state.model.max_tokens)) else { return };
         let specs = state.specs();
-        let estimate = estimate_messages(&state.system, &specs, &state.messages);
-        let model_key = format!("{}/{}", state.model.provider, state.model.id);
+        let model_key = calibration_key(&state.model, state.reasoning);
+        let prev_prefix = self.inner.lock().unwrap().last_estimate_prefix;
+        let (estimate, next_prefix) = estimate_messages_incremental(&state.system, &specs, &state.messages, prev_prefix.as_ref());
         let (ratio, running, reported) = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_estimate = estimate;
+            inner.last_estimate_prefix = next_prefix;
             inner.last_model_key = model_key.clone();
             inner.last_sent = (state.messages.len(), state.system.len(), specs.len());
             (inner.calibration.factor_for(&model_key), inner.run.is_some(), inner.reported)
         };
-        let mut tokens = expected_tokens(&state.system, &specs, &state.messages, reported.as_ref(), ratio);
+        let mut tokens = match reported.as_ref().filter(|reported| reported.covers(&state.system, &specs, &state.messages)) {
+            Some(reported) => reported.tokens + (estimate_added(&state.messages[reported.covered..]) as f64 * ratio).ceil() as u64,
+            None => (estimate as f64 * ratio).ceil() as u64,
+        };
         let key = request_key(&state.model, state.reasoning);
         if tokens >= budget.compact_at && running {
-            match self.free_context(&latest, &budget, tokens, "auto", Some(cancel.clone()), Some(&state.messages)).await {
+            let mut effective = latest.clone();
+            effective.thinking = state.reasoning;
+            match self.free_context(&effective, &budget, tokens, "auto", Some(cancel.clone()), Some(&state.messages)).await {
                 Ok(true) => {
-                    let rebuilt: Vec<Message> = build_context(&self.inner.lock().unwrap().entries).into_iter().map(|item| item.message).collect();
-                    let estimate = estimate_messages(&state.system, &specs, &rebuilt);
+                    let entries = Arc::clone(&self.inner.lock().unwrap().entries);
+                    let rebuilt: Vec<Message> = build_context(&entries).into_iter().map(|item| item.message).collect();
+                    drop(entries);
+                    let (estimate, next_prefix) = estimate_messages_incremental(&state.system, &specs, &rebuilt, None);
                     tokens = (estimate as f64 * ratio).ceil() as u64;
                     let mut inner = self.inner.lock().unwrap();
                     inner.last_estimate = estimate;
+                    inner.last_estimate_prefix = next_prefix;
                     inner.last_sent = (rebuilt.len(), state.system.len(), specs.len());
                     inner.reported = None;
                     state.messages = rebuilt;
@@ -611,19 +646,29 @@ impl Session {
         Strategy::from_pref(self.services.settings.prefs().get("contextStrategy").and_then(Value::as_str))
     }
 
-    /// Free context once the chat nears its window (`tokens` expected): clear old tool outputs, oldest first, down to
-    /// half the compaction line, so the next steps do not clear again at once; when clearing cannot bring it well
-    /// below that line, compact a span instead, which covers those outputs too. Whether the conversation the model
-    /// sees changed.
+    /// Free context once the chat nears its window (`tokens` expected): clear old tool outputs, oldest first, when
+    /// clearing brings context below [`compaction::clear_target_ceiling`] (80% under `Strategy::Summary`, 45% under
+    /// `Strategy::Recall` so zero-cost recall compaction is preferred over a cache-busting partial clear); otherwise
+    /// compact a span. Builds context once off-lock and drops the `Arc` before appending so writes stay in place.
     async fn free_context(&self, resolved: &Resolved, budget: &Budget, tokens: u64, trigger: &str, cancel: Option<CancellationToken>, prefix: Option<&[Message]>) -> HostResult<bool> {
-        let model_key = format!("{}/{}", resolved.model.provider, resolved.model.id);
-        let (ids, freed) = {
+        let strategy = self.strategy();
+        let model_key = calibration_key(&resolved.model, resolved.thinking);
+        let (entries, ratio, latest_user, share_cache) = {
             let inner = self.inner.lock().unwrap();
-            let ratio = inner.calibration.factor_for(&model_key);
-            let need = (tokens.saturating_sub(budget.compact_at / 2) as f64 / ratio).ceil() as u64;
-            let (ids, freed) = compaction::select_clearable(&build_context(&inner.entries), &cleared_ids(&inner.entries), need);
-            (ids, (freed as f64 * ratio) as u64)
+            let latest_user = inner.entries.iter().rev().find_map(|entry| if let TranscriptEntry::User { id, .. } = entry { Some(id.clone()) } else { None });
+            let warm = inner.last_request.as_ref().is_some_and(|(at, key)| *key == request_key(&resolved.model, resolved.thinking) && now_ms().saturating_sub(*at) < SHARED_CACHE_WINDOW_MS);
+            (Arc::clone(&inner.entries), inner.calibration.factor_for(&model_key), latest_user, warm)
         };
+        let items = build_context(&entries);
+        let cleared = cleared_ids(&entries);
+        let clear_target = match strategy {
+            Strategy::Summary => budget.compact_at / 2,
+            Strategy::Recall => budget.compact_at * 2 / 5,
+        };
+        let clear_ceiling = compaction::clear_target_ceiling(strategy, budget.compact_at);
+        let need = (tokens.saturating_sub(clear_target) as f64 / ratio).ceil() as u64;
+        let (ids, raw_freed) = compaction::select_clearable(&items, &cleared, need);
+        let freed = (raw_freed as f64 * ratio) as u64;
         let clear = |ids: Vec<String>, freed_tokens: u64| TranscriptEntry::Cleared {
             id: uuid::Uuid::new_v4().to_string(),
             ts: now_ms() as f64,
@@ -632,12 +677,21 @@ impl Session {
             tokens_after: tokens.saturating_sub(freed_tokens) as f64,
             trigger: trigger.to_owned(),
         };
-        if !ids.is_empty() && tokens.saturating_sub(freed) <= budget.compact_at * 4 / 5 {
+        if !ids.is_empty() && tokens.saturating_sub(freed) <= clear_ceiling {
+            drop(items);
+            drop(cleared);
+            drop(entries);
             self.append(clear(ids, freed)).await;
             return Ok(true);
         }
-        let compacted = self.compact(resolved, trigger, cancel, prefix).await;
-        if matches!(compacted, Ok(Some(_))) {
+        let compacted = self
+            .compute_compaction(resolved, trigger, cancel, prefix, strategy, &items, &entries, latest_user.as_deref(), share_cache, ratio, Some(tokens))
+            .await;
+        if let Ok(Some(entry)) = compacted {
+            drop(items);
+            drop(cleared);
+            drop(entries);
+            self.record_compaction(&entry).await;
             return Ok(true);
         }
         // Clearing still helps when no span could be compacted, or the summary request failed.
@@ -645,19 +699,21 @@ impl Session {
             if let Err(error) = compacted {
                 log::warn!("[chat {}] compaction failed, clearing old tool outputs only: {error}", self.id);
             }
+            drop(items);
+            drop(cleared);
+            drop(entries);
             self.append(clear(ids, freed)).await;
             return Ok(true);
         }
         // Last-resort overflow fallback: clear oversized outputs even from the latest step (still recoverable via `recall`).
         if trigger == "overflow" {
-            let (emergency_ids, emergency_freed) = {
-                let inner = self.inner.lock().unwrap();
-                let ratio = inner.calibration.factor_for(&model_key);
-                let need = (tokens.saturating_sub(budget.compact_at / 2) as f64 / ratio).ceil() as u64;
-                let (ids, freed) = compaction::select_clearable_overflow(&build_context(&inner.entries), &cleared_ids(&inner.entries), need);
-                (ids, (freed as f64 * ratio) as u64)
-            };
+            let overflow_need = (tokens.saturating_sub(budget.compact_at / 2) as f64 / ratio).ceil() as u64;
+            let (emergency_ids, raw_emergency_freed) = compaction::select_clearable_overflow(&items, &cleared, overflow_need);
+            let emergency_freed = (raw_emergency_freed as f64 * ratio) as u64;
             if !emergency_ids.is_empty() {
+                drop(items);
+                drop(cleared);
+                drop(entries);
                 self.append(clear(emergency_ids, emergency_freed)).await;
                 return Ok(true);
             }
@@ -668,6 +724,41 @@ impl Session {
     /// Compact the chat's context with `resolved`; `prefix` is what the next request would send when a run holds it.
     /// The appended compaction entry, or `None` when nothing was worth compacting.
     async fn compact(&self, resolved: &Resolved, trigger: &str, cancel: Option<CancellationToken>, prefix: Option<&[Message]>) -> HostResult<Option<TranscriptEntry>> {
+        let strategy = self.strategy();
+        let model_key = calibration_key(&resolved.model, resolved.thinking);
+        let (entries, latest_user, share_cache, ratio) = {
+            let inner = self.inner.lock().unwrap();
+            let latest_user = inner.entries.iter().rev().find_map(|entry| if let TranscriptEntry::User { id, .. } = entry { Some(id.clone()) } else { None });
+            let warm = inner.last_request.as_ref().is_some_and(|(at, key)| *key == request_key(&resolved.model, resolved.thinking) && now_ms().saturating_sub(*at) < SHARED_CACHE_WINDOW_MS);
+            (Arc::clone(&inner.entries), latest_user, warm, inner.calibration.factor_for(&model_key))
+        };
+        let items = build_context(&entries);
+        let result = self
+            .compute_compaction(resolved, trigger, cancel, prefix, strategy, &items, &entries, latest_user.as_deref(), share_cache, ratio, None)
+            .await;
+        drop(items);
+        drop(entries);
+        if let Ok(Some(entry)) = &result {
+            self.record_compaction(entry).await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compute_compaction(
+        &self,
+        resolved: &Resolved,
+        trigger: &str,
+        cancel: Option<CancellationToken>,
+        prefix: Option<&[Message]>,
+        strategy: Strategy,
+        items: &[Item],
+        entries: &[TranscriptEntry],
+        latest_user: Option<&str>,
+        share_cache: bool,
+        ratio: f64,
+        tokens_before: Option<u64>,
+    ) -> HostResult<Option<TranscriptEntry>> {
         let previous = self.inner.lock().unwrap().status;
         if previous != "compacting" {
             self.set_status("compacting");
@@ -675,19 +766,11 @@ impl Session {
         let tools = self.tools();
         let system = self.system_prompt(&tools);
         let specs: Vec<llm::ToolSpec> = tools.iter().map(|tool| tool.spec().clone()).collect();
-        let strategy = self.strategy();
-        let model_key = format!("{}/{}", resolved.model.provider, resolved.model.id);
-        let (items, entries, latest_user, share_cache, ratio) = {
-            let inner = self.inner.lock().unwrap();
-            let latest_user = inner.entries.iter().rev().find_map(|entry| if let TranscriptEntry::User { id, .. } = entry { Some(id.clone()) } else { None });
-            let warm = inner.last_request.as_ref().is_some_and(|(at, key)| *key == request_key(&resolved.model, resolved.thinking) && now_ms().saturating_sub(*at) < SHARED_CACHE_WINDOW_MS);
-            // A recall index is built from the entries themselves.
-            let entries = if strategy == Strategy::Recall { inner.entries.clone() } else { Vec::new() };
-            (build_context(&inner.entries), entries, latest_user, warm, inner.calibration.factor_for(&model_key))
-        };
         let rebuilt: Vec<Message>;
         let prefix = match prefix {
             Some(prefix) => prefix,
+            // Recall indexing never sends a summary LLM request, so avoid cloning `items` into `prefix`.
+            None if strategy == Strategy::Recall => &[],
             None => {
                 rebuilt = items.iter().map(|item| item.message.clone()).collect();
                 &rebuilt
@@ -698,30 +781,37 @@ impl Session {
             resolved,
             system: &system,
             tools: &specs,
-            items: &items,
+            items,
             prefix,
             share_cache,
             session_id: &self.id,
             estimate_ratio: ratio,
-            latest_user: latest_user.as_deref(),
+            latest_user,
             trigger,
             cancel: cancel.unwrap_or_default(),
             strategy,
-            entries: &entries,
+            entries,
+            tokens_before,
         })
         .await;
-        if let Ok(Some(entry)) = &result {
-            self.append(entry.clone()).await;
-            if let TranscriptEntry::Compaction { request: Some(request), .. } = entry
-                && let Ok(usage) = serde_json::from_value::<UsageSummary>(request["usage"].clone())
-            {
-                self.add_run_usage(&usage);
-            }
-        }
         if previous != "compacting" {
             self.set_status(previous);
         }
         result
+    }
+
+    async fn record_compaction(&self, entry: &TranscriptEntry) {
+        self.append(entry.clone()).await;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.reported = None;
+            inner.last_estimate_prefix = None;
+        }
+        if let TranscriptEntry::Compaction { request: Some(request), .. } = entry
+            && let Ok(usage) = serde_json::from_value::<UsageSummary>(request["usage"].clone())
+        {
+            self.add_run_usage(&usage);
+        }
     }
 
     pub(super) fn add_run_usage(&self, usage: &UsageSummary) {
@@ -814,5 +904,260 @@ mod tests {
         assert!(reply.is_empty());
         assert_eq!(failure.as_deref(), Some("429 too many requests"));
         assert_eq!(turn_outcome(&[]), (String::new(), None));
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_reported_on_auto_retry_and_clears_on_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::tests::test_services(dir.path());
+        let chat = services
+            .store
+            .create(super::super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session = Session::open(services, &chat.id).await.unwrap();
+        session.append(TranscriptEntry::User { id: "u1".into(), ts: 10.0, text: "hello".into(), images: None }).await;
+        let resolved = session.resolved().unwrap();
+        let tools = session.tools();
+        let system = session.system_prompt(&tools);
+        let mut state = State {
+            model: resolved.model.clone(),
+            reasoning: resolved.thinking,
+            system: system.clone(),
+            tools,
+            messages: vec![Message::User { content: llm::UserContent::Text("hello".into()), timestamp: 10.0 }],
+            session_id: Some(chat.id.clone()),
+            api_key: None,
+            thread: None,
+        };
+        let specs_len = state.specs().len();
+        let rep = super::super::super::budget::Reported { tokens: 1234, covered: 1, last_timestamp: 10.0, system_len: system.len(), tools: specs_len };
+        session.inner.lock().unwrap().reported = Some(rep);
+
+        // Transient auto-retry (`clear_reported = false`) keeps `reported`.
+        assert!(session.resume(&mut state, false));
+        assert_eq!(session.inner.lock().unwrap().reported, Some(rep));
+
+        // Overflow recovery (`clear_reported = true`) clears `reported` and `last_estimate_prefix`.
+        assert!(session.resume(&mut state, true));
+        assert!(session.inner.lock().unwrap().reported.is_none());
+        assert!(session.inner.lock().unwrap().last_estimate_prefix.is_none());
+    }
+
+    #[tokio::test]
+    async fn prepare_request_defers_mid_turn_thinking_toggle_on_openai_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::tests::test_services(dir.path());
+        services
+            .settings
+            .update(|data| {
+                data.models.push(crate::settings::ModelSetup {
+                    provider: "deepseek".into(),
+                    base_url: "https://api.deepseek.com/v1".into(),
+                    model: "deepseek-chat".into(),
+                    context_window: 128_000,
+                    max_tokens: Some(8000),
+                    local: true,
+                    api: Some("openai-responses".into()),
+                    thinking: Some("medium".into()),
+                    thinking_format: None,
+                    max_tokens_field: None,
+                    images: None,
+                });
+                data.selected = Some(crate::settings::ModelSelection {
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    thinking: Some("off".into()),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let chat = services
+            .store
+            .create(super::super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session = Session::open(services.clone(), &chat.id).await.unwrap();
+        let initial = session.resolved().unwrap();
+        let tools = session.tools();
+        let system = session.system_prompt(&tools);
+
+        // Mid-turn state: user prompt followed by assistant tool-call + tool result.
+        let reply: AssistantMessage = serde_json::from_value(json!({
+            "content": [{ "type": "toolCall", "id": "c1", "name": "read", "arguments": {} }],
+            "stopReason": "toolUse",
+            "timestamp": 2.0
+        }))
+        .unwrap();
+        let mut state = State {
+            model: initial.model.clone(),
+            reasoning: Some(llm::Level::Off),
+            system,
+            tools,
+            messages: vec![
+                Message::User { content: llm::UserContent::Text("check".into()), timestamp: 1.0 },
+                Message::Assistant(reply),
+            ],
+            session_id: Some(chat.id.clone()),
+            api_key: None,
+            thread: None,
+        };
+
+        // User enables thinking mid-turn in settings; on `openai-responses` this must defer until the next user turn.
+        services
+            .settings
+            .update(|data| {
+                data.selected = Some(crate::settings::ModelSelection {
+                    provider: "deepseek".into(),
+                    model: "deepseek-chat".into(),
+                    thinking: Some("high".into()),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let cancel = CancellationToken::new();
+        session.prepare_request(&initial, &mut state, &cancel).await;
+        assert_eq!(state.reasoning, Some(llm::Level::Off), "mid-turn thinking toggle on openai-responses must be deferred");
+
+        // Once a new user turn arrives, the new thinking level takes effect immediately.
+        state.messages.push(Message::User { content: llm::UserContent::Text("next turn".into()), timestamp: 3.0 });
+        session.prepare_request(&initial, &mut state, &cancel).await;
+        assert_eq!(state.reasoning, Some(llm::Level::High));
+    }
+
+    #[tokio::test]
+    async fn free_context_recall_skips_partial_cleared_while_summary_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::tests::test_services(dir.path());
+        let chat = services
+            .store
+            .create(super::super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session = Session::open(services.clone(), &chat.id).await.unwrap();
+        let resolved = session.resolved().unwrap();
+        let budget = resolve_budget(100_000, Some(8000)).unwrap(); // compact_at = 70_000
+
+        // Seed multiple turns so both clearable tool results (~20k tokens -> ~71% of compact_at) and a compactable span exist.
+        for i in 0..4 {
+            session.append(TranscriptEntry::User { id: format!("u{i}"), ts: (i * 10 + 1) as f64, text: "word ".repeat(3500), images: None }).await;
+            let call_id = format!("c{i}");
+            let reply: AssistantMessage = serde_json::from_value(json!({
+                "content": [
+                    { "type": "text", "text": "note ".repeat(3000) },
+                    { "type": "toolCall", "id": call_id, "name": "read", "arguments": {} }
+                ],
+                "stopReason": "toolUse",
+                "timestamp": (i * 10 + 2) as f64
+            }))
+            .unwrap();
+            session.append(TranscriptEntry::Assistant { id: format!("a{i}"), ts: (i * 10 + 2) as f64, message: reply, duration_ms: None, thinking_ms: None }).await;
+            session
+                .append(TranscriptEntry::ToolResult {
+                    id: format!("r{i}"),
+                    ts: (i * 10 + 3) as f64,
+                    tool_call_id: format!("c{i}"),
+                    tool_name: "read".into(),
+                    content: vec![rainy_protocol::chat::ResultContent::Text { text: "out ".repeat(5000) }],
+                    is_error: false,
+                    details: None,
+                    duration_ms: None,
+                })
+                .await;
+        }
+        session.append(TranscriptEntry::User { id: "u-latest".into(), ts: 100.0, text: "latest request".into(), images: None }).await;
+        let final_reply: AssistantMessage = serde_json::from_value(json!({
+            "content": [{ "type": "text", "text": "working" }],
+            "stopReason": "stop",
+            "timestamp": 101.0
+        }))
+        .unwrap();
+        session.append(TranscriptEntry::Assistant { id: "a-latest".into(), ts: 101.0, message: final_reply, duration_ms: None, thinking_ms: None }).await;
+
+        // Under default Strategy::Recall, clearing ~20K from 71K leaves ~51K (> 45% ceiling = 31.5K),
+        // so `free_context` must skip `CLEARED` and emit a `Compaction` (recall) entry directly.
+        let changed = session.free_context(&resolved, &budget, 71_000, "auto", None, None).await.unwrap();
+        assert!(changed);
+        let last = session.inner.lock().unwrap().entries.last().cloned().unwrap();
+        assert!(
+            matches!(last, TranscriptEntry::Compaction { tokens_before, .. } if tokens_before as u64 == 71_000),
+            "expected direct Recall Compaction with tokens_before=71000, got {last:?}"
+        );
+
+        // Under Strategy::Summary, clearing ~20K from 71K leaves ~51K (<= 80% ceiling = 56K), so `CLEARED` is still used.
+        services
+            .settings
+            .update(|data| {
+                data.ui.insert("contextStrategy".into(), json!("summary"));
+                Ok(())
+            })
+            .unwrap();
+        let chat2 = services
+            .store
+            .create(super::super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session2 = Session::open(services, &chat2.id).await.unwrap();
+        for i in 0..3 {
+            session2.append(TranscriptEntry::User { id: format!("u{i}"), ts: (i * 10 + 1) as f64, text: "ask".into(), images: None }).await;
+            let call_id = format!("c{i}");
+            let reply: AssistantMessage = serde_json::from_value(json!({
+                "content": [{ "type": "toolCall", "id": call_id, "name": "read", "arguments": {} }],
+                "stopReason": "toolUse",
+                "timestamp": (i * 10 + 2) as f64
+            }))
+            .unwrap();
+            session2.append(TranscriptEntry::Assistant { id: format!("a{i}"), ts: (i * 10 + 2) as f64, message: reply, duration_ms: None, thinking_ms: None }).await;
+            session2
+                .append(TranscriptEntry::ToolResult {
+                    id: format!("r{i}"),
+                    ts: (i * 10 + 3) as f64,
+                    tool_call_id: format!("c{i}"),
+                    tool_name: "read".into(),
+                    content: vec![rainy_protocol::chat::ResultContent::Text { text: "out ".repeat(6000) }],
+                    is_error: false,
+                    details: None,
+                    duration_ms: None,
+                })
+                .await;
+        }
+        let tail: AssistantMessage = serde_json::from_value(json!({
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop",
+            "timestamp": 100.0
+        }))
+        .unwrap();
+        session2.append(TranscriptEntry::Assistant { id: "a-tail".into(), ts: 100.0, message: tail, duration_ms: None, thinking_ms: None }).await;
+        let changed2 = session2.free_context(&resolved, &budget, 71_000, "auto", None, None).await.unwrap();
+        assert!(changed2);
+        let last2 = session2.inner.lock().unwrap().entries.last().cloned().unwrap();
+        assert!(matches!(last2, TranscriptEntry::Cleared { .. }), "expected Summary strategy to keep CLEARED when <= 80%, got {last2:?}");
+    }
+
+    #[tokio::test]
+    async fn record_compaction_clears_reported_and_estimate_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = super::super::tests::test_services(dir.path());
+        let chat = services
+            .store
+            .create(super::super::super::store::NewChat { cwd: dir.path().to_string_lossy().into_owned(), ..Default::default() })
+            .unwrap();
+        let session = Session::open(services, &chat.id).await.unwrap();
+        session.append(TranscriptEntry::User { id: "u1".into(), ts: 10.0, text: "giant".into(), images: None }).await;
+        {
+            let mut inner = session.inner.lock().unwrap();
+            inner.reported = Some(super::super::super::budget::Reported { tokens: 50_000, covered: 1, last_timestamp: 10.0, system_len: 10, tools: 1 });
+            inner.last_estimate_prefix = Some(super::super::super::budget::EstimatePrefix { tokens: 45_000, covered: 1, last_timestamp: 10.0, system_len: 10, tools: 1 });
+        }
+        let compaction = TranscriptEntry::Compaction {
+            id: "k1".into(),
+            ts: 11.0,
+            first_id: "u1".into(),
+            last_id: "u1".into(),
+            summary: "index".into(),
+            tokens_before: 50_000.0,
+            trigger: "manual".into(),
+            request: Some(json!({ "mode": "recall", "usage": UsageSummary::default() })),
+        };
+        session.record_compaction(&compaction).await;
+        let inner = session.inner.lock().unwrap();
+        assert!(inner.reported.is_none(), "record_compaction must clear stale provider-reported count");
+        assert!(inner.last_estimate_prefix.is_none(), "record_compaction must clear stale local estimate prefix");
     }
 }

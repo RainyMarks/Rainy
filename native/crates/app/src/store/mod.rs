@@ -51,8 +51,10 @@ pub struct ChatModel {
     pub error: Option<SharedString>,
     /// A request to prepend one earlier page is under way.
     pub loading_older: bool,
-    /// Bumped each time a load replaces `view`, so views can tell a new snapshot from an update of the old one.
+    /// Bumped each time a full snapshot load replaces `view`, so views can tell a new snapshot from an update.
     pub loaded: u64,
+    /// Bumped each time `load_older` prepends an earlier page without replacing the live tail.
+    pub prepended: u64,
     pub(super) load: u64,
     /// A `sessions.get` is under way; its snapshot may predate events that arrive meanwhile.
     pub(super) fetching: bool,
@@ -65,6 +67,10 @@ pub struct ChatModel {
 impl ChatModel {
     pub fn busy(&self) -> bool {
         self.view.as_ref().is_some_and(ChatView::busy)
+    }
+
+    pub fn fetching(&self) -> bool {
+        self.fetching
     }
 }
 

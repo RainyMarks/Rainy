@@ -9,10 +9,13 @@ mod composer_view;
 mod drafts;
 mod empty_state;
 mod model_card;
+mod search;
 mod suggestions;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::GlobalState;
@@ -34,7 +37,7 @@ pub(crate) use model_card::{short_model_name, thinking_label};
 use suggestions::Suggestion;
 
 use crate::i18n::{self, Locale};
-use crate::store::chat::ChatView;
+use crate::store::chat::{ChatView, INITIAL_ENTRIES, SELECTED_CHAT_MAX_BYTES, SELECTED_CHAT_MAX_ENTRIES};
 use crate::store::ide::Ide;
 use crate::store::{ChatModel, Store, StoreEvent};
 use crate::ui::optics::backdrop::PetActivity;
@@ -120,10 +123,122 @@ pub(super) fn should_celebrate_pet(
         && next.clean_idle
 }
 
-/// A real entry id survives prepending a page even when the first visible turn was incomplete.
+/// A real entry id (plus optional chunk block key) survives prepending a page even when a long turn is split.
 struct Anchor {
     key: SharedString,
+    block_key: Option<SharedString>,
     offset: Pixels,
+}
+
+/// Cache/deduplication key for `session.contextBreakdown`, intentionally decoupled from streaming `view.revision`
+/// so 20 Hz token deltas do not spam breakdown RPCs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BreakdownKey {
+    pub session_id: String,
+    pub entry_count: usize,
+    pub context_tokens: u64,
+}
+
+impl BreakdownKey {
+    pub(super) fn of(session_id: String, entry_count: usize, context_tokens: f64) -> Self {
+        Self {
+            session_id,
+            entry_count,
+            context_tokens: context_tokens.max(0.0).round() as u64,
+        }
+    }
+}
+
+/// Minimal `ListState` update required to transition from `old_rows` to `new_rows` without dropping measured heights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListPlan {
+    Reset { count: usize },
+    Splice { old_range: Range<usize>, new_count: usize, remeasure_header: bool },
+    Remeasure(Range<usize>),
+    None,
+}
+
+fn row_visually_same(a: &TurnRow, b: &TurnRow) -> bool {
+    a.key == b.key
+        && a.chunk_index == b.chunk_index
+        && a.chunk_count == b.chunk_count
+        && a.block_offset == b.block_offset
+        && Arc::ptr_eq(&a.blocks, &b.blocks)
+        && a.user == b.user
+        && a.live == b.live
+        && a.footer == b.footer
+        && a.fold_duration_ms == b.fold_duration_ms
+        && a.copy == b.copy
+        && a.answer_from == b.answer_from
+        && a.work_steps == b.work_steps
+        && a.summary == b.summary
+        && a.waiting.is_some() == b.waiting.is_some()
+        && a.compacting == b.compacting
+}
+
+fn plan_list_update(
+    old_rows: &[TurnRow],
+    old_header: usize,
+    new_rows: &[TurnRow],
+    new_header: usize,
+    replaced: bool,
+    older_changed: bool,
+) -> ListPlan {
+    let old_count = old_rows.len() + old_header;
+    let new_count = new_rows.len() + new_header;
+    if replaced || old_count == 0 || new_count == 0 {
+        return ListPlan::Reset { count: new_count };
+    }
+    let min_len = old_rows.len().min(new_rows.len());
+    let mut prefix = 0;
+    while prefix < min_len && row_visually_same(&old_rows[prefix], &new_rows[prefix]) {
+        prefix += 1;
+    }
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0;
+    while suffix < max_suffix
+        && row_visually_same(&old_rows[old_rows.len() - 1 - suffix], &new_rows[new_rows.len() - 1 - suffix])
+    {
+        suffix += 1;
+    }
+
+    let old_diff_start = prefix;
+    let old_diff_end = old_rows.len() - suffix;
+    let new_diff_start = prefix;
+    let new_diff_end = new_rows.len() - suffix;
+
+    if old_header != new_header {
+        // Header inserted or removed (e.g. `load_older` reached start, or sliding-window trim enabled `load_older`).
+        // Splice from index 0 through the changed prefix while preserving every measured height in `suffix`.
+        let old_splice_end = old_header + old_diff_end;
+        let new_splice_count = new_header + new_diff_end;
+        return ListPlan::Splice {
+            old_range: 0..old_splice_end,
+            new_count: new_splice_count,
+            remeasure_header: false,
+        };
+    }
+
+    let old_span = old_diff_end - old_diff_start;
+    let new_span = new_diff_end - new_diff_start;
+    if old_span == 0 && new_span == 0 {
+        return if older_changed && new_header > 0 { ListPlan::Remeasure(0..1) } else { ListPlan::None };
+    }
+    let list_start = old_header + old_diff_start;
+    let list_end = old_header + old_diff_end;
+    if old_span == new_span {
+        if older_changed && new_header > 0 && list_start == 0 {
+            ListPlan::Remeasure(0..list_end)
+        } else {
+            ListPlan::Remeasure(list_start..list_end)
+        }
+    } else {
+        ListPlan::Splice {
+            old_range: list_start..list_end,
+            new_count: new_span,
+            remeasure_header: older_changed && new_header > 0,
+        }
+    }
 }
 
 /// The row above the turns of a chat whose older entries are not loaded.
@@ -131,6 +246,7 @@ struct Anchor {
 struct OlderRow {
     loading: bool,
     error: Option<SharedString>,
+    earlier_count: Option<usize>,
 }
 
 pub struct ChatPane {
@@ -183,6 +299,8 @@ pub struct ChatPane {
     older: Option<OlderRow>,
     /// The chat's `loaded` count the rows were built from; another one means a new snapshot replaced it.
     loaded: u64,
+    /// The chat's `prepended` count the rows were built from; another one means `load_older` prepended a page.
+    prepended: u64,
     /// Where the reader was when older messages were asked for, to stay there once they arrive.
     anchor: Option<Anchor>,
     list: ListState,
@@ -199,10 +317,10 @@ pub struct ChatPane {
     error_open: bool,
     background_scroll: ScrollHandle,
     queue_scroll: ScrollHandle,
-    /// Cached `session.contextBreakdown` result keyed by `(session_id, chat_revision)`.
-    breakdown: Option<(String, u64, Result<ContextBreakdown, SharedString>)>,
+    /// Cached `session.contextBreakdown` result keyed by `(session_id, entry_count, context_tokens)`.
+    breakdown: Option<(BreakdownKey, Result<ContextBreakdown, SharedString>)>,
     /// In-flight `session.contextBreakdown` request key to deduplicate triggers.
-    breakdown_loading: Option<(String, u64)>,
+    breakdown_loading: Option<BreakdownKey>,
     /// Drawn as the middle of Agent mode rather than as the IDE's side pane.
     wide: bool,
     /// The optical look's page clock and usage overview, made the first time a new chat shows them.
@@ -223,6 +341,15 @@ pub struct ChatPane {
     workspace_sig: Option<(String, String, bool)>,
     collaboration: Option<Entity<collaboration::Collaboration>>,
     collab_visible: bool,
+    /// Inline in-chat search (`Ctrl+F`) state.
+    search: search::ChatSearch,
+    /// Whether the Turn Timeline / Outline popover is currently open.
+    outline_open: bool,
+    outline_scroll: ScrollHandle,
+    /// Entry id currently highlighted from a search match or outline jump.
+    highlighted_entry: Option<SharedString>,
+    /// Entry id awaiting an in-flight snapshot or `sessions.history` `around` load before scrolling.
+    pending_jump: Option<search::PendingJump>,
     _subscriptions: Vec<Subscription>,
     chat_subscription: Option<Subscription>,
 }
@@ -253,10 +380,12 @@ impl ChatPane {
         });
         let placeholder = tr(cx, "chat.placeholder");
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(placeholder));
+        let (search, search_subscription) = search::ChatSearch::new(window, cx);
         let pane = cx.weak_entity();
         let ide = Ide::global(cx);
         let initial_workspace_sig = ide.read(cx).workspace.as_ref().map(|w| (w.workspace_id.clone(), w.title.clone(), ide.read(cx).collaborating()));
         let subscriptions = vec![
+            search_subscription,
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
                 // Shift+Enter: the text area has put in a line break, and still reports the key; it sends nothing.
                 InputEvent::PressEnter { shift: true, .. } => {}
@@ -276,7 +405,11 @@ impl ChatPane {
             }),
             // Keys the text area would otherwise take: the suggestion list's arrows, Esc, pasted images.
             cx.intercept_keystrokes(move |event, window, cx| {
-                let _ = pane.update(cx, |this, cx| this.intercept(&event.keystroke, window, cx));
+                let _ = pane.update(cx, |this, cx| {
+                    if !this.intercept_search_and_outline(&event.keystroke, window, cx) {
+                        this.intercept(&event.keystroke, window, cx);
+                    }
+                });
             }),
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
                 StoreEvent::SelectionChanged => {
@@ -285,6 +418,7 @@ impl ChatPane {
                 }
                 StoreEvent::PrefsChanged => {
                     this.update_placeholder(window, cx);
+                    this.update_search_placeholder(window, cx);
                     // Preferences arrive after every (re)connect, when the default mode can be read too.
                     this.read_default_permission(cx);
                     this.rebuild(cx);
@@ -365,6 +499,7 @@ impl ChatPane {
             header: 0,
             older: None,
             loaded: 0,
+            prepended: 0,
             anchor: None,
             list,
             scrolled_up: false,
@@ -389,6 +524,11 @@ impl ChatPane {
             workspace_sig: initial_workspace_sig,
             collaboration: None,
             collab_visible: false,
+            search,
+            outline_open: false,
+            outline_scroll: ScrollHandle::new(),
+            highlighted_entry: None,
+            pending_jump: None,
             _subscriptions: subscriptions,
             chat_subscription: None,
         };
@@ -454,6 +594,7 @@ impl ChatPane {
             self.selection_started = selected.as_ref().map(|_| Instant::now());
         }
         self.swap_draft(selected.clone(), window, cx);
+        self.reset_search_and_outline(window, cx);
         let chat = selected.map(|id| self.store.update(cx, |store, cx| store.chat(&id, cx)));
         self.chat_subscription = chat.as_ref().map(|chat| cx.observe(chat, |this, _, cx| this.rebuild(cx)));
         self.chat = chat;
@@ -461,6 +602,10 @@ impl ChatPane {
         // The rows `rebuild_rows` may reuse are only ever this chat's.
         self.rows = Rc::default();
         self.row_count = 0;
+        self.header = 0;
+        self.older = None;
+        self.loaded = 0;
+        self.prepended = 0;
         self.anchor = None;
         self.error_open = false;
         self.approval_shown = None;
@@ -518,24 +663,98 @@ impl ChatPane {
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
         let locale = self.store.read(cx).locale();
-        let (loaded, older) = self.chat.as_ref().map_or((0, None), |chat| {
+        let (loaded, prepended, older, fetching_or_loading, detached_tail) = self.chat.as_ref().map_or((0, 0, None, false, false), |chat| {
             let chat = chat.read(cx);
             let truncated = chat.view.as_ref().is_some_and(|view| view.truncated);
-            (chat.loaded, truncated.then(|| OlderRow { loading: chat.loading_older, error: chat.error.clone() }))
+            let earlier_count = chat.view.as_ref().and_then(|view| view.earlier_count);
+            let detached = chat.view.as_ref().is_some_and(|view| view.detached_tail);
+            (
+                chat.loaded,
+                chat.prepended,
+                truncated.then(|| OlderRow { loading: chat.loading_older, error: chat.error.clone(), earlier_count }),
+                chat.loading_older,
+                detached,
+            )
         });
-        let old = self.row_count;
-        // A new snapshot (older messages, a reload after a reconnect) replaces every row; the reader stays at the
-        // turn they were at unless they follow the latest output.
-        let replaced = old > 0 && loaded != self.loaded;
-        let anchor = if replaced { self.anchor.take().or_else(|| if self.list.is_following_tail() { None } else { self.reading_position() }) } else { None };
+        let old_count = self.row_count;
+        let old_header = self.header;
+        // Full snapshot loads (`sessions.get`) replace every row; `load_older` (`prepended`) splices incrementally.
+        let replaced = old_count > 0 && loaded != self.loaded;
+        let is_prepend = !replaced && old_count > 0 && prepended != self.prepended;
+
+        // O(1) fast path for pure streaming tail updates (no scan of `self.rows`, no splice).
+        if !replaced
+            && !is_prepend
+            && loaded == self.loaded
+            && !self.rows.is_empty()
+            && let Some(view) = self.chat.as_ref().and_then(|chat| chat.read(cx).view.as_ref())
+            && update_stream_tail(view, locale, self.rows_revision, &mut self.rows)
+        {
+            self.rows_revision = view.revision;
+            let older = older.filter(|_| !self.rows.is_empty());
+            let older_changed = older != self.older;
+            self.older = older;
+            if self.row_count > 0 {
+                self.list.remeasure_items(self.row_count - 1..self.row_count);
+            }
+            if older_changed && self.header > 0 {
+                self.list.remeasure_items(0..1);
+            }
+            self.scrolled_up = self.compute_scrolled_up();
+            cx.notify();
+            return;
+        }
+
+        // Safe sliding-window head trim on the selected chat when following tail and exceeding memory ceiling:
+        // drops oldest whole turns back to the Host and re-enables `Load earlier`.
+        if !replaced
+            && !is_prepend
+            && !fetching_or_loading
+            && !detached_tail
+            && self.list.is_following_tail()
+            && !self.scrolled_up
+            && let Some(chat) = self.chat.clone()
+        {
+            let (max_bytes, max_entries) = if rainy_carrier::diagnostics::low_memory() {
+                (SELECTED_CHAT_MAX_BYTES / 3, SELECTED_CHAT_MAX_ENTRIES / 3)
+            } else {
+                (SELECTED_CHAT_MAX_BYTES, SELECTED_CHAT_MAX_ENTRIES)
+            };
+            let over_budget = chat
+                .read(cx)
+                .view
+                .as_ref()
+                .is_some_and(|v| v.entry_bytes > max_bytes || v.snapshot.entries.len() > max_entries);
+            if over_budget {
+                chat.update(cx, |chat, _| {
+                    if let Some(view) = &mut chat.view {
+                        view.trim_head_to_budget(max_bytes, max_entries, INITIAL_ENTRIES);
+                    }
+                });
+            }
+        }
+
+        let older = self.chat.as_ref().and_then(|chat| {
+            let chat = chat.read(cx);
+            let view = chat.view.as_ref()?;
+            view.truncated.then(|| OlderRow {
+                loading: chat.loading_older,
+                error: chat.error.clone(),
+                earlier_count: view.earlier_count,
+            })
+        });
+        let anchor = if replaced || is_prepend {
+            self.anchor.take().or_else(|| if self.list.is_following_tail() { None } else { self.reading_position() })
+        } else {
+            None
+        };
+        let old_rows = self.rows.clone();
         if loaded != self.loaded {
-            // Rows of an older snapshot are not reused: the turn its window cut short is whole in the new one.
+            // Rows of an older snapshot are not reused when a full `sessions.get` replaced the view.
             self.rows = Rc::default();
         }
         if let Some(view) = self.chat.as_ref().and_then(|chat| chat.read(cx).view.as_ref()) {
-            if !update_stream_tail(view, locale, self.rows_revision, &mut self.rows) {
-                self.rows = Rc::new(rebuild_rows(view, locale, &self.rows));
-            }
+            self.rows = Rc::new(rebuild_rows(view, locale, &self.rows));
             self.rows_revision = view.revision;
         } else {
             self.rows = Rc::default();
@@ -545,49 +764,69 @@ impl ChatPane {
         let count = self.rows.len() + header;
         let older_changed = older != self.older;
         self.loaded = loaded;
+        self.prepended = prepended;
         self.older = older;
         self.header = header;
         self.row_count = count;
-        if replaced {
-            self.list.reset(count);
-            match anchor.and_then(|anchor| self.offset_of(&anchor)) {
-                Some(offset) => self.list.scroll_to(offset),
-                None => self.list.set_follow_mode(FollowMode::Tail),
+
+        match plan_list_update(&old_rows, old_header, &self.rows, header, replaced, older_changed) {
+            ListPlan::Reset { count } => {
+                self.list.reset(count);
+                match anchor.and_then(|anchor| self.offset_of(&anchor)) {
+                    Some(offset) => self.list.scroll_to(offset),
+                    None => self.list.set_follow_mode(FollowMode::Tail),
+                }
             }
-        } else if old > 0 && count > old {
-            self.list.remeasure_items(old - 1..old);
-            self.list.splice(old..old, count - old);
-        } else if count != old {
-            self.list.reset(count);
-            self.list.set_follow_mode(FollowMode::Tail);
-        } else if count > 0 {
-            // Only the last turn changes while a reply streams.
-            self.list.remeasure_items(count - 1..count);
+            ListPlan::Splice { old_range, new_count, remeasure_header } => {
+                self.list.splice(old_range, new_count);
+                if remeasure_header && header > 0 {
+                    self.list.remeasure_items(0..1);
+                }
+                if is_prepend
+                    && let Some(offset) = anchor.and_then(|anchor| self.offset_of(&anchor))
+                {
+                    self.list.scroll_to(offset);
+                }
+            }
+            ListPlan::Remeasure(range) => {
+                self.list.remeasure_items(range);
+                if older_changed && header > 0 {
+                    self.list.remeasure_items(0..1);
+                }
+                if is_prepend
+                    && let Some(offset) = anchor.and_then(|anchor| self.offset_of(&anchor))
+                {
+                    self.list.scroll_to(offset);
+                }
+            }
+            ListPlan::None => {}
         }
-        if older_changed && !replaced {
-            // The load-older row shows its spinner or why the load failed; a failed load leaves no place to return to.
-            if header > 0 && count == old {
-                self.list.remeasure_items(0..1);
-            }
-            if self.older.as_ref().is_none_or(|older| !older.loading) {
-                self.anchor = None;
-            }
+        if older_changed && !replaced && !is_prepend && self.older.as_ref().is_none_or(|older| !older.loading) {
+            self.anchor = None;
+        }
+        if self.resolve_pending_jump(cx) {
+            return;
         }
         self.scrolled_up = self.compute_scrolled_up();
         cx.notify();
     }
 
-    /// Prefer the first message of the visible turn, even for a single long turn split over pages.
+    /// Prefer the first message (and chunk block key) of the visible row, surviving page prepends and split turns.
     fn reading_position(&self) -> Option<Anchor> {
         let top = self.list.logical_scroll_top();
         let row = self.rows.get(top.item_ix.saturating_sub(self.header))?;
         let offset = if top.item_ix >= self.header { top.offset_in_item } else { px(0.) };
-        Some(Anchor { key: row.source.entries.first()?.clone(), offset })
+        let block_key = row.blocks.first().and_then(|block| block.anchor_key());
+        Some(Anchor { key: row.source.entries.first()?.clone(), block_key, offset })
     }
 
     /// Where `anchor` is in the current rows.
     fn offset_of(&self, anchor: &Anchor) -> Option<ListOffset> {
-        let index = self.rows.iter().position(|row| row.source.entries.contains(&anchor.key))?;
+        let index = anchor
+            .block_key
+            .as_ref()
+            .and_then(|bk| self.rows.iter().position(|row| row.blocks.iter().any(|b| b.anchor_key().as_ref() == Some(bk))))
+            .or_else(|| self.rows.iter().position(|row| row.source.entries.contains(&anchor.key)))?;
         Some(ListOffset { item_ix: index + self.header, offset_in_item: anchor.offset })
     }
 
@@ -607,14 +846,25 @@ impl ChatPane {
         if let Some(base) = key.strip_suffix("#open").or_else(|| key.strip_suffix("#shut")) {
             expanded.remove(format!("{base}#open").as_str());
             expanded.remove(format!("{base}#shut").as_str());
-            expanded.insert(key);
+            expanded.insert(key.clone());
         } else if !expanded.remove(&key) {
-            expanded.insert(key);
+            expanded.insert(key.clone());
         }
         self.expanded = Rc::new(expanded);
         // The clicked row grows or shrinks below the reader's position, which stays where it is.
+        // Compact step folds (`steps:<turn_key>`) span all chunks of a split turn, so remeasure the full turn span.
         let top = self.list.logical_scroll_top();
-        self.list.remeasure_items(row..row + 1);
+        if let Some(turn_key) = key.strip_prefix("steps:")
+            && let Some(start) = self.rows.iter().position(|r| r.turn_key.as_ref() == turn_key)
+        {
+            let mut end = start + 1;
+            while self.rows.get(end).is_some_and(|r| r.turn_key.as_ref() == turn_key) {
+                end += 1;
+            }
+            self.list.remeasure_items(self.header + start..self.header + end);
+        } else {
+            self.list.remeasure_items(row..row + 1);
+        }
         if top.item_ix < self.list.item_count() {
             self.list.scroll_to(top);
         }
@@ -685,7 +935,7 @@ impl ChatPane {
     }
 
     fn notify_pet_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.suppress_typing_notify || self.composer.read(cx).value().is_empty() {
+        if self.suppress_typing_notify || self.composer.read(cx).text().len() == 0 {
             return;
         }
         if self.optics_shown
@@ -740,10 +990,7 @@ impl ChatPane {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.list.set_follow_mode(FollowMode::Tail);
-                this.list.scroll_to_end();
-                this.scrolled_up = false;
-                cx.notify();
+                this.back_to_latest(cx);
             }))
             .child(Icon::new(IconName::ArrowDown).xsmall())
             .child(i18n::text(locale, "chat.backToLatest"));
@@ -895,10 +1142,21 @@ impl Render for ChatPane {
                 None => self.render_empty(cx).into_any_element(),
             }
         } else {
+            let detached_tail = self.is_detached_tail(cx);
             let scrolled_up = self.compute_scrolled_up();
             self.scrolled_up = scrolled_up;
             let header = self.header;
-            let older = self.older.clone().filter(|_| header > 0).map(|older| (older, tr(cx, "chat.loadOlder")));
+            let older = self.older.clone().filter(|_| header > 0).map(|older| {
+                let label = match older.earlier_count.filter(|&count| count > 0) {
+                    Some(count) => crate::ui::trf(cx, "chat.loadOlderCount", &[("count", &count)]),
+                    None => tr(cx, "chat.loadOlder"),
+                };
+                (older, label)
+            });
+            let highlighted_row = self
+                .highlighted_entry
+                .as_deref()
+                .and_then(|id| search::find_row_for_entry(&rows, id).map(|target| target.row_index));
             let pane = cx.weak_entity();
             // Reserve bottom scroll clearance when MiniPet stands on the composer edge so the last turn stays clear.
             let bottom_pad = if show_mini_pet { pet::mini_size().1.ceil() + 4. } else { 8. };
@@ -908,15 +1166,22 @@ impl Render for ChatPane {
                 {
                     render_older(older, label.clone(), pane.clone(), cx)
                 } else {
-                    let render_ctx = TurnRender { expanded: &expanded, toggle: &toggle, fork: &fork, style: &style };
-                    render_turn(&rows[index - header], index, &render_ctx, window, cx)
+                    let row_idx = index - header;
+                    let render_ctx = TurnRender {
+                        expanded: &expanded,
+                        toggle: &toggle,
+                        fork: &fork,
+                        style: &style,
+                        highlighted: highlighted_row == Some(row_idx),
+                    };
+                    render_turn(&rows[row_idx], index, &render_ctx, window, cx)
                 };
                 if wide { centered(row) } else { row }
             })
             .size_full()
             .pt_2()
             .pb(px(bottom_pad));
-            let to_latest = self.render_to_latest(scrolled_up, locale, window, cx);
+            let to_latest = self.render_to_latest(scrolled_up || detached_tail, locale, window, cx);
             div()
                 .id("transcript")
                 .relative()
@@ -967,13 +1232,23 @@ impl Render for ChatPane {
                     }
                 })
         });
+        let search_bar = self.render_search_bar(locale, cx);
+        let detached_banner = self.render_detached_banner(locale, cx);
+        let outline_popover = self.render_outline_popover(locale, cx);
         v_flex()
+            .relative()
             .size_full()
+            .key_context("ChatPane")
+            .on_action(cx.listener(|this, _: &crate::ui::ide::FindInChat, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::ui::ide::ToggleChatOutline, window, cx| this.toggle_outline(window, cx)))
             .bg(cx.theme().background)
             .when(!wide, |this| this.child(self.render_header(cx)))
             .children(self.team_navigation(cx))
+            .children(search_bar)
+            .children(detached_banner)
             .child(body)
             .when_some(below, |this, below| this.child(h_flex().w_full().flex_shrink_0().justify_center().child(below)))
+            .children(outline_popover)
             .into_any_element()
     }
 }
@@ -999,4 +1274,100 @@ fn render_older(older: &OlderRow, label: SharedString, pane: WeakEntity<ChatPane
 
 pub(super) fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+    use serde_json::json;
+
+    use super::*;
+    use crate::ui::transcript::build_rows;
+
+    fn make_view(entries: Value, has_earlier: bool) -> ChatView {
+        ChatView::new(
+            serde_json::from_value(json!({
+                "summary": {"id": "s", "workspaceId": null, "cwd": "/p", "title": "t", "createdAt": 1, "updatedAt": 2,
+                            "archived": false, "pinned": false, "status": "idle"},
+                "entries": entries, "model": null, "queue": [], "context": null, "streaming": null,
+                "runningTools": [], "permission": "ask", "approvals": [], "background": [],
+                "hasEarlier": has_earlier
+            }))
+            .unwrap(),
+            false,
+        )
+    }
+
+    #[test]
+    fn plan_list_update_splices_prepends_trims_and_preserves_existing_rows() {
+        // Start with 2 loaded turns and `has_earlier = true` (header = 1).
+        let mut view = make_view(json!([
+            {"id": "u3", "kind": "user", "ts": 3, "text": "third"},
+            {"id": "u4", "kind": "user", "ts": 4, "text": "fourth"},
+        ]), true);
+        let old_rows = build_rows(&view, Locale::En);
+        assert_eq!(old_rows.len(), 2);
+
+        // Prepend 2 older turns with more earlier history remaining (`header: 1 -> 1`):
+        // must splice ONLY `1..1` with 2 new items, preserving measured heights of `u3` and `u4`.
+        view.prepend(rainy_protocol::HistoryPage {
+            entries: serde_json::from_value(json!([
+                {"id": "u1", "kind": "user", "ts": 1, "text": "first"},
+                {"id": "u2", "kind": "user", "ts": 2, "text": "second"},
+            ])).unwrap(),
+            has_earlier: true,
+            earlier_count: Some(1),
+        });
+        let prepended_rows = rebuild_rows(&view, Locale::En, &old_rows);
+        assert_eq!(prepended_rows.len(), 4);
+        assert!(Arc::ptr_eq(&prepended_rows[2].blocks, &old_rows[0].blocks));
+        assert_eq!(
+            plan_list_update(&old_rows, 1, &prepended_rows, 1, false, false),
+            ListPlan::Splice { old_range: 1..1, new_count: 2, remeasure_header: false }
+        );
+
+        // Reaching the start of history (`header: 1 -> 0`) with one more prepended turn splices `0..1` with 1 item.
+        view.prepend(rainy_protocol::HistoryPage {
+            entries: serde_json::from_value(json!([{"id": "u0", "kind": "user", "ts": 0, "text": "zero"}])).unwrap(),
+            has_earlier: false,
+            earlier_count: Some(0),
+        });
+        let reached_start = rebuild_rows(&view, Locale::En, &prepended_rows);
+        assert_eq!(
+            plan_list_update(&prepended_rows, 1, &reached_start, 0, false, true),
+            ListPlan::Splice { old_range: 0..1, new_count: 1, remeasure_header: false }
+        );
+
+        // Sliding-window head trim dropping `u0..u2` and re-enabling header (`0 -> 1`) splices `0..3` with 1 header.
+        let trimmed_rows = reached_start[3..].to_vec();
+        assert_eq!(
+            plan_list_update(&reached_start, 0, &trimmed_rows, 1, false, true),
+            ListPlan::Splice { old_range: 0..3, new_count: 1, remeasure_header: false }
+        );
+
+        // Full snapshot reload (`replaced = true`) resets the list.
+        assert_eq!(
+            plan_list_update(&old_rows, 1, &prepended_rows, 1, true, false),
+            ListPlan::Reset { count: 5 }
+        );
+    }
+
+    #[test]
+    fn breakdown_key_ignores_streaming_revisions_and_tracks_entries_and_tokens() {
+        let mut chat = make_view(json!([{"id": "u1", "kind": "user", "ts": 1, "text": "hi"}]), false);
+        let k1 = BreakdownKey::of("s".into(), chat.snapshot.entries.len(), 1234.4);
+        // Streaming ticks bump `chat.revision` without changing `entries.len()` or `context_tokens`.
+        let msg: rainy_protocol::AssistantMessage = serde_json::from_value(json!({
+            "role": "assistant", "content": [{"type": "text", "text": "a"}], "api": "x", "provider": "p", "model": "m",
+            "stopReason": "pending", "timestamp": 2,
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                      "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+        })).unwrap();
+        chat.apply_stream(rainy_protocol::StreamUpdate::Whole(Some(Box::new(msg))));
+        let k2 = BreakdownKey::of("s".into(), chat.snapshot.entries.len(), 1234.2);
+        assert_eq!(k1, k2);
+        // New entry or context token change invalidates the key.
+        assert_ne!(k1, BreakdownKey::of("s".into(), chat.snapshot.entries.len() + 1, 1234.0));
+        assert_ne!(k1, BreakdownKey::of("s".into(), chat.snapshot.entries.len(), 2000.0));
+    }
 }

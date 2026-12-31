@@ -1,18 +1,23 @@
 //! One chat as the interface sees it, kept current from Host events (`src/renderer/chat/chat-store.ts`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use rainy_protocol::{
-    AssistantMessage, SessionEntryEvent, SessionSnapshot, SessionStateEvent, SessionToolEvent, StreamUpdate,
-    StreamBuffer, TranscriptEntry,
+    AssistantBlock, AssistantMessage, SessionEntryEvent, SessionSnapshot, SessionStateEvent, SessionToolEvent, StreamBuffer, StreamUpdate, TranscriptEntry,
 };
 use regex::Regex;
 use serde_json::Value;
 
 /// Entries loaded when a chat opens; older ones load on demand.
 pub const INITIAL_ENTRIES: usize = 400;
+/// Entries requested when jumping around an older search match or outline anchor.
+pub const AROUND_ENTRIES: usize = 200;
+/// Soft in-memory ceilings for the active chat's loaded transcript window before older head turns are trimmed
+/// back to the Host (re-enabling `Load earlier`).
+pub const SELECTED_CHAT_MAX_BYTES: usize = 24 << 20;
+pub const SELECTED_CHAT_MAX_ENTRIES: usize = 2400;
 
 /// Live output of a running tool.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -38,6 +43,10 @@ pub struct ChatView {
     pub tools: BTreeMap<String, RunningTool>,
     /// Entries before the loaded window exist on the Host.
     pub truncated: bool,
+    /// Exact number of entries strictly before the loaded window, when reported by the Host.
+    pub earlier_count: Option<usize>,
+    /// True when viewing a historical `around` window that is detached from the live tail.
+    pub detached_tail: bool,
     /// Approximate in-memory size of the loaded transcript.
     pub entry_bytes: usize,
     /// Bumped on every change, so views can tell whether to rebuild.
@@ -50,12 +59,14 @@ pub struct ChatView {
     pub thinking_since: Option<(String, std::time::Instant)>,
     /// When the chat last changed: while it runs with nothing streaming, how long it has waited for the agent.
     pub changed_at: std::time::Instant,
-    /// O(1) entry-id membership set for incremental deduplication.
-    entry_ids: HashSet<String>,
+    /// O(1) entry-id -> index map for incremental deduplication and direct preview lookup.
+    entry_index: HashMap<String, usize>,
     /// Tool call ids undone by `context` entries, maintained incrementally to avoid O(N) scans during streaming.
     reverted_ids: HashSet<String>,
     /// Incrementally maintained turn boundaries over `snapshot.entries`.
     turn_ranges: Vec<TurnRange>,
+    /// Entry id of the newest compaction checkpoint in the loaded window ("active context starts here").
+    latest_compaction_id: Option<String>,
 }
 
 impl ChatView {
@@ -68,19 +79,40 @@ impl ChatView {
         }
         let tools = snapshot.running_tools.iter().map(|id| (id.clone(), RunningTool::default())).collect();
         let truncated = snapshot.has_earlier.unwrap_or(!whole && snapshot.entries.len() >= INITIAL_ENTRIES);
+        let earlier_count = if truncated { snapshot.earlier_count.filter(|&n| n > 0) } else { Some(0) };
         let entry_bytes = snapshot.entries.iter().map(TranscriptEntry::estimated_bytes).sum();
-        let mut entry_ids = HashSet::with_capacity(snapshot.entries.len());
+        let mut entry_index = HashMap::with_capacity(snapshot.entries.len());
         let mut reverted_ids = HashSet::new();
         let mut turn_ranges: Vec<TurnRange> = Vec::new();
+        let mut latest_compaction_id = None;
         for (idx, entry) in snapshot.entries.iter().enumerate() {
-            entry_ids.insert(entry.id().to_owned());
+            entry_index.insert(entry.id().to_owned(), idx);
             if let TranscriptEntry::Context { reverted: Some(ids), .. } = entry {
                 reverted_ids.extend(ids.iter().cloned());
+            }
+            if let TranscriptEntry::Compaction { id, .. } = entry {
+                latest_compaction_id = Some(id.clone());
             }
             push_turn_range(&mut turn_ranges, &snapshot.entries, idx);
         }
         let stream = snapshot.streaming.take().map(StreamBuffer::new);
-        Self { snapshot, tools, truncated, entry_bytes, revision: 0, stream, tail_since: None, thinking_since: None, changed_at: std::time::Instant::now(), entry_ids, reverted_ids, turn_ranges }
+        Self {
+            snapshot,
+            tools,
+            truncated,
+            earlier_count,
+            detached_tail: false,
+            entry_bytes,
+            revision: 0,
+            stream,
+            tail_since: None,
+            thinking_since: None,
+            changed_at: std::time::Instant::now(),
+            entry_index,
+            reverted_ids,
+            turn_ranges,
+            latest_compaction_id,
+        }
     }
 
     pub fn streaming(&self) -> Option<&AssistantMessage> {
@@ -92,14 +124,38 @@ impl ChatView {
     }
 
     pub fn has_entry(&self, id: &str) -> bool {
-        self.entry_ids.contains(id)
+        self.entry_index.contains_key(id)
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&TranscriptEntry> {
+        self.entry_index.get(id).and_then(|&idx| self.snapshot.entries.get(idx))
+    }
+
+    pub fn latest_compaction_id(&self) -> Option<&str> {
+        self.latest_compaction_id.as_deref()
     }
 
     /// Earlier pages never replace the live tail, running tools, approval state or streaming offsets.
-    pub fn prepend(&mut self, mut page: rainy_protocol::HistoryPage) {
-        page.entries.retain(|entry| self.entry_ids.insert(entry.id().to_owned()));
-        self.truncated = page.has_earlier && !page.entries.is_empty();
+    /// Returns the number of newly prepended entries.
+    pub fn prepend(&mut self, mut page: rainy_protocol::HistoryPage) -> usize {
+        let mut seen = HashSet::with_capacity(page.entries.len());
+        page.entries.retain(|entry| !self.entry_index.contains_key(entry.id()) && seen.insert(entry.id().to_owned()));
+        let added = page.entries.len();
+        self.truncated = page.has_earlier && added > 0;
         self.snapshot.has_earlier = Some(self.truncated);
+        self.earlier_count = if !self.truncated {
+            Some(0)
+        } else if let Some(count) = page.earlier_count {
+            (count > 0).then_some(count)
+        } else {
+            self.earlier_count.map(|prev| prev.saturating_sub(added)).filter(|&n| n > 0)
+        };
+        self.snapshot.earlier_count = self.earlier_count;
+        if added == 0 {
+            self.tail_since = None;
+            self.revision += 1;
+            return 0;
+        }
         for entry in &mut page.entries {
             if let Some(link) = &self.snapshot.summary.swarm {
                 restore_board_context(entry, link.coordinator == self.snapshot.summary.id);
@@ -109,14 +165,139 @@ impl ChatView {
             }
             self.entry_bytes += entry.estimated_bytes();
         }
+        if self.latest_compaction_id.is_none() {
+            self.latest_compaction_id = page.entries.iter().rev().find_map(|entry| match entry {
+                TranscriptEntry::Compaction { id, .. } => Some(id.clone()),
+                _ => None,
+            });
+        }
         page.entries.append(&mut self.snapshot.entries);
         self.snapshot.entries = page.entries;
-        self.turn_ranges.clear();
-        for idx in 0..self.snapshot.entries.len() {
-            push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
-        }
+        self.rebuild_indices();
         self.tail_since = None;
         self.revision += 1;
+        added
+    }
+
+    /// Replace (or stitch when overlapping the live tail) the loaded transcript window with an `around` history slice.
+    /// When the slice does not reach the current live tail, marks `detached_tail = true` so live appends never create a gap.
+    pub fn apply_around(&mut self, mut page: rainy_protocol::HistoryPage) {
+        if let Some(link) = &self.snapshot.summary.swarm {
+            let coordinator = link.coordinator == self.snapshot.summary.id;
+            for entry in &mut page.entries {
+                restore_board_context(entry, coordinator);
+            }
+        }
+        let stitched = if !self.detached_tail {
+            page.entries
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(page_idx, entry)| {
+                    self.entry_index.get(entry.id()).copied().map(|cur_idx| (page_idx, cur_idx))
+                })
+                .filter(|&(page_idx, cur_idx)| {
+                    let tail_after = self.snapshot.entries.len().saturating_sub(cur_idx + 1);
+                    page_idx + 1 + tail_after <= SELECTED_CHAT_MAX_ENTRIES
+                })
+        } else {
+            None
+        };
+        if let Some((page_idx, cur_idx)) = stitched {
+            page.entries.truncate(page_idx + 1);
+            let mut tail = self.snapshot.entries.split_off(cur_idx + 1);
+            page.entries.append(&mut tail);
+            self.snapshot.entries = page.entries;
+            self.detached_tail = false;
+        } else {
+            self.snapshot.entries = page.entries;
+            self.detached_tail = true;
+            self.stream = None;
+        }
+        self.truncated = page.has_earlier;
+        self.snapshot.has_earlier = Some(self.truncated);
+        self.earlier_count = if self.truncated { page.earlier_count.filter(|&n| n > 0) } else { Some(0) };
+        self.snapshot.earlier_count = self.earlier_count;
+        self.rebuild_all_metadata();
+        self.tail_since = None;
+        self.revision += 1;
+    }
+
+    /// Drop oldest whole turns from the head of the loaded window when `entry_bytes` or entry count exceeds the
+    /// active-chat ceiling, keeping at least `keep_min_entries` and the final two turns intact. Re-enables
+    /// `truncated` so the user can reload trimmed pages on demand if they scroll back up.
+    /// Returns the number of entries removed from the front.
+    pub fn trim_head_to_budget(&mut self, max_bytes: usize, max_entries: usize, keep_min_entries: usize) -> usize {
+        if self.detached_tail {
+            return 0;
+        }
+        let total_entries = self.snapshot.entries.len();
+        if (self.entry_bytes <= max_bytes && total_entries <= max_entries) || total_entries <= keep_min_entries || self.turn_ranges.len() <= 2 {
+            return 0;
+        }
+        // Apply 25% hysteresis so trimming happens in chunks rather than on every single entry.
+        let target_bytes = max_bytes.saturating_mul(3) / 4;
+        let target_entries = max_entries.saturating_mul(3) / 4;
+        let mut remaining_bytes = self.entry_bytes;
+        let mut cut_entry_idx = 0usize;
+        // Never trim into the last two turns so live/recent context remains whole.
+        let max_cut_turns = self.turn_ranges.len().saturating_sub(2);
+        for turn in self.turn_ranges.iter().take(max_cut_turns) {
+            let start = turn.user.unwrap_or(turn.items.start);
+            let end = turn.items.end;
+            let next_remaining_entries = total_entries.saturating_sub(end);
+            if next_remaining_entries < keep_min_entries {
+                break;
+            }
+            let turn_bytes: usize = self.snapshot.entries[start..end].iter().map(TranscriptEntry::estimated_bytes).sum();
+            remaining_bytes = remaining_bytes.saturating_sub(turn_bytes);
+            cut_entry_idx = end;
+            if remaining_bytes <= target_bytes && next_remaining_entries <= target_entries {
+                break;
+            }
+        }
+        if cut_entry_idx == 0 {
+            return 0;
+        }
+        self.snapshot.entries.drain(0..cut_entry_idx);
+        self.truncated = true;
+        self.snapshot.has_earlier = Some(true);
+        self.earlier_count = self.earlier_count.map(|prev| prev.saturating_add(cut_entry_idx));
+        self.snapshot.earlier_count = self.earlier_count;
+        self.rebuild_all_metadata();
+        self.tail_since = None;
+        self.revision += 1;
+        cut_entry_idx
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.entry_index.clear();
+        self.entry_index.reserve(self.snapshot.entries.len());
+        self.turn_ranges.clear();
+        for (idx, entry) in self.snapshot.entries.iter().enumerate() {
+            self.entry_index.insert(entry.id().to_owned(), idx);
+            push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
+        }
+    }
+
+    fn rebuild_all_metadata(&mut self) {
+        self.entry_index.clear();
+        self.entry_index.reserve(self.snapshot.entries.len());
+        self.reverted_ids.clear();
+        self.turn_ranges.clear();
+        self.entry_bytes = 0;
+        self.latest_compaction_id = None;
+        for (idx, entry) in self.snapshot.entries.iter().enumerate() {
+            self.entry_bytes += entry.estimated_bytes();
+            self.entry_index.insert(entry.id().to_owned(), idx);
+            if let TranscriptEntry::Context { reverted: Some(ids), .. } = entry {
+                self.reverted_ids.extend(ids.iter().cloned());
+            }
+            if let TranscriptEntry::Compaction { id, .. } = entry {
+                self.latest_compaction_id = Some(id.clone());
+            }
+            push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
+        }
     }
 
     pub fn reverted_ids(&self) -> &HashSet<String> {
@@ -156,8 +337,15 @@ impl ChatView {
 
     /// `session.entry`; returns whether anything changed.
     pub fn apply_entry(&mut self, event: SessionEntryEvent) -> bool {
+        if self.detached_tail {
+            // Never append live tail entries onto a detached historical slice; "Back to latest" reloads the tail.
+            if matches!(event.entry, TranscriptEntry::Assistant { .. }) && self.stream.take().is_some() {
+                return self.touched();
+            }
+            return false;
+        }
         let id = event.entry.id().to_owned();
-        if !self.entry_ids.insert(id) {
+        if self.entry_index.contains_key(&id) {
             // Even if this assistant entry was already in the snapshot, receiving it again still settles any stale stream.
             if matches!(event.entry, TranscriptEntry::Assistant { .. }) && self.stream.take().is_some() {
                 return self.touched();
@@ -171,7 +359,11 @@ impl ChatView {
         if let TranscriptEntry::Context { reverted: Some(ids), .. } = &event.entry {
             self.reverted_ids.extend(ids.iter().cloned());
         }
+        if let TranscriptEntry::Compaction { id: compaction_id, .. } = &event.entry {
+            self.latest_compaction_id = Some(compaction_id.clone());
+        }
         let idx = self.snapshot.entries.len();
+        self.entry_index.insert(id, idx);
         self.entry_bytes += event.entry.estimated_bytes();
         self.snapshot.entries.push(event.entry);
         push_turn_range(&mut self.turn_ranges, &self.snapshot.entries, idx);
@@ -180,11 +372,22 @@ impl ChatView {
 
     /// `session.stream`.
     pub fn apply_stream(&mut self, update: StreamUpdate) -> bool {
+        if self.detached_tail {
+            return false;
+        }
         match update {
             StreamUpdate::Whole(None) => false,
             StreamUpdate::Whole(Some(message)) => {
+                // Periodic Host whole-message snapshots that strictly append to the final text/thinking block
+                // preserve `tail_since`, keeping `update_stream_tail` on its O(1) incremental path.
+                let tail_only = self.stream.as_ref().is_some_and(|prev| whole_extends_tail(prev.message(), &message));
+                let since = self.tail_since.unwrap_or(self.revision);
                 self.stream = Some(StreamBuffer::new(*message));
-                self.touched()
+                self.touched();
+                if tail_only {
+                    self.tail_since = Some(since);
+                }
+                true
             }
             // A patch that does not fit (the chat was loaded between two updates) waits for the next whole message.
             StreamUpdate::Patch(patch) => {
@@ -239,6 +442,31 @@ impl ChatView {
         }
         snapshot.summary.status = event.status;
         self.touched()
+    }
+}
+
+/// Whether `next` matches `prev` everywhere except for an append onto the already-visible final text/thinking block.
+fn whole_extends_tail(prev: &AssistantMessage, next: &AssistantMessage) -> bool {
+    if prev.timestamp.to_bits() != next.timestamp.to_bits()
+        || prev.stop_reason != next.stop_reason
+        || prev.error_message != next.error_message
+        || prev.content.is_empty()
+        || prev.content.len() != next.content.len()
+    {
+        return false;
+    }
+    let last = prev.content.len() - 1;
+    if prev.content[..last] != next.content[..last] {
+        return false;
+    }
+    match (&prev.content[last], &next.content[last]) {
+        (AssistantBlock::Text { text: a, .. }, AssistantBlock::Text { text: b, .. }) => {
+            !a.trim().is_empty() && b.starts_with(a.as_str())
+        }
+        (AssistantBlock::Thinking { thinking: a, redacted: ra, .. }, AssistantBlock::Thinking { thinking: b, redacted: rb, .. }) => {
+            ra.unwrap_or(false) == rb.unwrap_or(false) && (!a.trim().is_empty() || ra.unwrap_or(false)) && b.starts_with(a.as_str())
+        }
+        _ => false,
     }
 }
 
@@ -393,8 +621,9 @@ mod tests {
         let turn: TranscriptEntry = serde_json::from_value(json!({"id":"t", "kind":"turn"})).unwrap();
         view.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: turn });
         let bytes = view.entry_bytes + head.estimated_bytes();
-        view.prepend(rainy_protocol::HistoryPage { entries: vec![head], has_earlier: false });
+        view.prepend(rainy_protocol::HistoryPage { entries: vec![head], has_earlier: false, earlier_count: Some(0) });
         assert_eq!(view.entry_bytes, bytes);
+        assert_eq!(view.earlier_count, Some(0));
         assert_eq!(view.turn_ranges(), &[TurnRange { user: Some(0), items: 1..3 }]);
         assert!(view.has_entry("t") && view.has_entry("u1"));
         assert!(!view.truncated && view.busy());
@@ -468,5 +697,115 @@ mod tests {
         assert_eq!(chat.turn_ranges().len(), 2);
         assert_eq!(chat.turn_ranges()[1].user, Some(3));
         assert_eq!(chat.turn_ranges()[1].items, 4..4);
+    }
+
+    #[test]
+    fn tail_extending_whole_stream_snapshot_preserves_tail_since() {
+        let make_msg = |blocks: Value| -> Box<AssistantMessage> {
+            Box::new(serde_json::from_value(json!({
+                "role": "assistant", "content": blocks, "api": "x", "provider": "p", "model": "m",
+                "stopReason": "pending", "timestamp": 2,
+                "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+            })).unwrap())
+        };
+        let mut chat = ChatView::new(snapshot(), false);
+        assert!(chat.apply_stream(StreamUpdate::Whole(Some(make_msg(json!([
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "text", "text": "hello"}
+        ]))))));
+        let baseline = chat.revision;
+        assert!(chat.apply_stream(StreamUpdate::Patch(rainy_protocol::StreamPatch {
+            append: vec![rainy_protocol::PatchAppend { index: 1, at: 5, text: " world".into() }],
+            blocks: Vec::new(),
+        })));
+        assert!(chat.only_tail_grew_since(baseline));
+
+        // Periodic whole snapshot extending only the final text block preserves `tail_since`.
+        assert!(chat.apply_stream(StreamUpdate::Whole(Some(make_msg(json!([
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "text", "text": "hello world!"}
+        ]))))));
+        assert!(chat.only_tail_grew_since(baseline));
+
+        // A whole snapshot that changes a preceding block resets `tail_since`.
+        assert!(chat.apply_stream(StreamUpdate::Whole(Some(make_msg(json!([
+            {"type": "thinking", "thinking": "plan updated"},
+            {"type": "text", "text": "hello world!"}
+        ]))))));
+        assert!(!chat.only_tail_grew_since(baseline));
+
+        // Whitespace-only initial text transitioning to visible text must rebuild to create the block.
+        let mut fresh = ChatView::new(snapshot(), false);
+        assert!(fresh.apply_stream(StreamUpdate::Whole(Some(make_msg(json!([{"type": "text", "text": "   "}]))))));
+        let rev = fresh.revision;
+        assert!(fresh.apply_stream(StreamUpdate::Whole(Some(make_msg(json!([{"type": "text", "text": "   hi"}]))))));
+        assert!(!fresh.only_tail_grew_since(rev));
+    }
+
+    #[test]
+    fn trim_head_to_budget_cuts_on_turn_boundaries_and_enables_load_older() {
+        let mut snap = snapshot();
+        snap.entries.clear();
+        snap.has_earlier = Some(false);
+        let big = "x".repeat(4096);
+        for i in 0..10 {
+            snap.entries.push(serde_json::from_value(json!({"id": format!("u{i}"), "kind": "user", "ts": i, "text": format!("q{i}")})).unwrap());
+            snap.entries.push(assistant(&format!("a{i}"), &big));
+        }
+        let mut view = ChatView::new(snap, false);
+        assert!(!view.truncated);
+        let original_len = view.snapshot.entries.len();
+        // Trim down under a 20 KiB cap while keeping at least 6 entries (3 turns).
+        let removed = view.trim_head_to_budget(20_000, 100, 6);
+        assert!(removed > 0 && removed.is_multiple_of(2), "must cut cleanly at user turn boundaries, removed={removed}");
+        assert!(view.truncated);
+        assert_eq!(view.snapshot.has_earlier, Some(true));
+        assert_eq!(view.earlier_count, Some(removed));
+        assert_eq!(view.snapshot.earlier_count, Some(removed));
+        assert_eq!(view.snapshot.entries.len(), original_len - removed);
+        assert!(view.snapshot.entries.len() >= 6);
+        assert!(matches!(view.snapshot.entries.first(), Some(TranscriptEntry::User { .. })));
+        // Entry index and turn ranges stay consistent after head trim.
+        assert!(!view.has_entry("u0"));
+        assert!(view.has_entry("u9"));
+        assert!(view.entry("a9").is_some());
+        assert_eq!(view.turn_ranges().first().and_then(|t| t.user), Some(0));
+    }
+
+    #[test]
+    fn apply_around_stitches_overlapping_tail_and_detaches_distant_history() {
+        let mut snap = snapshot();
+        snap.entries = (5..10)
+            .map(|i| serde_json::from_value(json!({"id": format!("u{i}"), "kind": "user", "ts": i, "text": format!("msg {i}")})).unwrap())
+            .collect();
+        snap.has_earlier = Some(true);
+        snap.earlier_count = Some(5);
+        let mut view = ChatView::new(snap, false);
+        assert!(!view.detached_tail);
+        assert_eq!(view.earlier_count, Some(5));
+
+        // Overlapping around window stitches onto the live tail without detaching.
+        let overlap_entries: Vec<TranscriptEntry> = (3..7)
+            .map(|i| serde_json::from_value(json!({"id": format!("u{i}"), "kind": "user", "ts": i, "text": format!("msg {i}")})).unwrap())
+            .collect();
+        view.apply_around(rainy_protocol::HistoryPage { entries: overlap_entries, has_earlier: true, earlier_count: Some(3) });
+        assert!(!view.detached_tail);
+        assert_eq!(view.earlier_count, Some(3));
+        assert_eq!(view.snapshot.entries.len(), 7);
+        assert_eq!(view.snapshot.entries.first().unwrap().id(), "u3");
+        assert_eq!(view.snapshot.entries.last().unwrap().id(), "u9");
+
+        // Distant around window detaches from tail and suppresses gap-creating live appends.
+        let distant_entries: Vec<TranscriptEntry> = (0..2)
+            .map(|i| serde_json::from_value(json!({"id": format!("u{i}"), "kind": "user", "ts": i, "text": format!("msg {i}")})).unwrap())
+            .collect();
+        view.apply_around(rainy_protocol::HistoryPage { entries: distant_entries, has_earlier: false, earlier_count: Some(0) });
+        assert!(view.detached_tail);
+        assert!(!view.truncated);
+        assert_eq!(view.earlier_count, Some(0));
+        assert_eq!(view.snapshot.entries.len(), 2);
+        assert!(!view.apply_entry(SessionEntryEvent { session_id: "s".into(), entry: assistant("live_new", "hi") }));
+        assert_eq!(view.snapshot.entries.len(), 2);
     }
 }

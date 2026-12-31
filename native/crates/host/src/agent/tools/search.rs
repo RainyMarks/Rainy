@@ -356,26 +356,19 @@ impl Grep {
             Found::Files(paths) => {
                 let kept: Vec<String> = paths.iter().take(limit).cloned().collect();
                 details["truncated"] = json!(truncated || paths.len() > limit);
-                details["paths"] = json!(kept);
+                details["count"] = json!(kept.len());
                 kept
             }
             Found::Counts(counts) => {
                 let kept: Vec<&(String, usize)> = counts.iter().take(limit).collect();
                 details["truncated"] = json!(truncated || counts.len() > limit);
-                details["counts"] = Value::Array(kept.iter().map(|(path, count)| json!({ "path": path, "count": count })).collect());
+                details["count"] = json!(kept.len());
                 kept.iter().map(|(path, count)| format!("{path}:{count}")).collect()
             }
             Found::Rows(rows) => {
                 let kept = &rows[..rows.len().min(limit)];
                 details["truncated"] = json!(truncated || rows.len() > limit);
-                let mut groups: Vec<Value> = Vec::new();
-                for row in kept.iter().flatten() {
-                    if groups.last().is_none_or(|group| group["path"] != row.path) {
-                        groups.push(json!({ "path": row.path, "matches": [] }));
-                    }
-                    groups.last_mut().unwrap()["matches"].as_array_mut().unwrap().push(json!({ "lineNumber": row.number, "line": row.text }));
-                }
-                details["files"] = Value::Array(groups);
+                details["count"] = json!(kept.iter().filter(|row| row.is_some()).count());
                 // Matches read path:line:text, context lines path-line-text, as grep prints them.
                 kept.iter().map(|row| row.as_ref().map_or_else(|| "--".to_owned(), |row| format!("{}{}{}{}{}", row.path, if row.matched { ':' } else { '-' }, row.number, if row.matched { ':' } else { '-' }, row.text))).collect()
             }
@@ -409,6 +402,10 @@ async fn blocking<T: Send + 'static>(cancel: CancellationToken, work: impl FnOnc
 impl Tool for Grep {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn sequential(&self) -> bool {
+        false
     }
 
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -470,7 +467,7 @@ impl Glob {
         let shown: Vec<String> = ordered.iter().take(limit).map(|file| self.context.display(file)).collect();
         let truncated = ordered.len() > limit;
         let base = self.context.display(&root);
-        let details = json!({ "pattern": params.pattern, "path": if base.is_empty() { ".".to_owned() } else { base }, "truncated": truncated, "paths": shown });
+        let details = json!({ "pattern": params.pattern, "path": if base.is_empty() { ".".to_owned() } else { base }, "truncated": truncated, "count": shown.len() });
         if shown.is_empty() {
             return Ok(ToolOutput::text("No files found.", details));
         }
@@ -482,6 +479,10 @@ impl Glob {
 impl Tool for Glob {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn sequential(&self) -> bool {
+        false
     }
 
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -514,15 +515,21 @@ fn helper() {}
         let flag = AtomicBool::new(false);
         let params = |mode: &str| GrepParams { pattern: "^fn".into(), path: None, glob: None, output_mode: Some(mode.into()), ignore_case: None, context: Some(1.0), limit: None };
         let files = grep.search(params("files_with_matches"), &flag).unwrap();
-        assert_eq!(files.details.unwrap()["paths"], json!(["src/a.rs"]));
+        assert_eq!(text(&files), "src/a.rs");
+        assert!(files.details.as_ref().unwrap().get("paths").is_none());
+        assert_eq!(files.details.as_ref().unwrap()["count"], json!(1));
         let content = grep.search(params("content"), &flag).unwrap();
+        assert!(content.details.as_ref().unwrap().get("files").is_none());
         assert!(matches!(&content.content[0], rainy_protocol::chat::ResultContent::Text { text } if text == "src/a.rs:1:fn main() {}
 src/a.rs-2-let x = 1;
 src/a.rs:3:fn helper() {}"));
         let count = grep.search(params("count"), &flag).unwrap();
-        assert_eq!(count.details.unwrap()["counts"], json!([{ "path": "src/a.rs", "count": 2 }]));
+        assert_eq!(text(&count), "src/a.rs:2");
+        assert!(count.details.as_ref().unwrap().get("counts").is_none());
         let glob = Glob::new(context(&root)).search(GlobParams { pattern: "*.rs".into(), path: None, limit: None }, &flag).unwrap();
-        assert_eq!(glob.details.unwrap()["paths"], json!(["src/a.rs"]));
+        assert_eq!(text(&glob), "src/a.rs");
+        assert!(glob.details.as_ref().unwrap().get("paths").is_none());
+        assert_eq!(glob.details.as_ref().unwrap()["count"], json!(1));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -558,15 +565,12 @@ src/a.rs:3:fn helper() {}"));
         let flag = AtomicBool::new(false);
         let params = |mode: &str, context: f64| GrepParams { pattern: "^needle".into(), path: None, glob: None, output_mode: Some(mode.into()), ignore_case: None, context: Some(context), limit: None };
         let counts = grep.search(params("count", 0.0), &flag).unwrap();
-        assert_eq!(
-            counts.details.unwrap()["counts"],
-            json!([{ "path": "a.txt", "count": 1 }, { "path": "b.reg", "count": 1 }, { "path": "c.txt", "count": 1 }, { "path": "d.log", "count": 2 }, { "path": "f.txt", "count": 2 }])
-        );
+        assert_eq!(text(&counts), "a.txt:1\nb.reg:1\nc.txt:1\nd.log:2\nf.txt:2");
         let content = grep.search(GrepParams { glob: Some("{a,f}.txt".into()), ..params("content", 1.0) }, &flag).unwrap();
         assert_eq!(text(&content), "a.txt-1-other\na.txt:2:needle 中文\n--\nf.txt:1:needle\nf.txt-2-x\n--\nf.txt-4-x\nf.txt:5:needle");
         // A named binary file is searched up to its first NUL.
         let named = grep.search(GrepParams { path: Some("e.bin".into()), ..params("files_with_matches", 0.0) }, &flag).unwrap();
-        assert_eq!(named.details.unwrap()["paths"], json!(["e.bin"]));
+        assert_eq!(text(&named), "e.bin");
         // The limit stops the search; the result is marked as cut.
         let limited = grep.search(GrepParams { limit: Some(2.0), ..params("files_with_matches", 0.0) }, &flag).unwrap();
         assert_eq!(limited.details.unwrap()["truncated"], json!(true));
@@ -604,7 +608,7 @@ src/a.rs:3:fn helper() {}"));
         let body = text(&grep);
         assert!(body.contains("public.txt") && !body.contains(".env") && !body.contains("token.txt"), "{body}");
         let glob = Glob::new(ctx).search(GlobParams { pattern: "*".into(), path: None, limit: None }, &flag).unwrap();
-        assert_eq!(glob.details.unwrap()["paths"], json!(["public.txt"]));
+        assert_eq!(text(&glob), "public.txt");
         let _ = std::fs::remove_dir_all(root);
     }
 }

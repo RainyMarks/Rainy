@@ -1,6 +1,7 @@
 //! Incremental turn-row builder. Large result bodies are prepared only for visible, expanded cards.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,10 +20,13 @@ use crate::ui::tool_title::{is_command, patch_files, relative_to, tool_title_in}
 
 use super::model::{
     Block, DIFF_CONTEXT, DIFF_TIMEOUT, Diff, Exit, Footer, LINE_CHARS, LineKind, OUTPUT_LINES, Refusal, ResultView, RowSource, SubagentView, SwarmRun,
-    ToolRow, ToolState, TurnRow,
+    TURN_CHUNK_BLOCKS, ToolRow, ToolState, TurnRow,
 };
 
 const INLINE_BYTES: usize = 4096;
+/// Bounded LRU cache limits for decoded tool previews (diffs, images, clipped large outputs).
+const MAX_PREVIEW_ENTRIES: usize = 128;
+const MAX_PREVIEW_BYTES: usize = 16 << 20;
 
 fn result_text(content: &[ResultContent]) -> String {
     content
@@ -129,7 +133,147 @@ fn diff_of(before: &str, after: &str) -> Diff {
             }
         }
     }
-    Diff { added, removed, lines, hidden }
+    Diff { added, removed, lines, hidden, truncated: false }
+}
+
+fn patch_file_note(file: &Value, locale: Locale) -> String {
+    match (file["operation"].as_str(), file["movedFrom"].as_str()) {
+        (_, Some(from)) => format!(" · {}", i18n::format(locale, "chat.patchMovedFrom", &[("from", &from)])),
+        (Some("create"), _) => format!(" · {}", i18n::text(locale, "chat.patchCreated")),
+        (Some("delete"), _) => format!(" · {}", i18n::text(locale, "chat.patchDeleted")),
+        _ => String::new(),
+    }
+}
+
+/// Parse Host-precomputed `previewLines` entries (`{ kind, oldLine?, newLine?, text }`) directly into display lines
+/// without running Myers diffing on the UI thread.
+fn push_preview_lines(lines_json: &[Value], out: &mut Vec<(LineKind, SharedString)>, hidden: &mut usize) {
+    for item in lines_json {
+        let Some(kind_str) = item["kind"].as_str() else { continue };
+        let raw = item["text"].as_str().unwrap_or_default().trim_end_matches(['\n', '\r']);
+        let formatted = match kind_str {
+            "context" => (LineKind::Context, format!("  {}", clip_line(raw)).into()),
+            "add" => (LineKind::Added, format!("+ {}", clip_line(raw)).into()),
+            "remove" => (LineKind::Removed, format!("- {}", clip_line(raw)).into()),
+            "gap" => (LineKind::Gap, SharedString::new_static("⋯")),
+            "file" => (LineKind::File, clip_line(raw).into()),
+            _ => continue,
+        };
+        if out.len() < OUTPUT_LINES {
+            out.push(formatted);
+        } else {
+            *hidden += 1;
+        }
+    }
+}
+
+fn precomputed_counts_of(tool_name: &str, details: Option<&Map<String, Value>>) -> Option<(usize, usize)> {
+    let details = details?;
+    match tool_name {
+        "write" | "edit" => {
+            let added = details.get("added").and_then(Value::as_u64)? as usize;
+            let removed = details.get("removed").and_then(Value::as_u64)? as usize;
+            Some((added, removed))
+        }
+        "apply_patch" => {
+            if let Some(files) = details.get("files").and_then(Value::as_array)
+                && !files.is_empty()
+                && files.iter().all(|file| file["added"].is_u64() && file["removed"].is_u64())
+            {
+                let mut counts = (0usize, 0usize);
+                for file in files {
+                    counts.0 += file["added"].as_u64().unwrap_or(0) as usize;
+                    counts.1 += file["removed"].as_u64().unwrap_or(0) as usize;
+                }
+                return (files.len() > 1 || counts != (0, 0)).then_some(counts);
+            }
+            let added = details.get("added").and_then(Value::as_u64)? as usize;
+            let removed = details.get("removed").and_then(Value::as_u64)? as usize;
+            Some((added, removed))
+        }
+        _ => None,
+    }
+}
+
+fn details_has_precomputed_diff(tool_name: &str, details: Option<&Map<String, Value>>) -> bool {
+    let Some(details) = details else { return false };
+    match tool_name {
+        "write" | "edit" => details.get("previewLines").and_then(Value::as_array).is_some(),
+        "apply_patch" => {
+            details.get("files").and_then(Value::as_array).is_some_and(|files| files.iter().any(|f| f["previewLines"].is_array()))
+                || details.get("previewLines").and_then(Value::as_array).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn precomputed_diff(tool_name: &str, details: &Value, locale: Locale) -> Option<Diff> {
+    match tool_name {
+        "write" | "edit" => {
+            let arr = details.get("previewLines").and_then(Value::as_array)?;
+            let mut lines = Vec::with_capacity(arr.len().min(OUTPUT_LINES));
+            let mut hidden = 0usize;
+            push_preview_lines(arr, &mut lines, &mut hidden);
+            let added = details.get("added").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| lines.iter().filter(|(k, _)| *k == LineKind::Added).count());
+            let removed = details.get("removed").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| lines.iter().filter(|(k, _)| *k == LineKind::Removed).count());
+            let truncated = details.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            Some(Diff { added, removed, lines, hidden, truncated })
+        }
+        "apply_patch" => {
+            if let Some(files) = details.get("files").and_then(Value::as_array)
+                && files.iter().any(|file| file["previewLines"].is_array())
+            {
+                let mut combined = Diff { added: 0, removed: 0, lines: Vec::new(), hidden: 0, truncated: details["truncated"].as_bool().unwrap_or(false) };
+                for file in files {
+                    let path = file["path"].as_str().unwrap_or_default();
+                    let note = patch_file_note(file, locale);
+                    if let Some(arr) = file.get("previewLines").and_then(Value::as_array) {
+                        if files.len() > 1 {
+                            if combined.lines.len() < OUTPUT_LINES {
+                                combined.lines.push((LineKind::File, format!("{path}{note}").into()));
+                            } else {
+                                combined.hidden += 1;
+                            }
+                        }
+                        let before_len = combined.lines.len();
+                        push_preview_lines(arr, &mut combined.lines, &mut combined.hidden);
+                        combined.added += file["added"].as_u64().map(|n| n as usize).unwrap_or_else(|| combined.lines[before_len..].iter().filter(|(k, _)| *k == LineKind::Added).count());
+                        combined.removed += file["removed"].as_u64().map(|n| n as usize).unwrap_or_else(|| combined.lines[before_len..].iter().filter(|(k, _)| *k == LineKind::Removed).count());
+                        combined.truncated |= file["truncated"].as_bool().unwrap_or(false);
+                    } else if let Some(after) = file["after"].as_str() {
+                        let diff = diff_of(file["before"].as_str().unwrap_or_default(), after);
+                        combined.added += diff.added;
+                        combined.removed += diff.removed;
+                        if files.len() > 1 {
+                            if combined.lines.len() < OUTPUT_LINES {
+                                combined.lines.push((LineKind::File, format!("{path}{note}").into()));
+                            } else {
+                                combined.hidden += 1;
+                            }
+                        }
+                        for line in diff.lines {
+                            if combined.lines.len() < OUTPUT_LINES {
+                                combined.lines.push(line);
+                            } else {
+                                combined.hidden += 1;
+                            }
+                        }
+                        combined.hidden += diff.hidden;
+                    }
+                }
+                return (!combined.lines.is_empty() || combined.added + combined.removed > 0 || combined.truncated).then_some(combined);
+            }
+            let arr = details.get("previewLines").and_then(Value::as_array)?;
+            let mut lines = Vec::with_capacity(arr.len().min(OUTPUT_LINES));
+            let mut hidden = 0usize;
+            push_preview_lines(arr, &mut lines, &mut hidden);
+            let added = details.get("added").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| lines.iter().filter(|(k, _)| *k == LineKind::Added).count());
+            let removed = details.get("removed").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| lines.iter().filter(|(k, _)| *k == LineKind::Removed).count());
+            let truncated = details.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            (!lines.is_empty() || added + removed > 0 || truncated).then_some(Diff { added, removed, lines, hidden, truncated })
+        }
+        _ => None,
+    }
 }
 
 /// A `toolResult` entry of the turn.
@@ -144,16 +288,11 @@ struct ResultEntry<'a> {
 
 /// The diff of each file an `apply_patch` call changed, under a line naming the file.
 fn patch_diff(files: &[Value], locale: Locale) -> Option<Diff> {
-    let mut combined = Diff { added: 0, removed: 0, lines: Vec::new(), hidden: 0 };
+    let mut combined = Diff { added: 0, removed: 0, lines: Vec::new(), hidden: 0, truncated: false };
     for file in files {
         let path = file["path"].as_str().unwrap_or_default();
         let Some(after) = file["after"].as_str() else { continue };
-        let note = match (file["operation"].as_str(), file["movedFrom"].as_str()) {
-            (_, Some(from)) => format!(" · {}", i18n::format(locale, "chat.patchMovedFrom", &[("from", &from)])),
-            (Some("create"), _) => format!(" · {}", i18n::text(locale, "chat.patchCreated")),
-            (Some("delete"), _) => format!(" · {}", i18n::text(locale, "chat.patchDeleted")),
-            _ => String::new(),
-        };
+        let note = patch_file_note(file, locale);
         let diff = diff_of(file["before"].as_str().unwrap_or_default(), after);
         combined.added += diff.added;
         combined.removed += diff.removed;
@@ -186,15 +325,23 @@ fn result_view(result: &ResultEntry<'_>) -> ResultView {
         _ => None,
     };
     let files: &[Value] = field("files").and_then(Value::as_array).map_or(&[], Vec::as_slice);
-    let has_diff = match result.tool_name {
-        _ if result.is_error || refused.is_some() => false,
-        "write" | "edit" => string("after").is_some(),
-        "apply_patch" => files.iter().any(|file| file["after"].is_string()),
-        _ => false,
+    let suppressed = result.is_error || refused.is_some();
+    let precomputed_counts = (!suppressed).then(|| precomputed_counts_of(result.tool_name, details)).flatten();
+    let has_precomputed_diff = !suppressed && details_has_precomputed_diff(result.tool_name, details);
+    let has_diff = if suppressed {
+        false
+    } else if has_precomputed_diff || precomputed_counts.is_some() {
+        true
+    } else {
+        match result.tool_name {
+            "write" | "edit" => string("after").is_some(),
+            "apply_patch" => files.iter().any(|file| file["after"].is_string()),
+            _ => false,
+        }
     };
     let undoable_field = field("undoable").and_then(Value::as_bool) == Some(true);
     let (changes, undo): (Vec<SharedString>, Vec<SharedString>) = match result.tool_name {
-        _ if result.is_error || refused.is_some() => (Vec::new(), Vec::new()),
+        _ if suppressed => (Vec::new(), Vec::new()),
         "write" | "edit" => {
             let id: SharedString = result.call_id.to_owned().into();
             (vec![id.clone()], if undoable_field { vec![id] } else { Vec::new() })
@@ -234,6 +381,8 @@ fn result_view(result: &ResultEntry<'_>) -> ResultView {
         entry: result.id.to_owned().into(),
         text: (bytes <= INLINE_BYTES + 1).then(|| result_text(result.content).into()),
         has_diff,
+        precomputed_counts,
+        has_precomputed_diff,
         has_images,
         exit,
         refused,
@@ -253,50 +402,233 @@ pub(super) struct ResultPreview {
     pub output: Option<(SharedString, usize)>,
 }
 
-/// The chat keeps the only copy of base64 and diff sources. Check the immutable entry id
-/// within the rendered turn, accounting for the extra "load older" row.
-pub(super) fn prepare_preview(view: &ChatView, row: usize, result: &ResultView, open: bool, locale: Locale) -> Option<ResultPreview> {
-    let turn = view.turn_ranges().get(row.checked_sub(usize::from(view.truncated))?)?;
-    let entry = view.snapshot.entries.get(turn.items.clone())?.iter().find(|entry| entry.id() == result.entry.as_ref())?;
-    let TranscriptEntry::ToolResult { tool_name, content, details, .. } = entry else { return None };
-    let mut preview = ResultPreview::default();
-    if result.has_diff {
-        let details = details.as_ref()?;
-        let patch = tool_name == "apply_patch";
-        let files = if patch { details["files"].as_array()?.as_slice() } else { std::slice::from_ref(details) };
-        if open {
-            preview.diff = if patch {
-                patch_diff(files, locale)
-            } else {
-                Some(diff_of(details["before"].as_str().unwrap_or_default(), details["after"].as_str()?))
-            };
-            preview.counts = preview.diff.as_ref().map(|diff| (diff.added, diff.removed));
-        } else {
-            let mut counts = (0, 0);
-            for file in files {
-                let Some(after) = file["after"].as_str() else { continue };
-                let (added, removed) = line_counts(file["before"].as_str().unwrap_or_default(), after);
-                counts.0 += added;
-                counts.1 += removed;
-            }
-            preview.counts = (!patch || files.len() > 1 || counts != (0, 0)).then_some(counts);
+impl ResultPreview {
+    fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        if let Some(diff) = &self.diff {
+            bytes += diff.lines.iter().map(|(_, s)| s.len() + 24).sum::<usize>();
+        }
+        bytes += self.images.iter().map(|img| img.bytes.len() + 64).sum::<usize>();
+        if let Some((text, _)) = &self.output {
+            bytes += text.len();
+        }
+        bytes
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PreviewKey {
+    pub session: SharedString,
+    pub entry: SharedString,
+    pub open: bool,
+    locale_zh: bool,
+}
+
+impl PreviewKey {
+    pub(super) fn new(session: SharedString, entry: SharedString, open: bool, locale: Locale) -> Self {
+        Self { session, entry, open, locale_zh: matches!(locale, Locale::Zh) }
+    }
+}
+
+struct CachedPreview {
+    preview: Rc<ResultPreview>,
+    bytes: usize,
+    tick: u64,
+}
+
+/// Bounded LRU cache of computed tool card previews (diffs, decoded images, clipped large outputs).
+/// Persists across scroll-out/scroll-back while capping memory to `max_entries` and `max_bytes`.
+pub struct PreviewCache {
+    entries: HashMap<PreviewKey, CachedPreview>,
+    in_flight: HashSet<PreviewKey>,
+    total_bytes: usize,
+    tick: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self::with_limits(MAX_PREVIEW_ENTRIES, MAX_PREVIEW_BYTES)
+    }
+}
+
+impl Global for PreviewCache {}
+
+impl PreviewCache {
+    pub(super) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            in_flight: HashSet::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
         }
     }
-    if open && result.has_images {
-        let engine = base64::engine::general_purpose::STANDARD;
-        preview.images = content
+
+    pub(super) fn contains(&self, key: &PreviewKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(super) fn get(&mut self, key: &PreviewKey) -> Option<Rc<ResultPreview>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        Some(Rc::clone(&entry.preview))
+    }
+
+    pub(super) fn begin_flight(&mut self, key: &PreviewKey) -> bool {
+        self.in_flight.insert(key.clone())
+    }
+
+    pub(super) fn end_flight(&mut self, key: &PreviewKey) {
+        self.in_flight.remove(key);
+    }
+
+    pub(super) fn insert(&mut self, key: PreviewKey, preview: Rc<ResultPreview>) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let bytes = preview.estimated_bytes();
+        if let Some(old) = self.entries.insert(key.clone(), CachedPreview { preview, bytes, tick }) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        while self.entries.len() > self.max_entries || (self.total_bytes > self.max_bytes && self.entries.len() > 1) {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+/// Self-contained payload extracted on the UI thread in O(1) so legacy Myers diffs, base64 image decoding,
+/// and large output clipping can run off the UI thread via `cx.background_spawn`.
+pub(super) struct PreviewJob {
+    tool_name: String,
+    open: bool,
+    locale: Locale,
+    has_diff: bool,
+    precomputed_counts: Option<(usize, usize)>,
+    details: Option<Value>,
+    images: Vec<(String, String)>,
+    output_text: Option<String>,
+}
+
+/// Fast-path parser for Host-precomputed `details.previewLines` (microseconds, zero Myers diffing).
+pub(super) fn fast_precomputed_preview(view: &ChatView, result: &ResultView, locale: Locale) -> Option<ResultPreview> {
+    if !result.has_precomputed_diff {
+        return None;
+    }
+    let TranscriptEntry::ToolResult { tool_name, details, .. } = view.entry(result.entry.as_ref())? else { return None };
+    let diff = precomputed_diff(tool_name, details.as_ref()?, locale)?;
+    let counts = result.precomputed_counts.or(Some((diff.added, diff.removed)));
+    Some(ResultPreview { counts, diff: Some(diff), images: Vec::new(), output: None })
+}
+
+/// Extract raw inputs for background preview computation using O(1) entry lookup (safe across chunked turns).
+pub(super) fn extract_preview_job(view: &ChatView, result: &ResultView, open: bool, locale: Locale) -> Option<PreviewJob> {
+    let TranscriptEntry::ToolResult { tool_name, content, details, .. } = view.entry(result.entry.as_ref())? else { return None };
+    let images = if open && result.has_images {
+        content
             .iter()
             .filter_map(|block| match block {
-                ResultContent::Image { data, mime_type } => Some(Arc::new(Image::from_bytes(image_format(mime_type), engine.decode(data).ok()?))),
+                ResultContent::Image { data, mime_type } => Some((mime_type.clone(), data.clone())),
                 ResultContent::Text { .. } => None,
             })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let output_text = (open && result.text.is_none() && result.plan.is_none() && result.refused.is_none())
+        .then(|| result_text(content));
+    Some(PreviewJob {
+        tool_name: tool_name.clone(),
+        open,
+        locale,
+        has_diff: result.has_diff,
+        precomputed_counts: result.precomputed_counts,
+        details: result.has_diff.then(|| details.clone()).flatten(),
+        images,
+        output_text,
+    })
+}
+
+/// Execute diffing, base64 image decoding, and large output clipping (designed to run on a background worker).
+pub(super) fn compute_preview(job: PreviewJob) -> ResultPreview {
+    let mut preview = ResultPreview { counts: job.precomputed_counts, ..ResultPreview::default() };
+    if job.has_diff
+        && let Some(details) = job.details.as_ref()
+    {
+        if job.open {
+            if let Some(diff) = precomputed_diff(&job.tool_name, details, job.locale) {
+                preview.counts = preview.counts.or(Some((diff.added, diff.removed)));
+                preview.diff = Some(diff);
+            } else {
+                let patch = job.tool_name == "apply_patch";
+                preview.diff = if patch {
+                    details["files"].as_array().and_then(|files| patch_diff(files, job.locale))
+                } else {
+                    details["after"].as_str().map(|after| diff_of(details["before"].as_str().unwrap_or_default(), after))
+                };
+                preview.counts = preview.counts.or_else(|| preview.diff.as_ref().map(|diff| (diff.added, diff.removed)));
+            }
+        } else if preview.counts.is_none() {
+            let patch = job.tool_name == "apply_patch";
+            let files: Option<&[Value]> = if patch {
+                details["files"].as_array().map(Vec::as_slice)
+            } else {
+                Some(std::slice::from_ref(details))
+            };
+            if let Some(files) = files {
+                let mut counts = (0, 0);
+                for file in files {
+                    if let (Some(a), Some(r)) = (file["added"].as_u64(), file["removed"].as_u64()) {
+                        counts.0 += a as usize;
+                        counts.1 += r as usize;
+                        continue;
+                    }
+                    let Some(after) = file["after"].as_str() else { continue };
+                    let (added, removed) = line_counts(file["before"].as_str().unwrap_or_default(), after);
+                    counts.0 += added;
+                    counts.1 += removed;
+                }
+                preview.counts = (!patch || files.len() > 1 || counts != (0, 0)).then_some(counts);
+            }
+        }
+    }
+    if !job.images.is_empty() {
+        let engine = base64::engine::general_purpose::STANDARD;
+        preview.images = job
+            .images
+            .into_iter()
+            .filter_map(|(mime, data)| Some(Arc::new(Image::from_bytes(image_format(&mime), engine.decode(data).ok()?))))
             .collect();
     }
-    if open && result.text.is_none() && preview.diff.is_none() && result.plan.is_none() && result.refused.is_none() {
-        let text = result_text(content).into();
-        preview.output = Some(if tool_name == "task" { (text, 0) } else { clip_output(&text) });
+    if let Some(raw) = job.output_text
+        && preview.diff.is_none()
+    {
+        let text: SharedString = raw.into();
+        preview.output = Some(if job.tool_name == "task" { (text, 0) } else { clip_output(&text) });
     }
-    Some(preview)
+    preview
+}
+
+/// Synchronous preview builder kept for unit tests; production UI runs `compute_preview` on `background_spawn`.
+#[cfg(test)]
+pub(super) fn prepare_preview(view: &ChatView, row: usize, result: &ResultView, open: bool, locale: Locale) -> Option<ResultPreview> {
+    if row < usize::from(view.truncated) {
+        return None;
+    }
+    let job = extract_preview_job(view, result, open, locale)?;
+    Some(compute_preview(job))
 }
 
 /// A path inside the chat's folder as the line shows it, relative to the folder; others as they are.
@@ -349,6 +681,8 @@ struct BuildContext<'a> {
     waiting: HashSet<&'a str>,
     /// Calls the user undid, from the `context` entries that record it.
     reverted: &'a HashSet<String>,
+    /// Entry id of the newest compaction checkpoint in the loaded window.
+    latest_compaction: Option<&'a str>,
     thinking_since: Option<&'a (String, Instant)>,
     /// The chat runs a turn (not a compaction), and when it last changed.
     turn_running: bool,
@@ -357,7 +691,7 @@ struct BuildContext<'a> {
 }
 
 /// Parts of an earlier build of a turn that come out the same: finished text/thinking blocks,
-/// finished `ToolRow`s, immutable `ResultView`s, and already-settled preceding blocks inside a live stream.
+/// finished `ToolRow`s, immutable `ResultView`s, unchanged chunk slices, and settled preceding stream blocks.
 #[derive(Default)]
 struct Reuse<'a> {
     blocks: HashMap<&'a str, &'a Block>,
@@ -365,15 +699,21 @@ struct Reuse<'a> {
     tools: HashMap<&'a str, &'a ToolRow>,
     results: HashMap<&'a str, &'a Arc<ResultView>>,
     user: Option<(&'a SharedString, &'a SharedString)>,
+    chunks: HashMap<&'a str, &'a Arc<[Block]>>,
 }
 
 impl<'a> Reuse<'a> {
-    fn of(row: &'a TurnRow) -> Self {
+    fn of_slice(rows: &'a [TurnRow]) -> Self {
         let mut reuse = Self::default();
-        if let (Some((text, _)), Some(html)) = (&row.user, &row.user_html) {
-            reuse.user = Some((text, html));
+        for row in rows {
+            if reuse.user.is_none()
+                && let (Some((text, _)), Some(html)) = (&row.user, &row.user_html)
+            {
+                reuse.user = Some((text, html));
+            }
+            reuse.chunks.insert(row.key.as_ref(), &row.blocks);
+            reuse.take(&row.blocks);
         }
-        reuse.take(&row.blocks);
         reuse
     }
 
@@ -458,7 +798,8 @@ fn fold_swarm(blocks: Vec<Block>) -> Vec<Block> {
     out
 }
 
-/// Whether a block of an earlier build comes out the same: no call in it runs, waits, or was undone since.
+/// Whether a block of an earlier build comes out the same: no call in it runs, waits, or was undone since,
+/// and any compaction divider still has the same `is_latest` status.
 fn settled(block: &Block, ctx: &BuildContext<'_>) -> bool {
     match block {
         Block::Tool(tool) => {
@@ -468,6 +809,7 @@ fn settled(block: &Block, ctx: &BuildContext<'_>) -> bool {
                 && !ctx.waiting.contains(id)
                 && tool.reverted == reverted(ctx, id, tool.result.as_deref())
         }
+        Block::Compaction { key, is_latest, .. } => *is_latest == (ctx.latest_compaction == Some(key.as_ref())),
         Block::Swarm(run) => run.blocks.iter().all(|block| settled(block, ctx)),
         _ => true,
     }
@@ -491,6 +833,7 @@ fn tool_row(
     ctx: &BuildContext<'_>,
     results: &HashMap<&str, ResultEntry<'_>>,
     reuse: Option<&Reuse<'_>>,
+    entry_id: &str,
     id: &str,
     name: &str,
     arguments: &Map<String, Value>,
@@ -512,6 +855,7 @@ fn tool_row(
     if matches!(state, ToolState::Done | ToolState::Failed)
         && let Some(prev) = reuse.and_then(|r| r.tools.get(id))
         && prev.state == state
+        && prev.entry_id.as_ref() == entry_id
         && prev.name.as_ref() == name
         && prev.result.as_ref().map(|r| r.entry.as_ref()) == result.map(|r| r.id)
         && prev.reverted == reverted(ctx, id, prev.result.as_deref())
@@ -547,6 +891,7 @@ fn tool_row(
         None => tool_title_in(ctx.locale, name, arguments, Some(ctx.cwd)),
     };
     ToolRow {
+        entry_id: entry_id.to_owned().into(),
         call_id: id.to_owned().into(),
         name: name.to_owned().into(),
         title: title.into(),
@@ -623,11 +968,12 @@ fn assistant_blocks(input: AssistantBlocksInput<'_>, out: &mut Vec<Block>) {
                     .or_else(|| live_started.map(|since| since.elapsed().as_millis() as f64));
                 // The same key while the reply streams and once it is saved, so a block the user opened stays open when
                 // the reply ends (the streaming message and the saved one share their start time).
-                let key = if message.timestamp > 0.0 { format!("think:{}:{index}", message.timestamp) } else { block_key };
+                let key_id = if message.timestamp > 0.0 { format!("think:{}:{index}", message.timestamp) } else { block_key };
                 let text: SharedString = thinking.clone().into();
                 let prepared = prepare_block_markdown(&text);
                 out.push(Block::Thinking {
-                    key: key.into(),
+                    key: key_id.into(),
+                    entry_id: key.to_owned().into(),
                     text,
                     prepared,
                     redacted,
@@ -644,13 +990,13 @@ fn assistant_blocks(input: AssistantBlocksInput<'_>, out: &mut Vec<Block>) {
                 }
             }
             AssistantBlock::ToolCall { id, name, arguments, .. } => {
-                out.push(Block::Tool(tool_row(ctx, results, reuse, id, name, arguments, live || pending)));
+                out.push(Block::Tool(tool_row(ctx, results, reuse, key, id, name, arguments, live || pending)));
             }
         }
     }
     match message.stop_reason.as_str() {
-        "error" => out.push(Block::Error { text: message.error_message.clone().unwrap_or_default().into() }),
-        "aborted" => out.push(Block::Muted { text: i18n::text(ctx.locale, "chat.stopped").into() }),
+        "error" => out.push(Block::Error { entry_id: key.to_owned().into(), text: message.error_message.clone().unwrap_or_default().into() }),
+        "aborted" => out.push(Block::Muted { entry_id: key.to_owned().into(), text: i18n::text(ctx.locale, "chat.stopped").into() }),
         _ => {}
     }
 }
@@ -663,16 +1009,17 @@ fn turn_key<'a>(entries: &'a [TranscriptEntry], range: &TurnRange) -> &'a str {
     }
 }
 
-/// Whether an earlier row of the turn comes out the same: the same entries, and none of its calls is running,
-/// waiting, or undone since.
-fn unchanged(row: &TurnRow, entries: &[TranscriptEntry], range: &TurnRange, ctx: &BuildContext<'_>) -> bool {
-    let ids = &row.source.entries;
+/// Whether an earlier build of a turn (one or more chunks) comes out the same: the same entries, and none of
+/// its calls runs, waits, was undone, or lost its latest-compaction badge.
+fn unchanged_turn(chunks: &[TurnRow], entries: &[TranscriptEntry], range: &TurnRange, ctx: &BuildContext<'_>) -> bool {
+    let Some(first) = chunks.first() else { return false };
+    let ids = &first.source.entries;
     let user = range.user.and_then(|idx| entries.get(idx));
     let items = &entries[range.items.clone()];
-    !row.source.live
+    !first.source.live
         && ids.len() == usize::from(user.is_some()) + items.len()
         && user.into_iter().chain(items.iter()).zip(ids.iter()).all(|(entry, id)| entry.id() == id.as_ref())
-        && row.blocks.iter().all(|block| settled(block, ctx))
+        && chunks.iter().all(|chunk| chunk.blocks.iter().all(|block| settled(block, ctx)))
 }
 
 struct TurnBuildInput<'a> {
@@ -686,8 +1033,9 @@ struct TurnBuildInput<'a> {
     reuse: Option<&'a Reuse<'a>>,
 }
 
-/// One turn; `live` while the chat works on it, `stream` the reply streaming into it.
-fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
+/// Build one turn, splitting long turns (`blocks.len() > TURN_CHUNK_BLOCKS`) into virtualized `TurnRow` chunks
+/// so GPUI's `ListState` only lays out blocks near the viewport.
+fn build_turn_chunks(input: TurnBuildInput<'_>, out: &mut Vec<TurnRow>) {
     let TurnBuildInput { ctx, chat, user_entry, items, key, live, stream, reuse } = input;
     let locale = ctx.locale;
     let mut results: HashMap<&str, ResultEntry<'_>> = HashMap::new();
@@ -762,34 +1110,44 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
                     }
                 }
             }
-            TranscriptEntry::Notice { level, text, code, .. } => {
+            TranscriptEntry::Notice { id, level, text, code, .. } => {
                 // A stopped reply already says so right above.
                 let stopped = i18n::text(locale, "chat.stopped");
-                let said = code.as_deref() == Some("stopped") && matches!(blocks.last(), Some(Block::Muted { text }) if text.as_ref() == stopped);
+                let said = code.as_deref() == Some("stopped") && matches!(blocks.last(), Some(Block::Muted { text, .. }) if text.as_ref() == stopped);
                 if !said {
-                    blocks.push(Block::Notice { level: level.clone().into(), text: text.clone().into() });
+                    blocks.push(Block::Notice { entry_id: id.clone().into(), level: level.clone().into(), text: text.clone().into() });
                 }
             }
-            TranscriptEntry::Compaction { tokens_before, trigger, request, .. } => {
-                let recall = request.as_ref().and_then(|request| request["mode"].as_str()) == Some("recall");
-                let key = match (trigger == "manual", recall) {
+            TranscriptEntry::Compaction { id, summary, tokens_before, trigger, request, .. } => {
+                let is_recall = request.as_ref().and_then(|request| request["mode"].as_str()) == Some("recall");
+                let label_key = match (trigger == "manual", is_recall) {
                     (true, true) => "chat.compactionRecallManual",
                     (false, true) => "chat.compactionRecall",
                     (true, false) => "chat.compactionManual",
                     (false, false) => "chat.compaction",
                 };
-                let text = i18n::format(locale, key, &[("tokens", &format_tokens(*tokens_before))]);
-                blocks.push(Block::Muted { text: text.into() });
+                let label = i18n::format(locale, label_key, &[("tokens", &format_tokens(*tokens_before))]);
+                let summary_ss: SharedString = summary.clone().into();
+                let prepared = if summary_ss.trim().is_empty() { SharedString::default() } else { prepare_block_markdown(&summary_ss) };
+                let is_latest = ctx.latest_compaction == Some(id.as_str());
+                blocks.push(Block::Compaction {
+                    key: id.clone().into(),
+                    label: label.into(),
+                    summary: summary_ss,
+                    prepared,
+                    is_recall,
+                    is_latest,
+                });
             }
-            TranscriptEntry::Cleared { entry_ids, tokens_before, tokens_after, .. } => {
+            TranscriptEntry::Cleared { id, entry_ids, tokens_before, tokens_after, .. } => {
                 let freed = format_tokens((tokens_before - tokens_after).max(0.0));
                 let text = i18n::format(locale, "chat.clearedOutputs", &[("count", &entry_ids.len()), ("tokens", &freed)]);
-                blocks.push(Block::Muted { text: text.into() });
+                blocks.push(Block::Cleared { entry_id: id.clone().into(), text: text.into() });
             }
             TranscriptEntry::Context { id, label, text, reverted: None, .. } if label == "swarm" => {
                 blocks.push(Block::SwarmPost { key: id.clone().into(), text: text.clone().into() });
             }
-            TranscriptEntry::Context { label, reverted, .. } => {
+            TranscriptEntry::Context { id, label, reverted, .. } => {
                 let text = match reverted {
                     Some(ids) => i18n::format(locale, "chat.revertedNotice", &[("count", &ids.len())]),
                     None => i18n::text(locale, match label.as_str() {
@@ -801,7 +1159,7 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
                     })
                     .to_owned(),
                 };
-                blocks.push(Block::Muted { text: text.into() });
+                blocks.push(Block::Muted { entry_id: id.clone().into(), text: text.into() });
             }
             TranscriptEntry::Turn { id, duration_ms, usage, requests, .. } => {
                 footer = Some(Footer { id: id.clone().into(), duration_ms: *duration_ms, usage: usage.clone(), requests: *requests });
@@ -831,7 +1189,7 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
         );
         answer_from = blocks.len();
     }
-    let entries = user_entry.into_iter().chain(items.iter()).map(|entry| SharedString::from(entry.id().to_owned())).collect();
+    let entries: Arc<[SharedString]> = user_entry.into_iter().chain(items.iter()).map(|entry| SharedString::from(entry.id().to_owned())).collect();
     // Nothing streams and no tool runs or waits for approval: the agent is starting, or working out its next step.
     let busy_block = blocks.last().is_some_and(|block| matches!(block, Block::Tool(tool) if matches!(tool.state, ToolState::Running | ToolState::Waiting)));
     let streaming = stream.is_some_and(|stream| !stream.content.is_empty());
@@ -839,22 +1197,92 @@ fn build_turn(input: TurnBuildInput<'_>) -> TurnRow {
     let waiting = is_waiting.then(|| ctx.changed_at.elapsed().as_secs_f64() * 1000.);
     let waiting_since = is_waiting.then_some(ctx.changed_at);
     let compacting = live && ctx.compacting;
-    TurnRow {
-        key: key.to_owned().into(),
-        user,
-        user_html,
-        blocks: blocks.into(),
-        live,
-        footer: footer.filter(|_| !live),
-        copy,
-        answer_from,
-        work_steps,
-        summary: summary.into(),
-        waiting,
-        waiting_since,
-        compacting,
-        source: RowSource { chat: chat.clone(), locale, entries, live: live || stream.is_some() },
+    let footer = footer.filter(|_| !live);
+    let fold_duration_ms = footer.as_ref().map(|f| f.duration_ms);
+    let turn_key: SharedString = key.to_owned().into();
+    let summary: SharedString = summary.into();
+    let source = RowSource { chat: chat.clone(), locale, entries, live: live || stream.is_some() };
+
+    if blocks.len() <= TURN_CHUNK_BLOCKS {
+        out.push(TurnRow {
+            key: turn_key.clone(),
+            turn_key,
+            chunk_index: 0,
+            chunk_count: 1,
+            block_offset: 0,
+            user,
+            user_html,
+            blocks: blocks.into(),
+            live,
+            footer,
+            fold_duration_ms,
+            copy,
+            answer_from,
+            work_steps,
+            summary,
+            waiting,
+            waiting_since,
+            compacting,
+            source,
+        });
+        return;
     }
+
+    let chunk_count = blocks.len().div_ceil(TURN_CHUNK_BLOCKS);
+    let mut user = user;
+    let mut user_html = user_html;
+    let mut footer = footer;
+    let mut drain = blocks.into_iter();
+    for chunk_index in 0..chunk_count {
+        let is_first = chunk_index == 0;
+        let is_last = chunk_index + 1 == chunk_count;
+        let block_offset = chunk_index * TURN_CHUNK_BLOCKS;
+        let chunk_key: SharedString = if is_first { turn_key.clone() } else { format!("{turn_key}#c{chunk_index}").into() };
+        let chunk_vec: Vec<Block> = drain.by_ref().take(TURN_CHUNK_BLOCKS).collect();
+        // Reuse the previous chunk's `Arc<[Block]>` when identical so unchanged prefix chunks of a growing live
+        // turn preserve pointer identity and skip remeasurement.
+        let chunk_blocks: Arc<[Block]> = match reuse.and_then(|r| r.chunks.get(chunk_key.as_ref()).copied()) {
+            Some(prev) if prev.as_ref() == chunk_vec.as_slice() => Arc::clone(prev),
+            _ => chunk_vec.into(),
+        };
+        out.push(TurnRow {
+            key: chunk_key,
+            turn_key: turn_key.clone(),
+            chunk_index,
+            chunk_count,
+            block_offset,
+            user: if is_first { user.take() } else { None },
+            user_html: if is_first { user_html.take() } else { None },
+            blocks: chunk_blocks,
+            live,
+            footer: if is_last { footer.take() } else { None },
+            fold_duration_ms: if is_first { fold_duration_ms } else { None },
+            copy: if is_last { copy.take() } else { None },
+            answer_from,
+            work_steps,
+            summary: if is_first { summary.clone() } else { SharedString::default() },
+            waiting: if is_last { waiting } else { None },
+            waiting_since: if is_last { waiting_since } else { None },
+            compacting: if is_last { compacting } else { false },
+            source: source.clone(),
+        });
+    }
+}
+
+/// Group contiguous chunks of `previous` by their base `turn_key`.
+fn index_previous_turns(previous: &[TurnRow]) -> HashMap<&str, Range<usize>> {
+    let mut map = HashMap::new();
+    let mut i = 0;
+    while i < previous.len() {
+        let key = previous[i].turn_key.as_ref();
+        let start = i;
+        i += 1;
+        while i < previous.len() && previous[i].turn_key.as_ref() == key {
+            i += 1;
+        }
+        map.entry(key).or_insert(start..i);
+    }
+    map
 }
 
 /// The rows of a chat; turns of `previous` that come out the same are taken over instead of built again.
@@ -867,49 +1295,63 @@ fn rows_from(view: &ChatView, locale: Locale, previous: &[TurnRow]) -> Vec<TurnR
         running: &view.tools,
         waiting: snapshot.approvals.iter().map(|approval| approval.tool_call_id.as_str()).collect(),
         reverted: view.reverted_ids(),
+        latest_compaction: view.latest_compaction_id(),
         thinking_since: view.thinking_since.as_ref(),
         turn_running: snapshot.summary.status == "running",
         changed_at: view.changed_at,
         compacting: snapshot.summary.status == "compacting",
     };
-    let busy = view.busy();
+    let busy = view.busy() && !view.detached_tail;
     let ranges = view.turn_ranges();
     let count = ranges.len();
-    let mut by_key: Option<HashMap<&str, &TurnRow>> = None;
-    let mut rows = Vec::with_capacity(count.max(1));
+    let mut by_key: Option<HashMap<&str, Range<usize>>> = None;
+    let mut prev_cursor = 0usize;
+    let mut rows = Vec::with_capacity(previous.len().max(count).max(1));
     for (index, range) in ranges.iter().enumerate() {
         let last = index + 1 == count;
         let live = busy && last;
-        let stream = view.streaming().filter(|_| last);
+        let stream = (!view.detached_tail).then(|| view.streaming()).flatten().filter(|_| last);
         let key = turn_key(&snapshot.entries, range);
-        // Rows stay at their index while a chat grows; loading older messages shifts them.
-        let prior = previous
-            .get(index)
-            .filter(|row| row.key.as_ref() == key)
-            .or_else(|| by_key.get_or_insert_with(|| previous.iter().map(|row| (row.key.as_ref(), row)).collect()).get(key).copied())
-            .filter(|row| row.source.chat == chat && row.source.locale == locale);
-        if let Some(prior) = prior.filter(|prior| !live && stream.is_none() && unchanged(prior, &snapshot.entries, range, &ctx)) {
-            rows.push(prior.clone());
+        // Fast cursor path when turns stay aligned; lazily index by `turn_key` if older pages shifted indices.
+        let prior_slice = if let Some(first) = previous.get(prev_cursor).filter(|row| row.turn_key.as_ref() == key) {
+            let start = prev_cursor;
+            let mut end = start + 1;
+            while previous.get(end).is_some_and(|row| row.turn_key.as_ref() == key) {
+                end += 1;
+            }
+            prev_cursor = end;
+            (first.source.chat == chat && first.source.locale == locale).then_some(&previous[start..end])
+        } else {
+            let map = by_key.get_or_insert_with(|| index_previous_turns(previous));
+            map.get(key)
+                .map(|r| &previous[r.clone()])
+                .filter(|slice| slice.first().is_some_and(|row| row.source.chat == chat && row.source.locale == locale))
+        };
+        if let Some(prior) = prior_slice.filter(|prior| !live && stream.is_none() && unchanged_turn(prior, &snapshot.entries, range, &ctx)) {
+            rows.extend(prior.iter().cloned());
             continue;
         }
-        let reuse = prior.map(Reuse::of);
+        let reuse = prior_slice.map(Reuse::of_slice);
         let user_entry = range.user.and_then(|idx| snapshot.entries.get(idx));
         let items = &snapshot.entries[range.items.clone()];
-        rows.push(build_turn(TurnBuildInput { ctx: &ctx, chat: &chat, user_entry, items, key, live, stream, reuse: reuse.as_ref() }));
+        build_turn_chunks(TurnBuildInput { ctx: &ctx, chat: &chat, user_entry, items, key, live, stream, reuse: reuse.as_ref() }, &mut rows);
     }
     if rows.is_empty()
         && let Some(stream) = view.streaming()
     {
-        rows.push(build_turn(TurnBuildInput {
-            ctx: &ctx,
-            chat: &chat,
-            user_entry: None,
-            items: &[],
-            key: "lead",
-            live: true,
-            stream: Some(stream),
-            reuse: None,
-        }));
+        build_turn_chunks(
+            TurnBuildInput {
+                ctx: &ctx,
+                chat: &chat,
+                user_entry: None,
+                items: &[],
+                key: "lead",
+                live: true,
+                stream: Some(stream),
+                reuse: None,
+            },
+            &mut rows,
+        );
     }
     rows
 }
@@ -1308,7 +1750,7 @@ mod tests {
         assert!(prepare_preview(&chat, 0, screenshot, false, Locale::Zh).unwrap().images.is_empty());
         assert_eq!(prepare_preview(&chat, 0, screenshot, true, Locale::Zh).unwrap().images[0].bytes, b"hello");
         assert_eq!(tools[4].result.as_ref().unwrap().exit, Some(Exit::Background));
-        assert!(matches!(rows[0].blocks.last(), Some(Block::Muted { text }) if text == "已撤销 1 处文件修改"));
+        assert!(matches!(rows[0].blocks.last(), Some(Block::Muted { text, .. }) if text == "已撤销 1 处文件修改"));
     }
 
     #[test]
@@ -1478,5 +1920,212 @@ mod tests {
         let (clipped, hidden) = clip_output(&text.into());
         assert_eq!(hidden, 40);
         assert!(clipped.starts_with("0\n") && clipped.ends_with("\n99"));
+    }
+
+    #[test]
+    fn splits_long_turns_into_virtualized_chunks_and_updates_streaming_tail() {
+        let mut entries = vec![json!({"id": "u1", "kind": "user", "ts": 1, "text": "run many tools"})];
+        for i in 0..30 {
+            let cid = format!("c{i}");
+            entries.push(assistant(&format!("a{i}"), json!([call(&cid, "read", json!({"file_path": format!("f{i}.rs")}))]), "toolUse"));
+            entries.push(result(&format!("r{i}"), &cid, "read", json!([{"type": "text", "text": "ok"}]), false, Value::Null));
+        }
+        let stream = assistant("s", json!([{"type": "text", "text": "hello"}]), "pending")["message"].clone();
+        let mut chat = view(Value::from(entries), stream, "running");
+        let mut rows = Rc::new(build_rows(&chat, Locale::Zh));
+        // 30 tool blocks + 1 streaming text block = 31 blocks -> 3 chunks (12, 12, 7).
+        assert_eq!(rows.len(), 31usize.div_ceil(TURN_CHUNK_BLOCKS));
+        assert_eq!(rows[0].chunk_index, 0);
+        assert_eq!(rows[0].chunk_count, rows.len());
+        assert!(rows[0].user.is_some());
+        assert!(rows[1].user.is_none());
+        assert_eq!(rows[1].turn_key, rows[0].turn_key);
+        assert_eq!(rows[1].block_offset, TURN_CHUNK_BLOCKS);
+        assert_eq!(rows[2].block_offset, TURN_CHUNK_BLOCKS * 2);
+
+        // Pure streaming patch updates ONLY the final chunk without touching earlier chunk Arcs.
+        let rev = chat.revision;
+        let first_chunk_blocks = Arc::clone(&rows[0].blocks);
+        assert!(chat.apply_stream(append(0, 5, " world")));
+        assert!(update_stream_tail(&chat, Locale::Zh, rev, &mut rows));
+        assert!(Arc::ptr_eq(&rows[0].blocks, &first_chunk_blocks));
+        assert_eq!(*rows, build_rows(&chat, Locale::Zh));
+
+        // Periodic whole snapshot extending only the tail ALSO stays on `update_stream_tail`.
+        let rev2 = chat.revision;
+        let whole_msg: AssistantMessage = serde_json::from_value(
+            assistant("s", json!([{"type": "text", "text": "hello world!"}]), "pending")["message"].clone(),
+        )
+        .unwrap();
+        assert!(chat.apply_stream(rainy_protocol::StreamUpdate::Whole(Some(Box::new(whole_msg)))));
+        assert!(update_stream_tail(&chat, Locale::Zh, rev2, &mut rows));
+        assert!(Arc::ptr_eq(&rows[0].blocks, &first_chunk_blocks));
+        assert_eq!(*rows, build_rows(&chat, Locale::Zh));
+
+        // Full rebuild of the live turn reuses unchanged earlier chunks wholesale via `Arc::clone`.
+        let rebuilt = rebuild_rows(&chat, Locale::Zh, &rows);
+        assert!(Arc::ptr_eq(&rebuilt[0].blocks, &first_chunk_blocks));
+        assert!(Arc::ptr_eq(&rebuilt[1].blocks, &rows[1].blocks));
+    }
+
+    #[test]
+    fn precomputed_details_diffs_skip_myers_and_fall_back_to_legacy() {
+        let entries = json!([
+            {"id": "u1", "kind": "user", "ts": 1, "text": "edit"},
+            assistant("a1", json!([
+                call("e1", "edit", json!({"file_path": "a.rs"})),
+                call("p1", "apply_patch", json!({"input": "*** Begin Patch\n*** End Patch"})),
+                call("e2", "write", json!({"file_path": "legacy.rs"})),
+            ]), "toolUse"),
+            // New Host contract: precomputed counts + previewLines with NO `before`/`after`.
+            result("r1", "e1", "edit", json!([{"type": "text", "text": "Updated"}]), false, json!({
+                "path": "a.rs",
+                "added": 4,
+                "removed": 2,
+                "truncated": true,
+                "previewLines": [
+                    {"kind": "context", "oldLine": 1, "newLine": 1, "text": "fn main() {"},
+                    {"kind": "remove", "oldLine": 2, "text": "old()"},
+                    {"kind": "add", "newLine": 2, "text": "new()"},
+                    {"kind": "gap", "text": "⋯"},
+                    {"kind": "add", "newLine": 20, "text": "tail()"}
+                ],
+                "undoable": true
+            })),
+            // New Host contract for multi-file `apply_patch`.
+            result("r2", "p1", "apply_patch", json!([{"type": "text", "text": "Patched"}]), false, json!({
+                "files": [
+                    {
+                        "changeId": "p1#0", "path": "x.rs", "operation": "update", "undoable": true,
+                        "added": 1, "removed": 1, "truncated": false,
+                        "previewLines": [
+                            {"kind": "remove", "oldLine": 1, "text": "x"},
+                            {"kind": "add", "newLine": 1, "text": "y"}
+                        ]
+                    },
+                    {
+                        "changeId": "p1#1", "path": "n.rs", "operation": "create",
+                        "added": 2, "removed": 0, "truncated": false,
+                        "previewLines": [
+                            {"kind": "add", "newLine": 1, "text": "one"},
+                            {"kind": "add", "newLine": 2, "text": "two"}
+                        ]
+                    }
+                ]
+            })),
+            // Legacy 3.x/4.x transcript: only `before`/`after`, no precomputed fields.
+            result("r3", "e2", "write", json!([{"type": "text", "text": "Saved"}]), false, json!({
+                "path": "legacy.rs", "before": "a\nb\n", "after": "a\nB\nc\n"
+            })),
+        ]);
+        let chat = view(entries, Value::Null, "idle");
+        let rows = build_rows(&chat, Locale::En);
+        let tools = tools(&rows[0]);
+
+        // Precomputed edit: counts ready immediately on ResultView, fast preview skips Myers.
+        let e1 = tools[0].result.as_ref().unwrap();
+        assert!(e1.has_diff && e1.has_precomputed_diff);
+        assert_eq!(e1.precomputed_counts, Some((4, 2)));
+        let fast = fast_precomputed_preview(&chat, e1, Locale::En).expect("fast precomputed diff");
+        let diff = fast.diff.as_ref().unwrap();
+        assert_eq!((diff.added, diff.removed, diff.truncated, diff.hidden), (4, 2, true, 0));
+        assert_eq!(diff.lines[0], (LineKind::Context, SharedString::from("  fn main() {")));
+        assert_eq!(diff.lines[1], (LineKind::Removed, SharedString::from("- old()")));
+        assert_eq!(diff.lines[2], (LineKind::Added, SharedString::from("+ new()")));
+        assert_eq!(diff.lines[3], (LineKind::Gap, SharedString::from("⋯")));
+        assert_eq!(diff.lines[4], (LineKind::Added, SharedString::from("+ tail()")));
+
+        // Precomputed multi-file apply_patch.
+        let p1 = tools[1].result.as_ref().unwrap();
+        assert!(p1.has_diff && p1.has_precomputed_diff);
+        assert_eq!(p1.precomputed_counts, Some((3, 1)));
+        let p_diff = fast_precomputed_preview(&chat, p1, Locale::En).unwrap().diff.unwrap();
+        assert_eq!((p_diff.added, p_diff.removed), (3, 1));
+        assert_eq!(p_diff.lines[0], (LineKind::File, SharedString::from("x.rs")));
+        assert!(p_diff.lines.iter().any(|(k, t)| *k == LineKind::File && t == "n.rs · new"));
+
+        // Legacy write falls back cleanly to background-compatible `extract_preview_job` + `compute_preview`.
+        let e2 = tools[2].result.as_ref().unwrap();
+        assert!(e2.has_diff && !e2.has_precomputed_diff && e2.precomputed_counts.is_none());
+        assert!(fast_precomputed_preview(&chat, e2, Locale::En).is_none());
+        let legacy = compute_preview(extract_preview_job(&chat, e2, true, Locale::En).unwrap());
+        assert_eq!(legacy.counts, Some((2, 1)));
+        assert!(legacy.diff.unwrap().lines.iter().any(|(k, t)| *k == LineKind::Added && t == "+ B"));
+
+        // Counts-only details without `previewLines`/`before`/`after` still fall back to large text output when opened.
+        let long_out = "detail line\n".repeat(500);
+        let counts_only = view(
+            json!([
+                {"id": "u1", "kind": "user", "ts": 1, "text": "edit"},
+                assistant("a1", json!([call("c9", "edit", json!({"file_path": "z.rs"}))]), "toolUse"),
+                result("r9", "c9", "edit", json!([{"type": "text", "text": long_out}]), false, json!({
+                    "path": "z.rs", "added": 5, "removed": 2
+                })),
+            ]),
+            Value::Null,
+            "idle",
+        );
+        let c9_rows = build_rows(&counts_only, Locale::En);
+        let c9 = self::tools(&c9_rows[0])[0].result.as_ref().unwrap();
+        assert!(c9.has_diff && !c9.has_precomputed_diff && c9.text.is_none());
+        let fallback = compute_preview(extract_preview_job(&counts_only, c9, true, Locale::En).unwrap());
+        assert_eq!(fallback.counts, Some((5, 2)));
+        assert!(fallback.diff.is_none());
+        assert!(fallback.output.is_some());
+    }
+
+    #[test]
+    fn preview_cache_evicts_lru_by_count_and_bytes() {
+        let mut cache = PreviewCache::with_limits(2, 1024);
+        let k1 = PreviewKey::new("s".into(), "e1".into(), true, Locale::En);
+        let k2 = PreviewKey::new("s".into(), "e2".into(), true, Locale::En);
+        let k3 = PreviewKey::new("s".into(), "e3".into(), true, Locale::En);
+        cache.insert(k1.clone(), Rc::new(ResultPreview { counts: Some((1, 0)), ..Default::default() }));
+        cache.insert(k2.clone(), Rc::new(ResultPreview { counts: Some((2, 0)), ..Default::default() }));
+        // Touch k1 so k2 becomes least-recently used.
+        assert_eq!(cache.get(&k1).unwrap().counts, Some((1, 0)));
+        cache.insert(k3.clone(), Rc::new(ResultPreview { counts: Some((3, 0)), ..Default::default() }));
+        assert!(cache.contains(&k1) && cache.contains(&k3));
+        assert!(!cache.contains(&k2));
+
+        // Byte-budget eviction drops older entries when a large preview arrives.
+        let mut byte_cache = PreviewCache::with_limits(16, 400);
+        byte_cache.insert(k1.clone(), Rc::new(ResultPreview { output: Some(("a".repeat(250).into(), 0)), ..Default::default() }));
+        byte_cache.insert(k2.clone(), Rc::new(ResultPreview { output: Some(("b".repeat(250).into(), 0)), ..Default::default() }));
+        assert!(!byte_cache.contains(&k1) && byte_cache.contains(&k2));
+    }
+
+    #[test]
+    fn compaction_and_cleared_entries_render_interactive_dividers_with_latest_boundary() {
+        let entries = json!([
+            {"id": "u1", "kind": "user", "ts": 1, "text": "old question"},
+            {"id": "cmp1", "kind": "compaction", "ts": 2, "firstId": "u1", "lastId": "u1", "summary": "## Summary\n- kept details", "tokensBefore": 12000, "trigger": "auto"},
+            {"id": "clr1", "kind": "cleared", "ts": 3, "entryIds": ["r1", "r2"], "tokensBefore": 10000, "tokensAfter": 6000, "trigger": "auto"},
+            {"id": "u2", "kind": "user", "ts": 4, "text": "follow up"}
+        ]);
+        let mut chat = view(entries, Value::Null, "idle");
+        let rows = build_rows(&chat, Locale::En);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(
+            &rows[0].blocks[0],
+            Block::Compaction { key, summary, is_recall: false, is_latest: true, .. }
+            if key == "cmp1" && summary.contains("kept details")
+        ));
+        assert!(matches!(&rows[0].blocks[1], Block::Cleared { text, .. } if text.contains("2 older tool outputs")));
+
+        // When a second compaction arrives later, the older turn's divider automatically drops `is_latest`
+        // while the newest recall compaction gains it.
+        chat.apply_entry(rainy_protocol::SessionEntryEvent {
+            session_id: "s".into(),
+            entry: serde_json::from_value(json!({
+                "id": "cmp2", "kind": "compaction", "ts": 5, "firstId": "u1", "lastId": "u2",
+                "summary": "Recall index...", "tokensBefore": 50000, "trigger": "manual",
+                "request": {"mode": "recall"}
+            }))
+            .unwrap(),
+        });
+        let updated = rebuild_rows(&chat, Locale::En, &rows);
+        assert!(matches!(&updated[0].blocks[0], Block::Compaction { key, is_latest: false, .. } if key == "cmp1"));
+        assert!(matches!(&updated[1].blocks[0], Block::Compaction { key, is_recall: true, is_latest: true, .. } if key == "cmp2"));
     }
 }

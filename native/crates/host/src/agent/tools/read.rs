@@ -208,14 +208,20 @@ impl Read {
         };
         self.context.observations.record(&absolute, Some(version));
         self.context.touched(&absolute);
-        let lines: Vec<Value> = window.lines.iter().map(|(number, text)| json!({ "number": number, "text": text })).collect();
-        Ok(ToolOutput::text(format(&display, offset, &window, encoding.as_deref()), json!({ "path": display, "offset": offset, "lines": lines, "totalLines": window.total })))
+        Ok(ToolOutput::text(
+            format(&display, offset, &window, encoding.as_deref()),
+            json!({ "path": display, "offset": offset, "lineCount": window.lines.len(), "totalLines": window.total }),
+        ))
     }
 }
 
 impl Tool for Read {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn sequential(&self) -> bool {
+        false
     }
 
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -261,5 +267,23 @@ mod tests {
         assert!(window.lines[0].1.ends_with(&format!("(line truncated to {MAX_LINE_LENGTH} chars)")));
         // A final line break ends the last line, as for a file read whole.
         assert_eq!(capped_lines(std::io::Cursor::new(b"a\nb\n".to_vec())).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn read_is_parallel_and_omits_unused_details_lines_array() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.txt"), "one\ntwo\nthree\n").unwrap();
+        let tool = Read::new(super::super::test_context(dir.path()));
+        assert!(!tool.sequential());
+        let out = tool
+            .execute("c1".into(), json!({ "file_path": "sample.txt", "offset": 2, "limit": 2 }), CancellationToken::new(), super::super::no_updates())
+            .await
+            .unwrap();
+        let details = out.details.unwrap();
+        assert_eq!(details["path"], "sample.txt");
+        assert_eq!(details["offset"], 2);
+        assert_eq!(details["lineCount"], 2);
+        assert_eq!(details["totalLines"], 3);
+        assert!(details.get("lines").is_none());
     }
 }

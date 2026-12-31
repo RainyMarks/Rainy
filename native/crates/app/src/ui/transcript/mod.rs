@@ -54,13 +54,15 @@ pub(super) fn readable(color: Hsla, cx: &App) -> Hsla {
     if cx.theme().mode.is_dark() { color } else { Hsla { l: color.l.min(0.32), ..color } }
 }
 
-/// Rainy's mark beside a thinking block; it breathes at a capped synced 24 fps while thinking. Reduced motion holds it still.
+/// Rainy's mark beside a thinking block; it breathes at a capped synced 24 fps inside an isolated child view
+/// so the enclosing `ChatPane` never re-renders on spinner/pulse ticks. Reduced motion holds it still.
 fn thinking_mark(key: &SharedString, live: bool, cx: &App) -> AnyElement {
-    let mark = img("brand/rainy-mark.svg").size(px(14.)).flex_shrink_0();
     if !live || cx.reduce_motion() {
-        return mark.into_any_element();
+        return img("brand/rainy-mark.svg").size(px(14.)).flex_shrink_0().into_any_element();
     }
-    motion::pulse(ElementId::Name(format!("think-mark-{key}").into()), mark)
+    motion::pulse_with(ElementId::Name(format!("think-mark-{key}").into()), |_, _| {
+        img("brand/rainy-mark.svg").size(px(14.)).flex_shrink_0().into_any_element()
+    })
 }
 
 struct ThinkingRender<'a> {
@@ -144,6 +146,8 @@ pub struct TurnRender<'a> {
     pub toggle: &'a Toggle,
     pub fork: &'a Fork,
     pub style: &'a TurnStyle,
+    /// True when this row is the currently jumped-to search match or timeline anchor.
+    pub highlighted: bool,
 }
 
 /// Draw one block of a turn; `live_fade` fades in the newest text of a live turn.
@@ -197,7 +201,7 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
             };
             render_tool(tool, open, index, toggle, style, window, cx)
         }
-        Block::Notice { level, text } => {
+        Block::Notice { level, text, .. } => {
             let color = match level.as_ref() {
                 "error" => danger,
                 "warning" => crate::theme::warning_text(cx),
@@ -205,8 +209,12 @@ fn render_block(block: &Block, live_fade: bool, index: usize, ctx: &TurnRender<'
             };
             div().text_sm().text_color(color).child(text.clone()).into_any_element()
         }
-        Block::Muted { text } => div().text_xs().text_color(muted_foreground).child(text.clone()).into_any_element(),
-        Block::Error { text } => v_flex()
+        Block::Muted { text, .. } => div().text_xs().text_color(muted_foreground).child(text.clone()).into_any_element(),
+        Block::Compaction { key, label, summary, prepared, is_recall, is_latest } => {
+            render_compaction(key, label, summary, prepared, *is_recall, *is_latest, index, ctx, window, cx)
+        }
+        Block::Cleared { text, .. } => render_cleared(text, cx),
+        Block::Error { text, .. } => v_flex()
             .gap_1()
             .p_3()
             .rounded(radius)
@@ -301,7 +309,136 @@ fn render_swarm(run: &SwarmRun, index: usize, ctx: &TurnRender<'_>, window: &mut
     v_flex().gap_2().child(header).child(apply_reveal(reveal, body, cx)).into_any_element()
 }
 
-/// Draw one turn.
+/// Interactive compaction checkpoint divider with an "active context starts here" marker on the newest boundary
+/// and an expandable summary/recall-index toggle.
+#[allow(clippy::too_many_arguments)]
+fn render_compaction(
+    key: &SharedString,
+    label: &SharedString,
+    summary: &SharedString,
+    prepared: &SharedString,
+    is_recall: bool,
+    is_latest: bool,
+    index: usize,
+    ctx: &TurnRender<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let TurnRender { expanded, toggle, style, .. } = *ctx;
+    let locale = style.locale;
+    let (border, muted, muted_foreground, foreground, primary, secondary, radius, radius_lg) = {
+        let theme = cx.theme();
+        (theme.border, theme.muted, theme.muted_foreground, theme.foreground, theme.primary, theme.secondary, theme.radius, theme.radius_lg)
+    };
+    let fold_key: SharedString = format!("compact:{key}").into();
+    let has_body = !summary.trim().is_empty();
+    let open = has_body && expanded.contains(&fold_key);
+    let rule_color = if is_latest { primary.opacity(0.38) } else { border };
+
+    let mut divider = v_flex().w_full().gap_1p5().py_1();
+    // Prominent boundary rule marking where the model's active context window begins.
+    if is_latest {
+        divider = divider.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().h(px(1.)).bg(rule_color))
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(secondary)
+                        .border_1()
+                        .border_color(rule_color)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(foreground)
+                        .child(i18n::text(locale, "chat.activeContextStartsHere")),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rule_color)),
+        );
+    } else {
+        divider = divider.child(div().w_full().h(px(1.)).bg(border.opacity(0.75)));
+    }
+
+    let mut header = h_flex()
+        .w_full()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(muted_foreground)
+        .child(div().min_w_0().flex_1().child(label.clone()));
+
+    if has_body {
+        let toggle_key = if is_recall {
+            if open { "chat.compactionHideIndex" } else { "chat.compactionShowIndex" }
+        } else if open {
+            "chat.compactionHideSummary"
+        } else {
+            "chat.compactionShowSummary"
+        };
+        let chevron = animated_chevron(SharedString::from(format!("compact-chev-{key}")), open, window, cx);
+        let toggle = toggle.clone();
+        let click_key = fold_key.clone();
+        header = header.child(
+            h_flex()
+                .id(ElementId::Name(format!("compact-toggle-{key}").into()))
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .px_2()
+                .py_0p5()
+                .rounded(radius)
+                .cursor_pointer()
+                .hover(move |style| style.bg(muted).text_color(foreground))
+                .on_click(move |_, window, cx| toggle(click_key.clone(), index, window, cx))
+                .child(i18n::text(locale, toggle_key))
+                .child(chevron),
+        );
+    }
+    divider = divider.child(header);
+
+    if open {
+        let reveal = reveal_progress(SharedString::from(format!("compact-reveal-{key}")), open, window, cx);
+        let body = div()
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded(radius_lg)
+            .bg(muted.opacity(0.45))
+            .border_1()
+            .border_color(border)
+            .text_xs()
+            .text_color(muted_foreground)
+            .child(crate::ui::markdown::markdown_prepared(ElementId::Name(format!("compact-md-{key}").into()), prepared, false));
+        divider = divider.child(apply_reveal(reveal, body, cx));
+    }
+
+    divider.into_any_element()
+}
+
+/// Subtle horizontal divider for cleared tool outputs moved out of the model's context window.
+fn render_cleared(text: &SharedString, cx: &App) -> AnyElement {
+    let (border, muted_foreground) = {
+        let theme = cx.theme();
+        (theme.border, theme.muted_foreground)
+    };
+    h_flex()
+        .w_full()
+        .gap_2()
+        .py_0p5()
+        .items_center()
+        .child(div().flex_1().h(px(1.)).bg(border.opacity(0.6)))
+        .child(div().flex_shrink_0().text_xs().text_color(muted_foreground).child(text.clone()))
+        .child(div().flex_1().h(px(1.)).bg(border.opacity(0.6)))
+        .into_any_element()
+}
+
+/// Draw one turn (or one virtualized chunk of a long turn).
 pub fn render_turn(
     row: &TurnRow,
     index: usize,
@@ -309,13 +446,46 @@ pub fn render_turn(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let TurnRender { expanded, toggle, fork, style } = *ctx;
+    let TurnRender { expanded, toggle, fork, style, highlighted } = *ctx;
     let (locale, show_usage) = (style.locale, style.show_usage);
-    let (radius_lg, muted, muted_foreground, foreground) = {
+    let (radius_lg, muted, muted_foreground, foreground, primary) = {
         let theme = cx.theme();
-        (theme.radius_lg, theme.muted, theme.muted_foreground, theme.foreground)
+        (theme.radius_lg, theme.muted, theme.muted_foreground, theme.foreground, theme.primary)
     };
-    let mut column = v_flex().w_full().gap_3().px_4().py_2();
+    let is_first = row.chunk_index == 0;
+    let is_last = row.chunk_index + 1 >= row.chunk_count;
+    // A finished turn's steps fold behind one line in the compact style (spanning all chunks of the turn).
+    let foldable = style.step_detail == "compact" && !row.live && row.work_steps > 0;
+    let fold_key: SharedString = format!("steps:{}", row.turn_key).into();
+    let steps_open = !foldable || expanded.contains(&fold_key);
+
+    let last_text_pos = (row.live && is_last)
+        .then(|| row.blocks.iter().rposition(|block| matches!(block, Block::Text { .. })))
+        .flatten();
+    let mut rendered_blocks = Vec::new();
+    for (position, block) in row.blocks.iter().enumerate() {
+        if row.block_offset + position < row.answer_from && !steps_open {
+            continue;
+        }
+        let live_fade = last_text_pos == Some(position);
+        rendered_blocks.push(render_block(block, live_fade, index, ctx, window, cx));
+    }
+
+    let show_fold_header = is_first && foldable;
+    let show_waiting = row.waiting_since.is_some() || row.waiting.is_some();
+    let show_footer = row.footer.is_some() || row.copy.is_some();
+    // Folded continuation chunks with no visible answer/footer collapse cleanly to zero height.
+    if !is_first && row.user.is_none() && rendered_blocks.is_empty() && !show_waiting && !row.compacting && !show_footer {
+        return div().w_full().into_any_element();
+    }
+
+    let mut column = v_flex()
+        .w_full()
+        .gap_3()
+        .px_4()
+        .pt(if is_first { px(8.) } else { px(6.) })
+        .pb(if is_last { px(8.) } else { px(6.) })
+        .when(highlighted, |this| this.rounded(radius_lg).bg(primary.opacity(0.08)).border_l_2().border_color(primary));
     if let Some((text, images)) = &row.user {
         let message_view = match &row.user_html {
             Some(html) => crate::ui::markdown::typed_html(ElementId::Name(format!("user-{}", row.key).into()), html),
@@ -336,21 +506,17 @@ pub fn render_turn(
             ),
         );
     }
-    // A finished turn's steps fold behind one line in the compact style.
-    let foldable = style.step_detail == "compact" && !row.live && row.work_steps > 0;
-    let fold_key: SharedString = format!("steps:{}", row.key).into();
-    let steps_open = !foldable || expanded.contains(&fold_key);
-    if foldable {
-        let label = match &row.footer {
-            Some(footer) => i18n::format(locale, "chat.workedFor", &[("duration", &format_duration(footer.duration_ms))]),
+    if show_fold_header {
+        let label = match row.fold_duration_ms.or_else(|| row.footer.as_ref().map(|f| f.duration_ms)) {
+            Some(duration_ms) => i18n::format(locale, "chat.workedFor", &[("duration", &format_duration(duration_ms))]),
             None => i18n::format(locale, "chat.stepsSummary", &[("steps", &row.work_steps)]),
         };
         let toggle = toggle.clone();
         let key = fold_key.clone();
-        let chevron = animated_chevron(SharedString::from(format!("fold-chev-{}", row.key)), steps_open, window, cx);
+        let chevron = animated_chevron(SharedString::from(format!("fold-chev-{}", row.turn_key)), steps_open, window, cx);
         column = column.child(
             h_flex()
-                .id(ElementId::Name(format!("fold-{}", row.key).into()))
+                .id(ElementId::Name(format!("fold-{}", row.turn_key).into()))
                 .gap_2()
                 .items_center()
                 .text_sm()
@@ -363,17 +529,7 @@ pub fn render_turn(
                 .child(chevron),
         );
     }
-    let last_text_pos = row.live.then(|| {
-        row.blocks.iter().rposition(|block| matches!(block, Block::Text { .. }))
-    }).flatten();
-    for (position, block) in row.blocks.iter().enumerate() {
-        if position < row.answer_from && !steps_open {
-            continue;
-        }
-        let live_fade = last_text_pos == Some(position);
-        let element = render_block(block, live_fade, index, ctx, window, cx);
-        column = column.child(element);
-    }
+    column = column.children(rendered_blocks);
     if let Some(ms) = row.waiting_since.map(|since| since.elapsed().as_secs_f64() * 1000.).or(row.waiting) {
         // Shown from the start, with the time once it is worth counting.
         let name = if style.waiting_for.is_empty() { i18n::text(locale, "chat.waitingAgent").to_owned() } else { style.waiting_for.to_string() };
@@ -403,7 +559,7 @@ pub fn render_turn(
                 .child(i18n::text(locale, "chat.compactingNow")),
         );
     }
-    if row.footer.is_some() || row.copy.is_some() {
+    if show_footer {
         let mut parts = Vec::new();
         if let Some(footer) = &row.footer {
             parts.push(i18n::format(locale, "chat.workedFor", &[("duration", &format_duration(footer.duration_ms))]));
@@ -426,10 +582,10 @@ pub fn render_turn(
                 .text_xs()
                 .text_color(muted_foreground)
                 .when_some(copy.zip(copy_view), |this, (copy, view)| {
-                    let key = crate::ui::copy::key_of(&format!("reply:{}:{}", row.source.chat, row.key));
+                    let key = crate::ui::copy::key_of(&format!("reply:{}:{}", row.source.chat, row.turn_key));
                     this.child(
                         div()
-                            .id(ElementId::Name(format!("copy-{}", row.key).into()))
+                            .id(ElementId::Name(format!("copy-{}", row.turn_key).into()))
                             .cursor_pointer()
                             .hover(move |style| style.text_color(foreground))
                             .child(crate::ui::copy::indicator(key, cx))
@@ -439,7 +595,7 @@ pub fn render_turn(
                 .when_some(fork_from, |this, entry| {
                     this.child(
                         div()
-                            .id(ElementId::Name(format!("fork-{}", row.key).into()))
+                            .id(ElementId::Name(format!("fork-{}", row.turn_key).into()))
                             .cursor_pointer()
                             .hover(move |style| style.text_color(foreground))
                             .child(Icon::new(gpui_kit::assets::IconName::GitBranch).xsmall())

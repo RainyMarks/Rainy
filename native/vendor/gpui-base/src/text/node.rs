@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{Arc, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -2250,9 +2251,30 @@ pub struct CodeBlock {
     pub span: Option<Span>,
 }
 
+/// Streaming code blocks at or below this byte length highlight synchronously on every append.
+const STREAM_HIGHLIGHT_SYNC_BYTES: usize = 2048;
+const STREAM_HIGHLIGHT_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const STREAM_HIGHLIGHT_MAX_INTERVAL: Duration = Duration::from_millis(500);
+
+fn streaming_highlight_interval(code_len: usize) -> Duration {
+    if code_len <= STREAM_HIGHLIGHT_SYNC_BYTES {
+        return Duration::ZERO;
+    }
+    Duration::from_millis((code_len as u64 / 32).clamp(
+        STREAM_HIGHLIGHT_MIN_INTERVAL.as_millis() as u64,
+        STREAM_HIGHLIGHT_MAX_INTERVAL.as_millis() as u64,
+    ))
+}
+
+#[derive(Clone)]
 struct CachedCodeBlockHighlights {
     highlighter: Arc<CodeBlockHighlighterFn>,
     styles: Vec<(Range<usize>, HighlightStyle)>,
+    highlighted_len: usize,
+    highlighted_at: Instant,
+    /// Set when a streaming append or throttled render still needs one trailing refresh tick;
+    /// cleared when that tick is scheduled so off-screen blocks can never spin in a timer loop.
+    needs_tick: bool,
 }
 
 impl std::fmt::Debug for CachedCodeBlockHighlights {
@@ -2362,18 +2384,79 @@ impl CodeBlock {
             .unwrap_or(SourceRangeSelection::Unmapped)
     }
 
-    fn highlighted_styles(
+    /// Carry forward cached syntax-highlight styles when a streaming append extends this code block
+    /// in place (same start offset, same language, strict prefix extension).
+    pub(super) fn inherit_highlights_from(&self, previous: &CodeBlock) {
+        if self.span.map(|s| s.start) != previous.span.map(|s| s.start) || self.lang != previous.lang {
+            return;
+        }
+        let prev_code = previous.code();
+        let next_code = self.code();
+        if !next_code.starts_with(prev_code.as_ref()) {
+            return;
+        }
+        let inherited = previous
+            .highlight_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|cache| cache.highlighted_len <= next_code.len())
+            .map(|mut cache| {
+                cache.needs_tick = cache.highlighted_len < next_code.len()
+                    && !streaming_highlight_interval(next_code.len()).is_zero();
+                cache
+            });
+        if let Some(inherited) = inherited
+            && let Ok(mut cache) = self.highlight_cache.lock()
+            && cache.is_none()
+        {
+            *cache = Some(inherited);
+        }
+    }
+
+    /// Consume and return the remaining throttle delay when this code block still needs a trailing
+    /// refresh tick. Clearing `needs_tick` here guarantees an off-screen block can never re-arm a
+    /// zero-delay timer loop; scrolling back on-screen will highlight immediately in `highlighted_styles`.
+    pub(super) fn take_pending_highlight_delay(
+        &self,
+        highlighter: &Arc<CodeBlockHighlighterFn>,
+        now: Instant,
+    ) -> Option<Duration> {
+        let code_len = self.code().len();
+        let mut guard = self.highlight_cache.lock().ok()?;
+        let cache = guard.as_mut()?;
+        if !Arc::ptr_eq(&cache.highlighter, highlighter)
+            || !cache.needs_tick
+            || cache.highlighted_len >= code_len
+        {
+            return None;
+        }
+        cache.needs_tick = false;
+        let interval = streaming_highlight_interval(code_len);
+        Some(interval.saturating_sub(now.saturating_duration_since(cache.highlighted_at)))
+    }
+
+    pub(super) fn highlighted_styles(
         &self,
         highlighter: &Arc<CodeBlockHighlighterFn>,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        if let Ok(cache) = self.highlight_cache.lock()
-            && let Some(cache) = cache.as_ref()
+        let code_len = self.code().len();
+        if let Ok(mut guard) = self.highlight_cache.lock()
+            && let Some(cache) = guard.as_mut()
             && Arc::ptr_eq(&cache.highlighter, highlighter)
         {
-            return cache.styles.clone();
+            if cache.highlighted_len == code_len {
+                return cache.styles.clone();
+            }
+            if cache.highlighted_len < code_len {
+                let interval = streaming_highlight_interval(code_len);
+                if !interval.is_zero() && cache.highlighted_at.elapsed() < interval {
+                    cache.needs_tick = true;
+                    return cache.styles.clone();
+                }
+            }
         }
 
-        let code_len = self.code().len();
         let styles = highlighter(self)
             .into_iter()
             .filter(|(range, _)| range.start <= range.end && range.end <= code_len)
@@ -2382,6 +2465,9 @@ impl CodeBlock {
             *cache = Some(CachedCodeBlockHighlights {
                 highlighter: highlighter.clone(),
                 styles: styles.clone(),
+                highlighted_len: code_len,
+                highlighted_at: Instant::now(),
+                needs_tick: false,
             });
         }
         styles
@@ -5822,5 +5908,58 @@ mod tests {
         let second = CodeBlock::new("let value = 2;".into(), Some("rust".into()), None::<Span>);
 
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn streaming_code_block_inherits_prefix_highlights_and_throttles_large_appends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let highlighter: Arc<CodeBlockHighlighterFn> = Arc::new(move |block: &CodeBlock| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let len = block.code().len();
+            if len == 0 {
+                Vec::new()
+            } else {
+                vec![(0..len.min(16), HighlightStyle::default())]
+            }
+        });
+
+        let base_code = "let x = 1;\n".repeat(250); // > 2048 bytes
+        let first = CodeBlock::new(
+            base_code.clone().into(),
+            Some("rust".into()),
+            Some(Span { start: 0, end: base_code.len() }),
+        );
+        let initial_styles = first.highlighted_styles(&highlighter);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(initial_styles.len(), 1);
+
+        // Append more text to the same streaming code block: inherits cached prefix styles without re-running highlighter.
+        let extended_code = format!("{base_code}let y = 2;\n");
+        let second = CodeBlock::new(
+            extended_code.clone().into(),
+            Some("rust".into()),
+            Some(Span { start: 0, end: extended_code.len() }),
+        );
+        second.inherit_highlights_from(&first);
+        let throttled_styles = second.highlighted_styles(&highlighter);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "large streaming append should reuse prefix cache while throttled");
+        assert_eq!(throttled_styles, initial_styles);
+        // Taking the pending delay schedules once, then returns None on an off-screen/unrendered re-poll (no 200 FPS loop).
+        assert!(second.take_pending_highlight_delay(&highlighter, Instant::now()).is_some());
+        assert!(
+            second.take_pending_highlight_delay(&highlighter, Instant::now() + Duration::from_secs(1)).is_none(),
+            "off-screen block must not re-arm zero-delay timer loop"
+        );
+
+        // Small code blocks (<= 2 KiB) always highlight immediately without throttling.
+        let small1 = CodeBlock::new("let a = 1;\n".into(), Some("rust".into()), Some(Span { start: 0, end: 11 }));
+        small1.highlighted_styles(&highlighter);
+        let small2 = CodeBlock::new("let a = 1;\nlet b = 2;\n".into(), Some("rust".into()), Some(Span { start: 0, end: 22 }));
+        small2.inherit_highlights_from(&small1);
+        small2.highlighted_styles(&highlighter);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

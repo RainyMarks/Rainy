@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::params::{
-    ExtensionsParams, ExternalConfigureParams, ExternalProbeParams, HooksParams, MemoryEdit, MemoryNote, MemorySwitches, ModeParams, NameParams, OptionalWorkspace, ProviderParams, ProxyParams,
+    ExtensionsParams, ExternalAuthorizeParams, ExternalConfigureParams, ExternalProbeParams, HooksParams, MemoryEdit, MemoryNote, MemorySwitches, ModeParams, NameParams, OptionalWorkspace, ProviderParams, ProxyParams,
     RuleParams, SaveServerParams, TextParams, TrustParams, WorkspaceRef,
 };
 use super::{Agent, permission_mode};
@@ -20,6 +20,9 @@ use crate::settings::{ModelSelection, check_server};
 impl Agent {
     fn refresh_catalogs(self: &Arc<Self>) {
         for kind in ["codex", "antigravity"] {
+            if !self.services.external.should_background_refresh(kind) {
+                continue;
+            }
             let services = self.services.clone();
             tokio::spawn(async move {
                 if services.external.refresh_models(kind, false, &services.env.home).await {
@@ -47,16 +50,44 @@ impl Agent {
             Ok(status)
         });
         // The card can also explicitly refresh the selected agent before the next periodic check.
+        // Run quota before models sequentially so an interactive agent (Antigravity) never spawns two CLIs at once
+        // and immediately halts model listing if quota reports an expired session.
         self.on("external.quota", |agent, params: Value| async move {
             let kind = params.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
             let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
             let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or_else(|| agent.services.env.home.clone());
             let external = &agent.services.external;
-            let (quota, models) = tokio::join!(external.refresh_quota(&kind, force, &cwd), external.refresh_models(&kind, force, &cwd));
+            let quota = external.refresh_quota(&kind, force, &cwd).await;
+            let models = if external.is_authorized(&kind) {
+                external.refresh_models(&kind, force, &cwd).await
+            } else {
+                false
+            };
             if quota || models {
                 agent.services.rpc.emit("external.changed", external.status());
             }
             Ok(external.status())
+        });
+        self.on("external.authorize", |agent, params: ExternalAuthorizeParams| async move {
+            let cwd = match params.cwd.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                Some(raw) => {
+                    let path = PathBuf::from(raw);
+                    if !path.is_dir() {
+                        return Err(HostError::invalid(l("授权目录不存在或不是有效文件夹。", "The authorization directory does not exist or is not a valid folder.")));
+                    }
+                    path
+                }
+                None => agent.services.env.home.clone(),
+            };
+            let rpc = agent.services.rpc.clone();
+            let status = agent
+                .services
+                .external
+                .authorize(&params.kind, &cwd, params.revoke, move |changed| {
+                    rpc.emit("external.changed", changed);
+                })
+                .await?;
+            Ok(status)
         });
         self.on("external.probe", |agent, params: ExternalProbeParams| async move {
             let cwd = match params.cwd.as_deref().map(str::trim).filter(|p| !p.is_empty()) {

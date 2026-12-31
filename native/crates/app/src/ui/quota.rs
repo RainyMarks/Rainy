@@ -2,14 +2,16 @@
 //! card, the composer's model button and Settings show them.
 
 use chrono::{Local, TimeZone as _};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rainy_protocol::{ExternalAgentStatus, ExternalQuota, QuotaWindow};
+use rainy_protocol::{ExternalAgentStatus, ExternalQuota, ExternalStatusResponse, QuotaWindow};
 use serde_json::json;
 
 use crate::i18n::{self, Locale};
 use crate::store::Store;
+use crate::ui::{error_text, trf};
 
 /// Below this share left, the composer's model button shows what is left.
 pub const LOW: u8 = 20;
@@ -21,16 +23,68 @@ pub fn readable(kind: &str) -> bool {
     matches!(kind, "codex" | "antigravity")
 }
 
+/// Pure eligibility check for whether `agent` may be queried for usage limits right now without risking an
+/// unprompted interactive sign-in popup.
+pub fn can_refresh_agent(agent: &ExternalAgentStatus) -> bool {
+    readable(&agent.kind) && agent.enabled && agent.installed && !agent.needs_authorization() && !agent.authorizing
+}
+
+/// Whether an agent is eligible for background/on-demand quota refresh right now (readable, enabled, installed, and
+/// explicitly authorized when required).
+pub fn can_refresh(store: &Store, kind: &str) -> bool {
+    readable(kind)
+        && store
+            .external_agents
+            .iter()
+            .find(|agent| agent.kind == kind)
+            .is_some_and(can_refresh_agent)
+}
+
 /// Ask the Host to read an agent's limits again (one read under a minute ago is kept unless `force`); the store takes
-/// them from the `external.changed` that follows.
+/// them from the `external.changed` that follows. Never triggers calls for disabled, uninstalled, or unauthorized agents.
 pub fn refresh(store: &Entity<Store>, kind: &str, force: bool, cx: &mut App) {
-    if !readable(kind) {
+    if !can_refresh(store.read(cx), kind) {
         return;
     }
     let call = store.read(cx).call("external.quota", json!({ "kind": kind, "force": force }));
     cx.foreground_executor()
         .spawn(async move {
             let _ = call.await;
+        })
+        .detach();
+}
+
+/// Explicitly trigger (or revoke) user authorization for an interactive external agent (`external.authorize`).
+pub fn authorize(store: &Entity<Store>, kind: String, label: String, revoke: bool, window: &mut Window, cx: &mut App) {
+    let call = store.read(cx).call("external.authorize", json!({ "kind": kind, "revoke": revoke }));
+    let store = store.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let result = call.await;
+            let _ = cx.update(|window, cx| match result.map(serde_json::from_value::<ExternalStatusResponse>) {
+                Ok(Ok(resp)) => {
+                    store.update(cx, |store, cx| {
+                        store.external_agents = resp.agents;
+                        cx.notify();
+                    });
+                    let msg = if revoke {
+                        trf(cx, "external.revokedToast", &[("name", &label)])
+                    } else {
+                        trf(cx, "external.authorizedToast", &[("name", &label)])
+                    };
+                    window.push_notification(Notification::success(msg), cx);
+                    if !revoke {
+                        refresh(&store, &kind, true, cx);
+                    }
+                }
+                Ok(Err(err)) => {
+                    window.push_notification(Notification::error(err.to_string()), cx);
+                }
+                Err(err) if err.code == "aborted" => {}
+                Err(err) => {
+                    window.push_notification(Notification::error(error_text(cx, &err)), cx);
+                }
+            });
         })
         .detach();
 }
@@ -151,6 +205,10 @@ pub fn section(agent: &ExternalAgentStatus, model: Option<&str>, locale: Locale,
             .child(div().flex_shrink_0().font_medium().child(i18n::text(locale, "external.quotaTitle")))
             .when_some(aside, |this, aside| this.child(div().flex_1().min_w_0().text_right().overflow_hidden().text_ellipsis().whitespace_nowrap().child(aside)))
     };
+    if agent.needs_authorization() {
+        let key = if agent.authorizing { "external.authorizing" } else { "external.quotaNeedsAuth" };
+        return Some(v_flex().gap_1().child(heading(None)).child(div().text_xs().text_color(muted).child(i18n::text(locale, key))).into_any_element());
+    }
     let Some(quota) = agent.quota.as_ref() else {
         return Some(v_flex().gap_1().child(heading(None)).child(div().text_xs().text_color(muted).child(i18n::text(locale, "external.quotaReading"))).into_any_element());
     };
@@ -233,5 +291,26 @@ mod tests {
         let groups = grouped(quota, &all);
         assert_eq!(groups.iter().map(|(group, members)| (*group, members.len())).collect::<Vec<_>>(), [(Some("Gemini Models"), 2), (Some("Claude and GPT models"), 1)]);
         assert_eq!(groups[0].1[0].minutes, Some(300));
+    }
+
+    #[test]
+    fn quota_refresh_skips_unauthorized_or_authorizing_antigravity() {
+        let mut agy = ExternalAgentStatus {
+            kind: "antigravity".into(),
+            enabled: true,
+            installed: true,
+            auth_required: true,
+            authorized: false,
+            authorizing: false,
+            ..ExternalAgentStatus::default()
+        };
+        assert!(!can_refresh_agent(&agy));
+        agy.authorized = true;
+        assert!(can_refresh_agent(&agy));
+        agy.authorizing = true;
+        assert!(!can_refresh_agent(&agy));
+        agy.authorizing = false;
+        agy.enabled = false;
+        assert!(!can_refresh_agent(&agy));
     }
 }

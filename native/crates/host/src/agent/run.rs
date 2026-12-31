@@ -155,7 +155,16 @@ fn result_of(id: &str, name: &str, output: ToolOutput) -> (ToolResult, bool) {
     (ToolResult { tool_call_id: id.to_owned(), tool_name: name.to_owned(), content, is_error: output.is_error, details: output.details, timestamp: crate::text::now_ms() as f64 }, output.terminate)
 }
 
-/// Run the calls of one reply; their answers, in order, and whether every one asked to end the run.
+fn is_sequential(state: &State, name: &str) -> bool {
+    let tool = state.tools.iter().find(|tool| tool.spec().name == name).or_else(|| {
+        let mut matches = state.tools.iter().filter(|tool| tool.spec().name.eq_ignore_ascii_case(name));
+        matches.next().filter(|_| matches.next().is_none())
+    });
+    tool.is_none_or(|tool| tool.sequential())
+}
+
+/// Run the calls of one reply; consecutive non-sequential read-only calls run concurrently while sequential tools
+/// act as barriers, preserving permission prompts, transcript result order, and abort semantics.
 async fn run_tools<H: Hooks>(state: &State, hooks: &H, reply: &AssistantMessage, cancel: &CancellationToken) -> (Vec<ToolResult>, bool) {
     let calls: Vec<(&str, &str, &Map<String, Value>)> =
         reply.content.iter().filter_map(|block| if let AssistantBlock::ToolCall { id, name, arguments, .. } = block { Some((id.as_str(), name.as_str(), arguments)) } else { None }).collect();
@@ -175,10 +184,18 @@ async fn run_tools<H: Hooks>(state: &State, hooks: &H, reply: &AssistantMessage,
         }
         return (results, terminate);
     }
-    let sequential = calls.iter().any(|(_, name, _)| state.tools.iter().any(|tool| tool.spec().name.eq_ignore_ascii_case(name) && tool.sequential()));
-    if sequential {
-        let mut iter = calls.into_iter();
-        while let Some((id, name, args)) = iter.next() {
+    let mut idx = 0;
+    while idx < calls.len() {
+        if cancel.is_cancelled() {
+            for &(skipped_id, skipped_name, _) in &calls[idx..] {
+                let (result, _) = result_of(skipped_id, skipped_name, failed("Tool call aborted."));
+                hooks.event(Event::Result(&result)).await;
+                results.push((result, false));
+            }
+            break;
+        }
+        if is_sequential(state, calls[idx].1) {
+            let (id, name, args) = calls[idx];
             hooks.event(Event::ToolStarted { id, name, args }).await;
             let output = match prepare(state, hooks, id, name, args, cancel).await {
                 Prepared::Done { output, .. } => output,
@@ -188,28 +205,39 @@ async fn run_tools<H: Hooks>(state: &State, hooks: &H, reply: &AssistantMessage,
             let (result, terminate) = result_of(id, name, output);
             hooks.event(Event::Result(&result)).await;
             results.push((result, terminate));
-            if cancel.is_cancelled() {
-                for (skipped_id, skipped_name, _) in iter {
-                    let (result, _) = result_of(skipped_id, skipped_name, failed("Tool call aborted."));
-                    hooks.event(Event::Result(&result)).await;
-                    results.push((result, false));
-                }
-                break;
-            }
+            idx += 1;
+            continue;
         }
-    } else {
-        let mut prepared = Vec::new();
-        let mut skipped = Vec::new();
-        let mut iter = calls.into_iter();
-        while let Some((id, name, args)) = iter.next() {
+        // Group consecutive non-sequential calls into one parallel batch.
+        let mut end = idx + 1;
+        while end < calls.len() && !is_sequential(state, calls[end].1) {
+            end += 1;
+        }
+        if end - idx == 1 {
+            let (id, name, args) = calls[idx];
+            hooks.event(Event::ToolStarted { id, name, args }).await;
+            let output = match prepare(state, hooks, id, name, args, cancel).await {
+                Prepared::Done { output, .. } => output,
+                Prepared::Run { tool, args, .. } => execute(hooks, id, name, &tool, args, cancel).await,
+            };
+            hooks.event(Event::ToolEnded { id, name }).await;
+            let (result, terminate) = result_of(id, name, output);
+            hooks.event(Event::Result(&result)).await;
+            results.push((result, terminate));
+            idx = end;
+            continue;
+        }
+        let mut prepared = Vec::with_capacity(end - idx);
+        let mut prepared_end = idx;
+        for &(id, name, args) in &calls[idx..end] {
             hooks.event(Event::ToolStarted { id, name, args }).await;
             let call = prepare(state, hooks, id, name, args, cancel).await;
             if let Prepared::Done { .. } = &call {
                 hooks.event(Event::ToolEnded { id, name }).await;
             }
             prepared.push(call);
+            prepared_end += 1;
             if cancel.is_cancelled() {
-                skipped.extend(iter.map(|(skipped_id, skipped_name, _)| (skipped_id.to_owned(), skipped_name.to_owned())));
                 break;
             }
         }
@@ -229,11 +257,7 @@ async fn run_tools<H: Hooks>(state: &State, hooks: &H, reply: &AssistantMessage,
             hooks.event(Event::Result(&result)).await;
             results.push((result, terminate));
         }
-        for (skipped_id, skipped_name) in skipped {
-            let (result, _) = result_of(&skipped_id, &skipped_name, failed("Tool call aborted."));
-            hooks.event(Event::Result(&result)).await;
-            results.push((result, false));
-        }
+        idx = prepared_end;
     }
     let terminate = !results.is_empty() && results.iter().all(|(_, terminate)| *terminate);
     (results.into_iter().map(|(result, _)| result).collect(), terminate)
@@ -396,5 +420,104 @@ mod tests {
         assert_eq!(results[1].tool_call_id, "c2");
         assert!(results[1].is_error);
         assert_eq!(hooks.results.lock().unwrap().len(), 2);
+    }
+
+    struct ConcurrentTool {
+        spec: ToolSpec,
+        sequential: bool,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Tool for ConcurrentTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn sequential(&self) -> bool {
+            self.sequential
+        }
+
+        fn execute(&self, call_id: String, _args: Value, _cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
+            let active = self.active.clone();
+            let max_active = self.max_active.clone();
+            let log = self.log.clone();
+            let seq = self.sequential;
+            Box::pin(async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                if !seq {
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                } else {
+                    assert_eq!(now, 1, "sequential tool overlapped with another tool");
+                }
+                log.lock().unwrap().push(format!("start:{call_id}"));
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                log.lock().unwrap().push(format!("end:{call_id}"));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ToolOutput::text(call_id, json!({})))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tools_batches_consecutive_read_only_calls_around_sequential_barriers() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let make = |name: &str, sequential: bool| -> Arc<dyn Tool> {
+            Arc::new(ConcurrentTool {
+                spec: ToolSpec { name: name.into(), description: String::new(), parameters: json!({ "type": "object", "properties": {} }), freeform: None },
+                sequential,
+                active: active.clone(),
+                max_active: max_active.clone(),
+                log: log.clone(),
+            })
+        };
+        let setup = ModelSetup {
+            provider: "p".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+            context_window: 16_000,
+            max_tokens: None,
+            local: true,
+            api: Some(Api::Completions.as_str().into()),
+            thinking: None,
+            thinking_format: None,
+            max_tokens_field: None,
+            images: None,
+        };
+        let state = State {
+            model: Model::from_setup(&setup, 4096),
+            reasoning: None,
+            system: String::new(),
+            tools: vec![make("read", false), make("grep", false), make("edit", true)],
+            messages: Vec::new(),
+            session_id: None,
+            api_key: None,
+            thread: None,
+        };
+        let reply: AssistantMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                { "type": "toolCall", "id": "r1", "name": "read", "arguments": {} },
+                { "type": "toolCall", "id": "g1", "name": "grep", "arguments": {} },
+                { "type": "toolCall", "id": "e1", "name": "edit", "arguments": {} },
+                { "type": "toolCall", "id": "r2", "name": "read", "arguments": {} },
+                { "type": "toolCall", "id": "g2", "name": "grep", "arguments": {} }
+            ],
+            "api": "openai-completions", "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 1, "usage": {}
+        }))
+        .unwrap();
+        let hooks = RecordingHooks { results: Mutex::default() };
+        let (results, _) = run_tools(&state, &hooks, &reply, &CancellationToken::new()).await;
+        assert_eq!(max_active.load(Ordering::SeqCst), 2, "read-only batch should run concurrently");
+        let ids: Vec<&str> = results.iter().map(|r| r.tool_call_id.as_str()).collect();
+        assert_eq!(ids, ["r1", "g1", "e1", "r2", "g2"]);
+        let events = log.lock().unwrap();
+        let edit_start = events.iter().position(|e| e == "start:e1").unwrap();
+        let edit_end = events.iter().position(|e| e == "end:e1").unwrap();
+        assert!(events[..edit_start].contains(&"end:r1".to_owned()) && events[..edit_start].contains(&"end:g1".to_owned()));
+        assert!(events[edit_end + 1..].contains(&"start:r2".to_owned()) && events[edit_end + 1..].contains(&"start:g2".to_owned()));
     }
 }

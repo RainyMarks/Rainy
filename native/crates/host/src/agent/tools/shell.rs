@@ -80,6 +80,22 @@ impl Collector {
     }
 }
 
+/// Maximum chars of `command` duplicated in `ToolResult.details` (enough for `history::span_index` 140-char summaries;
+/// the full command already lives in the preceding `ToolCall.arguments.command`).
+const MAX_DETAILS_COMMAND_CHARS: usize = 200;
+
+fn compact_command(command: &str) -> String {
+    if !command.contains(['\n', '\r']) && command.chars().count() <= MAX_DETAILS_COMMAND_CHARS {
+        return command.to_owned();
+    }
+    let flat: String = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > MAX_DETAILS_COMMAND_CHARS {
+        format!("{}…", crate::text::truncate_chars(&flat, MAX_DETAILS_COMMAND_CHARS))
+    } else {
+        flat
+    }
+}
+
 /// The model-facing result: the output (or `(no output)`), then timeout and exit markers on their own lines.
 pub fn render(stdout: &str, stderr: &str, exit_code: Option<i32>, signal: Option<&str>, timed_out: bool, timeout_ms: u64) -> String {
     let mut body = stdout.to_owned();
@@ -182,9 +198,10 @@ impl Shell {
         let (program, program_args, env) = self.prepare(&params.command, &cwd)?;
         let started = Instant::now();
         let cwd_text = cwd.to_string_lossy().into_owned();
+        let command_summary = compact_command(&params.command);
         let details = |exit_code: Option<i32>, signal: Option<&str>, timed_out: bool, job: Option<&str>| {
             let mut details = json!({
-                "command": params.command, "description": params.description, "cwd": cwd_text, "exitCode": exit_code, "signal": signal,
+                "command": command_summary, "description": params.description, "cwd": cwd_text, "exitCode": exit_code, "signal": signal,
                 "timedOut": timed_out, "durationMs": started.elapsed().as_millis() as u64,
             });
             if let Some(job) = job {
@@ -282,7 +299,7 @@ impl Tool for Shell {
 }
 
 fn job_details(job: &Job) -> Value {
-    json!({ "id": job.id, "command": job.command, "description": job.description, "cwd": job.cwd, "state": job.state, "exitCode": job.exit_code, "signal": job.signal })
+    json!({ "id": job.id, "command": compact_command(&job.command), "description": job.description, "cwd": job.cwd, "state": job.state, "exitCode": job.exit_code, "signal": job.signal })
 }
 
 fn jobs_of(context: &ToolContext) -> Result<Arc<Jobs>, String> {
@@ -391,5 +408,15 @@ mod tests {
         let rainy_protocol::chat::ResultContent::Text { text } = &output.content[0] else { panic!() };
         assert!(text.starts_with("hello") && text.ends_with("[exit code: 3]"), "{text}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compacts_long_shell_commands_for_details_without_losing_short_ones() {
+        assert_eq!(compact_command("cargo test -p rainy-host"), "cargo test -p rainy-host");
+        let huge = format!("ssh host << 'EOF'\n{}\nEOF", "echo line\n".repeat(100));
+        let summary = compact_command(&huge);
+        assert!(!summary.contains('\n'));
+        assert!(summary.ends_with('…'));
+        assert!(summary.chars().count() <= MAX_DETAILS_COMMAND_CHARS + 1);
     }
 }

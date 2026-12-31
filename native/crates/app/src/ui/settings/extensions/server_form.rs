@@ -17,6 +17,21 @@ use crate::ui::{tr, trf};
 /// Why a form cannot be saved: a message key and its values.
 pub(super) type FormError = (&'static str, Vec<(&'static str, String)>);
 
+const MIN_CALL_TIMEOUT_SEC: u64 = 5;
+const MAX_CALL_TIMEOUT_SEC: u64 = 1800;
+
+/// Parse the optional MCP per-call timeout field (`5..=1800` seconds; blank uses Host default 120 s).
+pub(super) fn parse_call_timeout_sec(raw: &str) -> Result<Option<u64>, FormError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(secs) if (MIN_CALL_TIMEOUT_SEC..=MAX_CALL_TIMEOUT_SEC).contains(&secs) => Ok(Some(secs)),
+        _ => Err(("settings.mcpCallTimeoutInvalid", vec![])),
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.chars().count()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
@@ -55,6 +70,7 @@ pub(super) struct Form {
     pub env: Entity<TextareaState>,
     pub url: Entity<InputState>,
     pub headers: Entity<TextareaState>,
+    pub call_timeout_sec: Entity<InputState>,
     pub tools: Vec<String>,
     pub disabled_tools: Vec<String>,
     pub error: Option<SharedString>,
@@ -70,6 +86,7 @@ impl Form {
         if others.contains(&name) {
             return Err(("settings.mcpNameTaken", vec![("name", name)]));
         }
+        let call_timeout_sec = parse_call_timeout_sec(&self.call_timeout_sec.read(cx).value())?;
         let tools = normalize_tools(&self.tools);
         if self.transport == "streamable-http" {
             let url = self.url.read(cx).value().trim().to_owned();
@@ -99,6 +116,7 @@ impl Form {
                 headers: (!headers.is_empty()).then_some(headers),
                 tools,
                 disabled_tools: self.disabled_tools.clone(),
+                call_timeout_sec,
             });
         }
         let command = self.command.read(cx).value().trim().to_owned();
@@ -125,6 +143,7 @@ impl Form {
             headers: None,
             tools,
             disabled_tools: self.disabled_tools.clone(),
+            call_timeout_sec,
         })
     }
 }
@@ -142,12 +161,15 @@ impl ExtensionsPage {
             headers: None,
             tools: Vec::new(),
             disabled_tools: Vec::new(),
+            call_timeout_sec: None,
         });
         let input = |value: String, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).default_value(value));
         let area = |value: String, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).default_value(value));
         let previous = self.servers().iter().any(|known| known.name == server.name && !server.name.is_empty()).then(|| server.name.clone());
         let env = server.env.iter().flatten().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("\n");
         let headers = server.headers.iter().flatten().map(|(key, value)| format!("{key}: {value}")).collect::<Vec<_>>().join("\n");
+        let timeout_value = server.call_timeout_sec.map(|secs| secs.to_string()).unwrap_or_default();
+        let call_timeout_sec = cx.new(|cx| InputState::new(window, cx).placeholder("120").default_value(timeout_value));
         self.form = Some(Form {
             previous,
             desktop,
@@ -158,6 +180,7 @@ impl ExtensionsPage {
             env: area(env, window, cx),
             url: input(server.url.clone().unwrap_or_default(), window, cx),
             headers: area(headers, window, cx),
+            call_timeout_sec,
             tools: server.tools.clone(),
             disabled_tools: server.disabled_tools.clone(),
             error: None,
@@ -172,7 +195,7 @@ impl ExtensionsPage {
     /// landing in one field, so nothing typed is lost.
     fn imports_paste(&self, text: &str, cx: &App) -> bool {
         let Some(form) = &self.form else { return false };
-        let typed = [&form.name, &form.command, &form.url].iter().any(|state| !mcp_json::is_blank(&state.read(cx).value()))
+        let typed = [&form.name, &form.command, &form.url, &form.call_timeout_sec].iter().any(|state| !mcp_json::is_blank(&state.read(cx).value()))
             || [&form.args, &form.env, &form.headers].iter().any(|state| !mcp_json::is_blank(&state.read(cx).value()));
         form.previous.is_none() && !typed && mcp_json::looks_like_mcp_json(text)
     }
@@ -233,6 +256,7 @@ impl ExtensionsPage {
             headers: None,
             tools: Vec::new(),
             disabled_tools: Vec::new(),
+            call_timeout_sec: None,
         };
         self.open_form(Some(server), true, window, cx);
     }
@@ -312,6 +336,8 @@ impl ExtensionsPage {
                     .child(label("settings.mcpHeaders"))
                     .child(Textarea::new(&form.headers).on_paste(Self::paste_handler(cx)))
             })
+            .child(label("settings.mcpCallTimeout"))
+            .child(Input::new(&form.call_timeout_sec).small().on_paste(Self::paste_handler(cx)))
             .child(div().text_xs().text_color(theme.muted_foreground).child(tr(cx, "settings.mcpToolsInList")))
             .when_some(form.error.clone(), |this, error| this.child(notice(cx, error, true)))
             .child(

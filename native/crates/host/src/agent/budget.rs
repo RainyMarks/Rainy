@@ -1,21 +1,31 @@
 //! Request budgets and token estimates (3.x `shared/budget.ts`): how a model's window is split between input, output
 //! and a margin, and a conservative count of what a request costs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::{LazyLock, Mutex};
 
 use rainy_protocol::chat::{AssistantBlock, ResultContent};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::llm::{Message, Part, ToolSpec, UserContent};
+use super::llm::{Level, Message, Model, Part, ToolSpec, UserContent, Wire};
 use crate::error::{HostError, HostResult};
 use crate::locale::l;
+
+/// Maximum output tokens reserved against the input budget when a model exposes a very large output ceiling
+/// (e.g. DeepSeek Flash's 393,216 `max_tokens`). The API request still receives the full `output_tokens` cap
+/// (clamped dynamically to remaining context by `llm::max_tokens`), while keeping the usable input window intact.
+pub const MAX_OUTPUT_RESERVATION: u64 = 32_768;
 
 /// How a model's context window is spent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub context_window: u64,
+    /// Per-request API output cap (`max_tokens` / `max_output_tokens`).
     pub output_tokens: u64,
+    /// Output headroom reserved against `input_limit`, capped at [`MAX_OUTPUT_RESERVATION`].
+    pub reserved_output_tokens: u64,
     pub margin_tokens: u64,
     pub input_limit: u64,
     pub compact_at: u64,
@@ -24,7 +34,8 @@ pub struct Budget {
     pub tool_tokens: u64,
 }
 
-/// Split a window; an explicit output limit is never lowered silently.
+/// Split a window; an explicit output limit is never lowered silently on API requests, while budget reservation is
+/// capped at [`MAX_OUTPUT_RESERVATION`] so huge output ceilings do not halve the usable input context.
 pub fn resolve_budget(context_window: u64, max_output: Option<u64>) -> HostResult<Budget> {
     if !(4096..=(1 << 53)).contains(&context_window) {
         return Err(HostError::invalid(l("上下文长度必须是至少 4096 的整数。", "The context length must be a whole number of at least 4096.")));
@@ -34,17 +45,21 @@ pub fn resolve_budget(context_window: u64, max_output: Option<u64>) -> HostResul
         return Err(HostError::invalid(l("输出上限必须是正整数。", "The output limit must be a positive whole number.")));
     }
     let margin_tokens = 512.max(context_window * 8 / 100);
-    // Use checked unsigned arithmetic so `max_output > i64::MAX` can never wrap negative and bypass the check.
-    let input_limit = context_window.checked_sub(output_tokens).and_then(|rem| rem.checked_sub(margin_tokens));
-    let Some(input_limit) = input_limit.filter(|&limit| limit >= 1024) else {
+    // Use checked unsigned arithmetic so `max_output > i64::MAX` can never wrap negative and bypass the check,
+    // and reject explicit output limits that cannot fit alongside the safety margin and minimum input space.
+    let raw_limit = context_window.checked_sub(output_tokens).and_then(|rem| rem.checked_sub(margin_tokens));
+    if raw_limit.is_none_or(|limit| limit < 1024) {
         return Err(HostError::invalid(l(
             &format!("输出预留 {output_tokens} 过大，上下文 {context_window} 没有足够的输入空间。请调小“最大输出 tokens”，或留空自动分配。"),
             &format!("The {output_tokens}-token output reservation is too large for a {context_window}-token context. Lower the maximum output tokens, or leave it empty to allocate it automatically."),
         )));
-    };
+    }
+    let reserved_output_tokens = output_tokens.min(MAX_OUTPUT_RESERVATION);
+    let input_limit = context_window.saturating_sub(reserved_output_tokens).saturating_sub(margin_tokens);
     Ok(Budget {
         context_window,
         output_tokens,
+        reserved_output_tokens,
         margin_tokens,
         input_limit,
         compact_at: (context_window * 7 / 10).min(input_limit),
@@ -56,32 +71,95 @@ pub fn resolve_budget(context_window: u64, max_output: Option<u64>) -> HostResul
 
 /// ASCII characters, and half-tokens of all other characters.
 #[derive(Clone, Copy, Default)]
-struct TextCost {
+pub(crate) struct TextCost {
     ascii: u64,
     halves: u64,
 }
 
 impl TextCost {
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         let mut cost = TextCost::default();
-        for char in text.chars() {
-            if char.is_ascii() {
-                cost.ascii += 1;
-            } else {
-                // A letter with an accent is a token, a CJK character one and a half, an emoji or rarer ideograph two.
-                cost.halves += char.len_utf8() as u64;
-            }
-        }
+        cost.add_str(text);
         cost
     }
 
-    fn add(&mut self, other: TextCost) {
+    pub(crate) fn add_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                self.ascii += 1;
+            } else {
+                // A letter with an accent is a token, a CJK character one and a half, an emoji or rarer ideograph two.
+                self.halves += ch.len_utf8() as u64;
+            }
+        }
+    }
+
+    /// Cost of `text` serialized as a JSON string literal (including quotes and escape overhead), with zero allocation.
+    fn add_json_str(&mut self, text: &str) {
+        self.ascii += 2; // opening and closing quotes
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                self.ascii += match ch {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                    c if (c as u32) < 0x20 => 6, // \u00XX
+                    _ => 1,
+                };
+            } else {
+                self.halves += ch.len_utf8() as u64;
+            }
+        }
+    }
+
+    /// Cost of a `serde_json::Value` serialized as compact JSON, walking in place with zero allocations.
+    fn add_json_value(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.ascii += 4,
+            Value::Bool(true) => self.ascii += 4,
+            Value::Bool(false) => self.ascii += 5,
+            Value::Number(num) => {
+                use std::fmt::Write as _;
+                let _ = write!(self, "{num}");
+            }
+            Value::String(text) => self.add_json_str(text),
+            Value::Array(items) => {
+                self.ascii += 2; // []
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.ascii += 1;
+                    }
+                    self.add_json_value(item);
+                }
+            }
+            Value::Object(map) => self.add_json_map(map),
+        }
+    }
+
+    fn add_json_map(&mut self, map: &serde_json::Map<String, Value>) {
+        self.ascii += 2; // {}
+        for (idx, (key, val)) in map.iter().enumerate() {
+            if idx > 0 {
+                self.ascii += 1;
+            }
+            self.add_json_str(key);
+            self.ascii += 1; // :
+            self.add_json_value(val);
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: TextCost) {
         self.ascii += other.ascii;
         self.halves += other.halves;
     }
 
-    fn tokens(self) -> u64 {
+    pub(crate) fn tokens(self) -> u64 {
         self.ascii.div_ceil(3) + self.halves.div_ceil(2)
+    }
+}
+
+impl std::fmt::Write for TextCost {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.add_str(s);
+        Ok(())
     }
 }
 
@@ -145,10 +223,57 @@ fn image_size(bytes: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// Bounded cache for decoded image token counts so repeated budget passes never re-decode 96 KiB base64 headers.
+const IMAGE_CACHE_CAP: usize = 256;
+
+#[derive(Default)]
+struct ImageTokenCache {
+    map: HashMap<(usize, u64), u64>,
+    order: VecDeque<(usize, u64)>,
+}
+
+static IMAGE_TOKEN_CACHE: LazyLock<Mutex<ImageTokenCache>> = LazyLock::new(Mutex::default);
+
+fn image_cache_key(data: &str) -> (usize, u64) {
+    let bytes = data.as_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    // Hash head (covers data URI + PNG/GIF/BMP/WebP/most JPEG headers) plus tail.
+    bytes[..bytes.len().min(8192)].hash(&mut hasher);
+    if bytes.len() > 8192 {
+        let mid_end = bytes.len().min(96 * 1024);
+        bytes[mid_end.saturating_sub(512)..mid_end].hash(&mut hasher);
+        bytes[bytes.len().saturating_sub(512)..].hash(&mut hasher);
+    }
+    (bytes.len(), hasher.finish())
+}
+
 /// What an image costs as input: about one token per 750 pixels once its long edge fits 2048, the most a supported
 /// vendor keeps (Anthropic scales to about 1.15 megapixels, OpenAI's high detail to 2048 × 768 tiles). Counting its
 /// base64 text instead would price a screenshot at a hundred times its cost.
 pub fn image_tokens(data: &str) -> u64 {
+    let key = image_cache_key(data);
+    if let Ok(cache) = IMAGE_TOKEN_CACHE.lock()
+        && let Some(&tokens) = cache.map.get(&key)
+    {
+        return tokens;
+    }
+    let tokens = compute_image_tokens(data);
+    if let Ok(mut cache) = IMAGE_TOKEN_CACHE.lock()
+        && !cache.map.contains_key(&key)
+    {
+        if cache.order.len() >= IMAGE_CACHE_CAP
+            && let Some(old) = cache.order.pop_front()
+        {
+            cache.map.remove(&old);
+        }
+        cache.order.push_back(key);
+        cache.map.insert(key, tokens);
+    }
+    tokens
+}
+
+fn compute_image_tokens(data: &str) -> u64 {
     use base64::Engine as _;
     let data = data.split_once(',').filter(|(head, _)| head.starts_with("data:")).map_or(data, |(_, body)| body);
     // The header is near the start; a JPEG's may follow tens of kilobytes of metadata.
@@ -163,59 +288,94 @@ pub fn image_tokens(data: &str) -> u64 {
     ((pixels / 750.0).ceil() as u64).clamp(85, 6000)
 }
 
-/// A message's role and content as the estimate prices them, and the tokens of its images. Signatures and replay
-/// data are opaque to tokenizers and left out; what they stand for shows in the provider's reported usage.
-fn priced(message: &Message) -> (&'static str, Value, u64) {
-    let mut images = 0;
-    let (role, content) = match message {
-        Message::User { content: UserContent::Text(text), .. } => ("user", json!([{ "type": "text", "text": text }])),
-        Message::User { content: UserContent::Parts(parts), .. } => (
-            "user",
-            Value::Array(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        Part::Text(text) => json!({ "type": "text", "text": text }),
-                        Part::Image { data, mime_type } => {
-                            images += image_tokens(data);
-                            json!({ "type": "image", "mimeType": mime_type })
-                        }
-                    })
-                    .collect(),
-            ),
-        ),
-        Message::Assistant(reply) => (
-            "assistant",
-            Value::Array(
-                reply
-                    .content
-                    .iter()
-                    .map(|block| match block {
-                        AssistantBlock::Text { text, .. } => json!({ "type": "text", "text": text }),
-                        AssistantBlock::Thinking { thinking, .. } => json!({ "type": "thinking", "thinking": thinking }),
-                        AssistantBlock::ToolCall { id, name, arguments, .. } => json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments }),
-                    })
-                    .collect(),
-            ),
-        ),
-        Message::ToolResult(result) => (
-            "toolResult",
-            Value::Array(
-                result
-                    .content
-                    .iter()
-                    .map(|part| match part {
-                        ResultContent::Text { text } => json!({ "type": "text", "text": text }),
-                        ResultContent::Image { data, mime_type } => {
-                            images += image_tokens(data);
-                            json!({ "type": "image", "mimeType": mime_type })
-                        }
-                    })
-                    .collect(),
-            ),
-        ),
+/// Add the JSON-equivalent cost of a single message directly without building `serde_json::Value` DOMs or `String`s.
+/// Signatures and replay data are opaque to tokenizers and left out; what they stand for shows in provider usage.
+fn add_message_cost(message: &Message, total: &mut TextCost, images: &mut u64, include_thinking: bool) {
+    let role = match message {
+        Message::User { .. } => "user",
+        Message::Assistant(_) => "assistant",
+        Message::ToolResult(_) => "toolResult",
     };
-    (role, content, images)
+    // `{"role":"<role>","content":[` ... `]}`
+    total.ascii += 22 + role.len() as u64 + 2;
+    match message {
+        Message::User { content: UserContent::Text(text), .. } => {
+            total.ascii += 23; // {"type":"text","text":}
+            total.add_json_str(text);
+        }
+        Message::User { content: UserContent::Parts(parts), .. } => {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    total.ascii += 1;
+                }
+                match part {
+                    Part::Text(text) => {
+                        total.ascii += 23;
+                        total.add_json_str(text);
+                    }
+                    Part::Image { data, mime_type } => {
+                        *images += image_tokens(data);
+                        total.ascii += 28; // {"type":"image","mimeType":}
+                        total.add_json_str(mime_type);
+                    }
+                }
+            }
+        }
+        Message::Assistant(reply) => {
+            let mut written = 0usize;
+            for block in &reply.content {
+                if !include_thinking && matches!(block, AssistantBlock::Thinking { .. }) {
+                    continue;
+                }
+                if written > 0 {
+                    total.ascii += 1;
+                }
+                written += 1;
+                match block {
+                    AssistantBlock::Text { text, .. } => {
+                        total.ascii += 23;
+                        total.add_json_str(text);
+                    }
+                    AssistantBlock::Thinking { thinking, .. } => {
+                        total.ascii += 31; // {"type":"thinking","thinking":}
+                        total.add_json_str(thinking);
+                    }
+                    AssistantBlock::ToolCall { id, name, arguments, .. } => {
+                        total.ascii += 46; // {"type":"toolCall","id":,"name":,"arguments":}
+                        total.add_json_str(id);
+                        total.add_json_str(name);
+                        total.add_json_map(arguments);
+                    }
+                }
+            }
+        }
+        Message::ToolResult(result) => {
+            for (idx, part) in result.content.iter().enumerate() {
+                if idx > 0 {
+                    total.ascii += 1;
+                }
+                match part {
+                    ResultContent::Text { text } => {
+                        total.ascii += 23;
+                        total.add_json_str(text);
+                    }
+                    ResultContent::Image { data, mime_type } => {
+                        *images += image_tokens(data);
+                        total.ascii += 28;
+                        total.add_json_str(mime_type);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_tool_cost(tool: &ToolSpec, total: &mut TextCost) {
+    // {"name":,"description":,"parameters":}
+    total.ascii += 38;
+    total.add_json_str(&tool.name);
+    total.add_json_str(&tool.description);
+    total.add_json_value(&tool.parameters);
 }
 
 /// The estimated tokens of messages, without the request around them.
@@ -223,21 +383,44 @@ fn messages_cost(messages: &[Message]) -> (TextCost, u64) {
     let mut total = TextCost::default();
     let mut images = 0;
     for message in messages {
-        let (role, content, image) = priced(message);
-        total.add(TextCost::of(&format!("{{\"role\":\"{role}\",\"content\":}}")));
-        total.add(TextCost::of(&content.to_string()));
-        images += image;
+        add_message_cost(message, &mut total, &mut images, true);
     }
     total.ascii += messages.len() as u64;
     (total, images + 16 * messages.len() as u64)
 }
 
+/// Estimated token cost of a single message, with zero intermediate allocations.
+pub fn estimate_message(message: &Message) -> u64 {
+    let mut total = TextCost::default();
+    let mut images = 0;
+    add_message_cost(message, &mut total, &mut images, true);
+    total.ascii += 1;
+    total.tokens() + images + 16
+}
+
+/// Estimated token cost of a single message excluding `Thinking` blocks (for post-compaction tail sizing).
+pub fn estimate_message_without_thinking(message: &Message) -> u64 {
+    let mut total = TextCost::default();
+    let mut images = 0;
+    add_message_cost(message, &mut total, &mut images, false);
+    total.ascii += 1;
+    total.tokens() + images + 16
+}
+
 /// Estimated input tokens of a request: its serialized system prompt, tools and messages, plus chat framing.
 pub fn estimate_messages(system: &str, tools: &[ToolSpec], messages: &[Message]) -> u64 {
-    let mut total = TextCost::of(&json!({ "system": system, "messages": [] }).to_string());
-    let tools: Vec<Value> = tools.iter().map(|tool| json!({ "name": tool.name, "description": tool.description, "parameters": tool.parameters })).collect();
-    total.add(TextCost::of(",\"tools\":"));
-    total.add(TextCost::of(&Value::Array(tools).to_string()));
+    let mut total = TextCost::default();
+    // {"system":,"messages":[]}
+    total.ascii += 25;
+    total.add_json_str(system);
+    // ,"tools":[ ... ]
+    total.ascii += 11;
+    for (idx, tool) in tools.iter().enumerate() {
+        if idx > 0 {
+            total.ascii += 1;
+        }
+        add_tool_cost(tool, &mut total);
+    }
     let (cost, fixed) = messages_cost(messages);
     total.add(cost);
     total.tokens() + fixed + 16
@@ -247,6 +430,43 @@ pub fn estimate_messages(system: &str, tools: &[ToolSpec], messages: &[Message])
 pub fn estimate_added(messages: &[Message]) -> u64 {
     let (cost, fixed) = messages_cost(messages);
     cost.tokens() + fixed
+}
+
+/// Cached local estimate of a request prefix so subsequent steps only estimate newly appended messages (O(delta)).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EstimatePrefix {
+    pub tokens: u64,
+    pub covered: usize,
+    pub last_timestamp: f64,
+    pub system_len: usize,
+    pub tools: usize,
+}
+
+impl EstimatePrefix {
+    pub fn covers(&self, system: &str, tools: &[ToolSpec], messages: &[Message]) -> bool {
+        self.covered > 0
+            && self.covered <= messages.len()
+            && messages[self.covered - 1].timestamp() == self.last_timestamp
+            && self.system_len == system.len()
+            && self.tools == tools.len()
+    }
+}
+
+/// Estimate the request's local token count incrementally when `prev` covers a valid prefix of `messages`.
+pub fn estimate_messages_incremental(system: &str, tools: &[ToolSpec], messages: &[Message], prev: Option<&EstimatePrefix>) -> (u64, Option<EstimatePrefix>) {
+    let tokens = match prev.filter(|p| p.covers(system, tools, messages)) {
+        Some(p) if p.covered == messages.len() => p.tokens,
+        Some(p) => p.tokens + estimate_added(&messages[p.covered..]),
+        None => estimate_messages(system, tools, messages),
+    };
+    let next = messages.last().map(|last| EstimatePrefix {
+        tokens,
+        covered: messages.len(),
+        last_timestamp: last.timestamp(),
+        system_len: system.len(),
+        tools: tools.len(),
+    });
+    (tokens, next)
 }
 
 /// What the provider reported for a run's latest request: its input and output tokens, and the messages they cover
@@ -274,6 +494,7 @@ impl Reported {
 
 /// The input tokens of the next request: the provider's count for what it already saw, when that still holds, plus
 /// the estimate of what came after it; otherwise the whole estimate. `ratio` scales local estimates.
+#[cfg(test)]
 pub fn expected_tokens(system: &str, tools: &[ToolSpec], messages: &[Message], reported: Option<&Reported>, ratio: f64) -> u64 {
     match reported.filter(|reported| reported.covers(system, tools, messages)) {
         Some(reported) => reported.tokens + (estimate_added(&messages[reported.covered..]) as f64 * ratio).ceil() as u64,
@@ -300,23 +521,9 @@ impl ContextSegments {
 }
 
 /// Estimate tokens per segment from the assembled system prompt, tool specs, rebuilt context items and transcript entries.
+#[cfg(test)]
 pub fn estimate_breakdown(system: &str, tools: &[ToolSpec], items: &[super::context::Item], entries: &[rainy_protocol::chat::TranscriptEntry]) -> ContextSegments {
     use rainy_protocol::chat::TranscriptEntry;
-    let system_tokens = TextCost::of(&json!({ "system": system, "messages": [] }).to_string()).tokens() + 16;
-    let tool_json = |tool: &ToolSpec| json!({ "name": tool.name, "description": tool.description, "parameters": tool.parameters }).to_string();
-    let mut mcp_cost = TextCost::default();
-    let mut core_cost = TextCost::default();
-    for tool in tools {
-        let cost = TextCost::of(&tool_json(tool));
-        if tool.name.starts_with("mcp__") {
-            mcp_cost.add(cost);
-        } else {
-            core_cost.add(cost);
-        }
-    }
-    let mcp_tools = mcp_cost.tokens();
-    let core_tools = core_cost.tokens();
-
     let mut labels: HashMap<&str, &str> = HashMap::new();
     for entry in entries {
         match entry {
@@ -329,27 +536,60 @@ pub fn estimate_breakdown(system: &str, tools: &[ToolSpec], items: &[super::cont
             _ => {}
         }
     }
+    estimate_breakdown_with_labels(system, tools, items, &labels)
+}
 
-    let (mut instr_msgs, mut recall_msgs, mut history_msgs) = (Vec::new(), Vec::new(), Vec::new());
+/// Estimate tokens per segment without cloning messages or rescanning the full transcript.
+pub fn estimate_breakdown_with_labels(system: &str, tools: &[ToolSpec], items: &[super::context::Item], labels: &HashMap<&str, &str>) -> ContextSegments {
+    let mut sys_cost = TextCost::default();
+    sys_cost.ascii += 25;
+    sys_cost.add_json_str(system);
+    let system_tokens = sys_cost.tokens() + 16;
+
+    let mut mcp_cost = TextCost::default();
+    let mut core_cost = TextCost::default();
+    for tool in tools {
+        if tool.name.starts_with("mcp__") {
+            add_tool_cost(tool, &mut mcp_cost);
+        } else {
+            add_tool_cost(tool, &mut core_cost);
+        }
+    }
+    let mcp_tools = mcp_cost.tokens();
+    let core_tools = core_cost.tokens();
+
+    let (mut instr_cost, mut instr_fixed) = (TextCost::default(), 0u64);
+    let (mut recall_cost, mut recall_fixed) = (TextCost::default(), 0u64);
+    let (mut history_cost, mut history_fixed) = (TextCost::default(), 0u64);
     for item in items {
         let label = labels.get(item.entry_id.as_str()).copied();
         let is_recall_tool = matches!(&item.message, Message::ToolResult(result) if result.tool_name == "recall");
-        match label {
-            Some("instructions") => instr_msgs.push(item.message.clone()),
-            Some("compaction" | "memory" | "reference") => recall_msgs.push(item.message.clone()),
-            _ if is_recall_tool => recall_msgs.push(item.message.clone()),
-            _ => history_msgs.push(item.message.clone()),
-        }
+        let (cost, fixed) = match label {
+            Some("instructions") => (&mut instr_cost, &mut instr_fixed),
+            Some("compaction" | "memory" | "reference") => (&mut recall_cost, &mut recall_fixed),
+            _ if is_recall_tool => (&mut recall_cost, &mut recall_fixed),
+            _ => (&mut history_cost, &mut history_fixed),
+        };
+        add_message_cost(&item.message, cost, fixed, true);
+        cost.ascii += 1;
+        *fixed += 16;
     }
 
     ContextSegments {
         system: system_tokens,
-        instructions: estimate_added(&instr_msgs),
+        instructions: instr_cost.tokens() + instr_fixed,
         mcp_tools,
         core_tools,
-        history: estimate_added(&history_msgs),
-        recall: estimate_added(&recall_msgs),
+        history: history_cost.tokens() + history_fixed,
+        recall: recall_cost.tokens() + recall_fixed,
     }
+}
+
+/// Calibration bucket key isolated by `(provider, model, thinking_enabled)` so toggling thinking on/off
+/// (which changes whether historical reasoning is billed) never poisons the other mode's ratio.
+pub fn calibration_key(model: &Model, reasoning: Option<Level>) -> String {
+    let thinking = model.level(reasoning).is_some_and(|(_, wire)| wire != Wire::Off);
+    format!("{}/{}/{}", model.provider, model.id, if thinking { "think" } else { "plain" })
 }
 
 /// Requests whose reported input tokens calibrate the local estimate.
@@ -359,8 +599,8 @@ const MAX_CALIBRATION_MODELS: usize = 16;
 /// Clamp single-request ratio outliers (e.g. opaque reasoning signatures) so one spike does not poison subsequent turns.
 const MAX_CALIBRATION_RATIO: f64 = 3.0;
 
-/// Scales local estimates by what the provider reported for the latest requests, isolated per `(provider/model)` key
-/// so switching models or running orchestrated pairs never cross-contaminates calibration ratios.
+/// Scales local estimates by what the provider reported for the latest requests, isolated per `(provider/model/thinking)`
+/// key so switching models, running orchestrated pairs, or toggling thinking never cross-contaminates ratios.
 #[derive(Default)]
 pub struct Calibration {
     by_model: HashMap<String, Vec<f64>>,
@@ -374,7 +614,7 @@ impl Calibration {
 
     pub fn observe_for(&mut self, model_key: &str, estimated: u64, reported: u64) {
         if estimated > 0 && reported > 0 {
-            let ratio = (reported as f64 / estimated as f64).min(MAX_CALIBRATION_RATIO);
+            let ratio = (reported as f64 / estimated as f64).clamp(0.1, MAX_CALIBRATION_RATIO);
             if !self.by_model.contains_key(model_key) && self.by_model.len() >= MAX_CALIBRATION_MODELS && let Some(evict) = self.by_model.keys().next().cloned() {
                 self.by_model.remove(&evict);
             }
@@ -392,25 +632,43 @@ impl Calibration {
         self.factor_for("")
     }
 
-    /// The factor applied to local estimates for one `provider/model`: 1 before any report, and never below one half.
+    /// The factor applied to local estimates for one key: median of the recent window (immune to single-request
+    /// spikes, unlike `max * 1.1`), clamped to `[0.5, MAX_CALIBRATION_RATIO]`; `1.0` before any report.
     pub fn factor_for(&self, model_key: &str) -> f64 {
         let Some(ratios) = self.by_model.get(model_key).filter(|r| !r.is_empty()) else {
             return 1.0;
         };
-        (ratios.iter().copied().fold(0.0, f64::max) * 1.1).max(0.5)
+        let mut sorted = ratios.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        let median = if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) * 0.5 };
+        median.clamp(0.5, MAX_CALIBRATION_RATIO)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn splits_windows_like_3x() {
+    fn splits_windows_with_capped_output_reservation() {
+        // Output reservation caps at MAX_OUTPUT_RESERVATION (32,768) while preserving API output_tokens.
         let budget = resolve_budget(200_000, Some(64_000)).unwrap();
-        assert_eq!((budget.margin_tokens, budget.input_limit, budget.compact_at, budget.summary_tokens), (16_000, 120_000, 120_000, 4000));
+        assert_eq!(budget.output_tokens, 64_000);
+        assert_eq!(budget.reserved_output_tokens, MAX_OUTPUT_RESERVATION);
+        assert_eq!((budget.margin_tokens, budget.input_limit, budget.compact_at, budget.summary_tokens), (16_000, 151_232, 140_000, 4000));
+        // DeepSeek Flash 1M window with 393,216 max_tokens gets full 700K compact_at and 187K margin below input_limit.
+        let deepseek = resolve_budget(1_000_000, Some(393_216)).unwrap();
+        assert_eq!(deepseek.output_tokens, 393_216);
+        assert_eq!(deepseek.reserved_output_tokens, MAX_OUTPUT_RESERVATION);
+        assert_eq!(deepseek.input_limit, 1_000_000 - MAX_OUTPUT_RESERVATION - 80_000);
+        assert_eq!(deepseek.compact_at, 700_000);
+        assert!(deepseek.input_limit - deepseek.compact_at > 180_000);
+
         let small = resolve_budget(32_768, None).unwrap();
         assert_eq!(small.output_tokens, 5242);
+        assert_eq!(small.reserved_output_tokens, 5242);
         assert!(resolve_budget(8192, Some(8000)).is_err());
         // Huge max_tokens (> i64::MAX) must never wrap negative and bypass budget checks.
         assert!(resolve_budget(200_000, Some(u64::MAX)).is_err());
@@ -418,13 +676,17 @@ mod tests {
     }
 
     #[test]
-    fn isolates_calibration_per_model_and_breaks_down_segments() {
+    fn isolates_calibration_per_model_and_thinking_and_uses_median() {
         let mut cal = Calibration::default();
-        cal.observe_for("p1/claude", 1000, 1500);
-        cal.observe_for("p2/gpt", 1000, 600);
-        assert!((cal.factor_for("p1/claude") - 1.65).abs() < 1e-9);
-        assert!((cal.factor_for("p2/gpt") - 0.66).abs() < 1e-9);
+        cal.observe_for("p1/claude/think", 1000, 1500);
+        cal.observe_for("p1/claude/plain", 1000, 600);
+        assert!((cal.factor_for("p1/claude/think") - 1.5).abs() < 1e-9);
+        assert!((cal.factor_for("p1/claude/plain") - 0.6).abs() < 1e-9);
         assert_eq!(cal.factor_for("p3/unseen"), 1.0);
+        // Single outlier spike does not poison the median.
+        cal.observe_for("p1/claude/plain", 1000, 600);
+        cal.observe_for("p1/claude/plain", 1000, 3000);
+        assert!((cal.factor_for("p1/claude/plain") - 0.6).abs() < 1e-9);
 
         use rainy_protocol::chat::TranscriptEntry;
         let entries: Vec<TranscriptEntry> = vec![
@@ -444,6 +706,24 @@ mod tests {
         assert!(seg.core_tools > 0);
         assert!(seg.history > 0);
         assert!(seg.recall > 0);
+    }
+
+    #[test]
+    fn incremental_estimate_matches_full_and_caches_images() {
+        let m1 = Message::User { content: UserContent::Text("hello world ".repeat(100)), timestamp: 1.0 };
+        let m2 = Message::User { content: UserContent::Text("follow up ".repeat(50)), timestamp: 2.0 };
+        let tools = vec![ToolSpec { name: "read".into(), description: "Read".into(), parameters: json!({ "type": "object" }), freeform: None }];
+        let (t1, p1) = estimate_messages_incremental("sys", &tools, std::slice::from_ref(&m1), None);
+        assert_eq!(t1, estimate_messages("sys", &tools, std::slice::from_ref(&m1)));
+        let both = vec![m1, m2];
+        let (t2, _) = estimate_messages_incremental("sys", &tools, &both, p1.as_ref());
+        let full = estimate_messages("sys", &tools, &both);
+        // Incremental matches full within rounding of 1-2 tokens from div_ceil splits.
+        assert!(t2.abs_diff(full) <= 2, "incremental={t2} full={full}");
+        // Image token cache returns identical values across repeated calls.
+        let img = png(1000, 750, 1024);
+        assert_eq!(image_tokens(&img), 1000);
+        assert_eq!(image_tokens(&img), 1000);
     }
 
     #[test]
@@ -500,10 +780,10 @@ mod tests {
         let mut calibration = Calibration::default();
         assert_eq!(calibration.factor(), 1.0);
         calibration.observe(1000, 600);
-        assert!((calibration.factor() - 0.66).abs() < 1e-9);
+        assert!((calibration.factor() - 0.6).abs() < 1e-9);
         calibration.observe(1000, 100);
-        assert!((calibration.factor() - 0.66).abs() < 1e-9);
+        assert!((calibration.factor() - 0.5).abs() < 1e-9);
         calibration.observe(1000, 1500);
-        assert!((calibration.factor() - 1.65).abs() < 1e-9);
+        assert!((calibration.factor() - 0.6).abs() < 1e-9);
     }
 }

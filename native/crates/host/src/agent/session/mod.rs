@@ -53,7 +53,7 @@ use crate::text::now_ms;
 
 pub(super) const STREAM_THROTTLE: Duration = Duration::from_millis(50);
 /// The streaming reply goes whole to the page this often; the updates between carry only what was added.
-pub(super) const STREAM_WHOLE_MS: u64 = 2000;
+pub(super) const STREAM_WHOLE_MS: u64 = 10_000;
 pub(super) const TOOL_UPDATE_THROTTLE_MS: u64 = 200;
 /// Chats referenced with `@[…](rainy-session:<id>)` in one message.
 pub(super) const MAX_REFERENCES: usize = 3;
@@ -224,10 +224,25 @@ pub(super) struct Approval {
     pub(super) settle: oneshot::Sender<Answer>,
 }
 
+/// Cached diff summary for one pending file in `session.changes`, invalidated on snapshot/HEAD or file stat change.
+#[derive(Clone)]
+pub(super) struct CachedFileChange {
+    pub(super) snapshot_key: String,
+    pub(super) file_sig: Option<(u64, u128)>,
+    pub(super) unchanged: bool,
+    pub(super) added: u64,
+    pub(super) removed: u64,
+    pub(super) comparable: bool,
+    pub(super) deleted: bool,
+}
+
 pub(super) struct Inner {
     pub(super) chat: StoredChat,
-    pub(super) entries: Vec<TranscriptEntry>,
+    /// Shared copy-on-write entry log: readers (`context_breakdown`, `recall`, `free_context`) take an O(1) `Arc::clone`
+    /// and drop it before `append`, keeping writes in-place via `Arc::make_mut` without cloning the transcript.
+    pub(super) entries: Arc<Vec<TranscriptEntry>>,
     pub(super) review_index: super::changes::ReviewIndex,
+    pub(super) change_cache: HashMap<String, CachedFileChange>,
     pub(super) entry_bytes: usize,
     /// Write and edit calls whose changes the user reviewed and kept.
     pub(super) kept: HashSet<String>,
@@ -252,7 +267,9 @@ pub(super) struct Inner {
     pub(super) tool_details: HashMap<String, Value>,
     pub(super) calibration: Calibration,
     pub(super) last_estimate: u64,
-    /// `provider/model` key of the latest prepared request, so `Calibration` stays isolated per model.
+    /// Cached local estimate prefix so steady-state steps only estimate newly added messages.
+    pub(super) last_estimate_prefix: Option<super::budget::EstimatePrefix>,
+    /// `provider/model/thinking` key of the latest prepared request, so `Calibration` stays isolated per model & mode.
     pub(super) last_model_key: String,
     /// Messages, system prompt length and tools of the run's latest request.
     pub(super) last_sent: (usize, usize, usize),
@@ -297,6 +314,7 @@ pub(super) struct Inner {
     /// Antigravity's team of this chat, read from its folders, and the task that follows it.
     pub(super) agy_team: Option<Arc<Mutex<AntigravityTeam>>>,
     pub(super) agy_watch: Option<tokio::task::JoinHandle<()>>,
+    pub(super) agy_watch_gen: u64,
 }
 
 // Board deliveries share the FIFO with user prompts but never appear in the composer's editable queue.
@@ -392,7 +410,8 @@ impl Session {
                     chat: file.chat,
                     entry_bytes: file.entries.iter().map(TranscriptEntry::estimated_bytes).sum(),
                     review_index: super::changes::ReviewIndex::new(&file.entries),
-                    entries: file.entries,
+                    change_cache: HashMap::new(),
+                    entries: Arc::new(file.entries),
                     kept: file.kept.into_iter().collect(),
                     status: "idle",
                     starting: false,
@@ -409,6 +428,7 @@ impl Session {
                     tool_details: HashMap::new(),
                     calibration: Calibration::default(),
                     last_estimate: 0,
+                    last_estimate_prefix: None,
                     last_model_key: String::new(),
                     last_sent: (0, 0, 0),
                     reported: None,
@@ -435,6 +455,7 @@ impl Session {
                     external_team: None,
                     agy_team: None,
                     agy_watch: None,
+                    agy_watch_gen: 0,
                 }),
                 services,
                 observations: Arc::default(),
@@ -656,6 +677,7 @@ impl Session {
         SessionSnapshot {
             summary,
             has_earlier: Some(start > 0),
+            earlier_count: Some(start),
             resumed_after,
             entries: inner.entries[start..].to_vec(),
             model,
@@ -672,10 +694,26 @@ impl Session {
     }
 
     pub fn earlier(&self, before: &str, limit: usize) -> HostResult<rainy_protocol::HistoryPage> {
-        let inner = self.inner.lock().unwrap();
-        let end = inner.entries.iter().rposition(|entry| entry.id() == before).ok_or_else(super::store::missing_anchor)?;
-        let (start, _) = super::store::history_start(&inner.entries[..end], Some(limit), None);
-        Ok(rainy_protocol::HistoryPage { entries: inner.entries[start..end].to_vec(), has_earlier: start > 0 })
+        let entries = Arc::clone(&self.inner.lock().unwrap().entries);
+        let end = entries.iter().rposition(|entry| entry.id() == before).ok_or_else(super::store::missing_anchor)?;
+        let (start, _) = super::store::history_start(&entries[..end], Some(limit), None);
+        Ok(rainy_protocol::HistoryPage {
+            entries: entries[start..end].to_vec(),
+            has_earlier: start > 0,
+            earlier_count: Some(start),
+        })
+    }
+
+    /// Return a centered chronological window around `around` from the live in-memory transcript.
+    pub fn around(&self, around: &str, limit: usize) -> HostResult<rainy_protocol::HistoryPage> {
+        let entries = Arc::clone(&self.inner.lock().unwrap().entries);
+        super::store::history_around(&entries, around, limit)
+    }
+
+    /// Search the live in-memory transcript off-lock without reparsing JSONL from disk.
+    pub fn search_entries(&self, query: &str, limit: usize) -> rainy_protocol::SessionSearchEntriesResponse {
+        let entries = Arc::clone(&self.inner.lock().unwrap().entries);
+        super::store::search_entries_slice(&entries, query, limit)
     }
 
     /// The snapshot the page loads a chat from; the page then holds the streaming reply as it is now, so the next
@@ -877,7 +915,7 @@ impl Session {
             let mut inner = self.inner.lock().unwrap();
             inner.review_index.record(&entry);
             inner.entry_bytes += entry.estimated_bytes();
-            inner.entries.push(entry.clone());
+            Arc::make_mut(&mut inner.entries).push(entry.clone());
         }
         self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": entry }));
         unsaved.push(entry);
@@ -911,7 +949,7 @@ impl Session {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.entry_bytes += notice.estimated_bytes();
-            inner.entries.push(notice.clone());
+            Arc::make_mut(&mut inner.entries).push(notice.clone());
         }
         self.services.rpc.emit("session.entry", json!({ "sessionId": self.id, "entry": notice }));
     }
@@ -1013,7 +1051,7 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    fn test_services(root: &Path) -> Arc<Services> {
+    pub(super) fn test_services(root: &Path) -> Arc<Services> {
         let env = HostEnv::for_tests(root);
         let settings = Arc::new(Settings::load(root, None).unwrap());
         settings

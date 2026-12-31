@@ -41,8 +41,10 @@ use crate::network::{PASSWORD_MASK, proxy_url};
 use crate::rpc;
 use crate::settings::{McpServerConfig, ProxySettings};
 
-/// Spill files and undo snapshots older than this are deleted at startup.
+/// Spill files and undo snapshots older than this are deleted at startup and periodically while running.
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Interval between periodic runtime sweeps of expired spill files and snapshots.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 pub(super) const GIT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum number of live sessions retained in memory before idle LRU sessions are evicted.
 const MAX_LIVE_SESSIONS: usize = 24;
@@ -101,6 +103,8 @@ pub struct Agent {
     rooms: collaboration::Rooms,
     ide: Option<Arc<crate::ide::Ide>>,
     model_watch: std::sync::Once,
+    /// Cancels the periodic runtime sweep task on shutdown.
+    stop_sweep: tokio_util::sync::CancellationToken,
     /// What swarms act on chats through; the hub holds it weakly.
     swarm_chats: Mutex<Option<Arc<dyn super::swarm::Chats>>>,
 }
@@ -173,6 +177,7 @@ impl Agent {
             rooms: collaboration::Rooms::default(),
             ide: host.ide.get().cloned(),
             model_watch: std::sync::Once::new(),
+            stop_sweep: tokio_util::sync::CancellationToken::new(),
             swarm_chats: Mutex::new(None),
         });
         {
@@ -213,9 +218,21 @@ impl Agent {
             });
         }
         let home = env.home.clone();
-        tokio::task::spawn_blocking(move || {
-            sweep_spill(&home.join("spill"));
-            snapshots.sweep(RETENTION);
+        let stop_sweep = agent.stop_sweep.clone();
+        tokio::spawn(async move {
+            loop {
+                let spill_dir = home.join("spill");
+                let snaps = snapshots.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    sweep_spill(&spill_dir);
+                    snaps.sweep(RETENTION);
+                })
+                .await;
+                tokio::select! {
+                    () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                    () = stop_sweep.cancelled() => break,
+                }
+            }
         });
         let chats: Arc<dyn super::swarm::Chats> = Arc::new(SwarmChats(Arc::downgrade(&agent)));
         agent.services.swarm.set_chats(Arc::downgrade(&chats));
@@ -226,6 +243,7 @@ impl Agent {
 
     /// Stop chats, memory, MCP servers and editor requests, and save the chat index.
     pub async fn close(&self) {
+        self.stop_sweep.cancel();
         self.inline.close();
         let sessions = self.live_sessions();
         futures::future::join_all(sessions.iter().map(|session| session.close())).await;

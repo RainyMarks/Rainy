@@ -230,9 +230,67 @@ fn schedule_indicator(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App)
     .detach();
 }
 
+/// Holds an isolated child view entity in window element state WITHOUT calling `observe_keyed_state` on the
+/// enclosing view, so 24 FPS indicator ticks only repaint the tiny indicator entity rather than `ChatPane` or `Sidebar`.
+fn isolated_view<V: Render + 'static>(
+    id: ElementId,
+    window: &mut Window,
+    cx: &mut App,
+    init: impl FnOnce(&mut Context<V>) -> V,
+) -> Entity<V> {
+    window.with_global_id(id, |global_id, window| {
+        window.with_element_state(global_id, |state: Option<Entity<V>>, _| {
+            let entity = state.unwrap_or_else(|| cx.new(init));
+            (entity.clone(), entity)
+        })
+    })
+}
+
+struct SpinnerView {
+    size: Size,
+    color: Option<Hsla>,
+}
+
+impl Render for SpinnerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let moving = window.is_window_active() && window.is_visible() && allowed(cx);
+        let phase = (EPOCH.elapsed().as_millis() % 900) as f32 / 900.;
+        let icon = Icon::new(IconName::Loader)
+            .with_size(self.size)
+            .when_some(self.color, |this, color| this.text_color(color));
+        div()
+            .relative()
+            .flex_shrink_0()
+            .when(moving, |this| this.on_bounds(schedule_indicator))
+            .child(icon.when(moving, |this| this.transform(Transformation::rotate(percentage(phase)))))
+    }
+}
+
+type PulseBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+struct PulseView {
+    build: PulseBuilder,
+}
+
+impl Render for PulseView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+        let moving = window.is_window_active() && window.is_visible() && allowed(cx);
+        let phase = (EPOCH.elapsed().as_millis() % 1600) as f32 / 1600.;
+        div()
+            .relative()
+            .flex_shrink_0()
+            .when(moving, |this| this.on_bounds(schedule_indicator))
+            .when(moving, |this| this.opacity(pulsating_between(0.5, 1.0)(phase)))
+            .child((self.build)(window, cx))
+    }
+}
+
 enum Mark {
     Spinner(Size, Option<Hsla>),
     Pulse(AnyElement),
+    PulseWith(PulseBuilder),
 }
 
 #[derive(IntoElement)]
@@ -243,19 +301,42 @@ struct Indicator {
 
 impl RenderOnce for Indicator {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let moving = window.is_window_active() && window.is_visible() && allowed(cx);
-        let elapsed = EPOCH.elapsed().as_millis();
-        let container = div().id(self.id).relative().flex_shrink_0().when(moving, |this| this.on_bounds(schedule_indicator));
         match self.mark {
             Mark::Spinner(size, color) => {
-                let icon = Icon::new(IconName::Loader).with_size(size).when_some(color, |this, color| this.text_color(color));
-                let phase = (elapsed % 900) as f32 / 900.;
-                container.child(icon.when(moving, |this| this.transform(Transformation::rotate(percentage(phase)))))
+                let key = ElementId::NamedChild(self.id.clone().into(), "spinner-view".into());
+                let entity = isolated_view(key, window, cx, |_| SpinnerView { size, color });
+                let changed = {
+                    let view = entity.read(cx);
+                    view.size != size || view.color != color
+                };
+                if changed {
+                    entity.update(cx, |view, _| {
+                        view.size = size;
+                        view.color = color;
+                    });
+                }
+                div().id(self.id).flex_shrink_0().child(entity).into_any_element()
+            }
+            Mark::PulseWith(build) => {
+                let key = ElementId::NamedChild(self.id.clone().into(), "pulse-view".into());
+                let entity = isolated_view(key, window, cx, |_| PulseView { build: build.clone() });
+                entity.update(cx, |view, _| {
+                    view.build = build;
+                });
+                div().id(self.id).flex_shrink_0().child(entity).into_any_element()
             }
             Mark::Pulse(child) => {
-                let phase = (elapsed % 1600) as f32 / 1600.;
-                container.when(moving, |this| this.opacity(pulsating_between(0.5, 1.0)(phase))).child(child)
+                static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+                let moving = window.is_window_active() && window.is_visible() && allowed(cx);
+                let phase = (EPOCH.elapsed().as_millis() % 1600) as f32 / 1600.;
+                div()
+                    .id(self.id)
+                    .relative()
+                    .flex_shrink_0()
+                    .when(moving, |this| this.on_bounds(schedule_indicator))
+                    .when(moving, |this| this.opacity(pulsating_between(0.5, 1.0)(phase)))
+                    .child(child)
+                    .into_any_element()
             }
         }
     }
@@ -263,6 +344,12 @@ impl RenderOnce for Indicator {
 
 pub fn pulse(id: impl Into<ElementId>, child: impl IntoElement) -> AnyElement {
     Indicator { id: id.into(), mark: Mark::Pulse(child.into_any_element()) }.into_any_element()
+}
+
+/// Phase-locked pulsing indicator rendered inside its own isolated child view so 24 FPS opacity ticks
+/// never force the enclosing pane (such as `ChatPane`) to re-render.
+pub fn pulse_with(id: impl Into<ElementId>, build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> AnyElement {
+    Indicator { id: id.into(), mark: Mark::PulseWith(Rc::new(build)) }.into_any_element()
 }
 
 /// Phase-locked loading spinner that stops cleanly under reduced motion.

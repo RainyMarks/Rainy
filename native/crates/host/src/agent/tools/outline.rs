@@ -55,6 +55,10 @@ impl Tool for SymbolOutline {
         &self.spec
     }
 
+    fn sequential(&self) -> bool {
+        false
+    }
+
     fn execute(&self, _call_id: String, args: Value, _cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
         Box::pin(async move {
             let params: OutlineParams = params(args)?;
@@ -134,6 +138,10 @@ impl ModuleDeps {
 impl Tool for ModuleDeps {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn sequential(&self) -> bool {
+        false
     }
 
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {

@@ -508,3 +508,48 @@ async fn bulk_pins_archives_and_deletes_many_chats_e2e() {
     assert!(rpc.call("sessions.bulk", json!({ "action": "rename", "sessionIds": [&ids[2]] })).await.is_err());
     assert!(rpc.call("sessions.bulk", json!({ "action": "archive", "sessionIds": [] })).await.is_err());
 }
+
+#[tokio::test]
+async fn prefs_font_sizes_and_families_e2e() {
+    let host = HostProcess::spawn();
+    let cookie = host.auth_cookie().await;
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &cookie).await);
+
+    // Full integer bounds: uiFontSize 11..=20, codeFontSize 10..=24.
+    let updated = rpc
+        .call("prefs.set", json!({ "uiFontSize": 20, "codeFontSize": 10, "uiFont": "DengXian", "codeFont": "Consolas" }))
+        .await
+        .expect("prefs.set valid bounds");
+    assert_eq!(updated["uiFontSize"].as_i64(), Some(20));
+    assert_eq!(updated["codeFontSize"].as_i64(), Some(10));
+    assert_eq!(updated["uiFont"], "DengXian");
+    assert_eq!(updated["codeFont"], "Consolas");
+    let (event, data) = rpc.next_event(Duration::from_secs(5)).await;
+    assert_eq!(event, "prefs.changed");
+    assert_eq!(data["uiFontSize"].as_i64(), Some(20));
+    assert_eq!(data["codeFontSize"].as_i64(), Some(10));
+
+    // Legacy integral JSON floats (e.g. 15.0 / 24.0) are accepted and normalized to integers.
+    let from_float = rpc
+        .call("prefs.set", json!({ "uiFontSize": 11.0, "codeFontSize": 24.0 }))
+        .await
+        .expect("prefs.set integral floats");
+    assert_eq!(from_float["uiFontSize"].as_i64(), Some(11));
+    assert_eq!(from_float["codeFontSize"].as_i64(), Some(24));
+    let fetched = rpc.call("prefs.get", Value::Null).await.expect("prefs.get");
+    assert_eq!(fetched["uiFontSize"].as_i64(), Some(11));
+    assert_eq!(fetched["codeFontSize"].as_i64(), Some(24));
+
+    // Fractional or out-of-range sizes are rejected with `invalid-request`.
+    for bad in [
+        json!({ "uiFontSize": 10 }),
+        json!({ "uiFontSize": 21 }),
+        json!({ "uiFontSize": 15.5 }),
+        json!({ "codeFontSize": 9 }),
+        json!({ "codeFontSize": 25 }),
+        json!({ "codeFontSize": 13.5 }),
+    ] {
+        let err = rpc.call("prefs.set", bad.clone()).await.expect_err(&format!("expected failure for {bad}"));
+        assert_eq!(err.code, "invalid-request", "bad payload: {bad}");
+    }
+}

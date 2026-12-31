@@ -18,6 +18,9 @@ pub(super) const LINE_CHARS: usize = 400;
 pub(super) const DIFF_CONTEXT: usize = 2;
 /// A diff taking longer is approximated, including when counting a visible card's changes.
 pub(super) const DIFF_TIMEOUT: Duration = Duration::from_millis(30);
+/// Maximum blocks placed in a single virtualized `TurnRow` chunk so long autonomous turns
+/// (50-200+ tool calls) only lay out the visible window inside `ListState`.
+pub const TURN_CHUNK_BLOCKS: usize = 12;
 
 /// What a tool call is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub enum ToolState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolRow {
+    /// Transcript entry id of the assistant message that issued this tool call.
+    pub entry_id: SharedString,
     pub call_id: SharedString,
     pub name: SharedString,
     pub title: SharedString,
@@ -96,6 +101,8 @@ pub struct Diff {
     pub removed: usize,
     pub lines: Vec<(LineKind, SharedString)>,
     pub hidden: usize,
+    /// True when the Host already truncated `previewLines` before sending it.
+    pub truncated: bool,
 }
 
 /// Immutable card metadata. Large values stay in the chat's toolResult entry.
@@ -105,6 +112,10 @@ pub struct ResultView {
     pub entry: SharedString,
     pub text: Option<SharedString>,
     pub has_diff: bool,
+    /// Precomputed `(+added, -removed)` line counts from Host `details` (avoids diffing collapsed cards).
+    pub precomputed_counts: Option<(usize, usize)>,
+    /// True when Host `details` carries precomputed `previewLines` (zero Myers diffing on expand).
+    pub has_precomputed_diff: bool,
     pub has_images: bool,
     pub exit: Option<Exit>,
     pub refused: Option<Refusal>,
@@ -123,6 +134,8 @@ pub struct ResultView {
 pub enum Block {
     Thinking {
         key: SharedString,
+        /// Transcript entry id of the owning assistant message (or `"stream"` while streaming).
+        entry_id: SharedString,
         text: SharedString,
         /// Pre-normalized Markdown for pointer-identical `TextView` caching.
         prepared: SharedString,
@@ -139,13 +152,41 @@ pub enum Block {
         prepared: SharedString,
     },
     Tool(ToolRow),
-    Notice { level: SharedString, text: SharedString },
-    Muted { text: SharedString },
-    Error { text: SharedString },
+    Notice { entry_id: SharedString, level: SharedString, text: SharedString },
+    Muted { entry_id: SharedString, text: SharedString },
+    /// A compaction checkpoint dividing archived earlier context from the active context window.
+    Compaction {
+        key: SharedString,
+        label: SharedString,
+        summary: SharedString,
+        /// Pre-normalized Markdown for `summary` when expanded.
+        prepared: SharedString,
+        is_recall: bool,
+        /// True for the newest compaction checkpoint in the transcript ("active context starts here").
+        is_latest: bool,
+    },
+    /// Older tool outputs cleared from model context while kept verbatim on disk.
+    Cleared { entry_id: SharedString, text: SharedString },
+    Error { entry_id: SharedString, text: SharedString },
     /// Verbatim context delivered by the board, shown only inside a folded swarm run.
     SwarmPost { key: SharedString, text: SharedString },
     /// Finished swarm calls and board deliveries with the thinking between them, on one expandable line.
     Swarm(SwarmRun),
+}
+
+impl Block {
+    /// Stable block key used for scroll-anchor restoration across split chunks of a long turn.
+    pub(crate) fn anchor_key(&self) -> Option<SharedString> {
+        match self {
+            Block::Thinking { key, .. }
+            | Block::Text { key, .. }
+            | Block::Compaction { key, .. }
+            | Block::SwarmPost { key, .. } => Some(key.clone()),
+            Block::Tool(tool) => Some(tool.call_id.clone()),
+            Block::Swarm(run) => Some(run.key.clone()),
+            Block::Notice { .. } | Block::Muted { .. } | Block::Cleared { .. } | Block::Error { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,18 +223,30 @@ pub struct RowSource {
     pub(super) live: bool,
 }
 
-/// One user message and everything the agent did for it. Cloning one is cheap: its parts are shared.
+/// One user message and everything the agent did for it (or one virtualized chunk of a long turn).
+/// Cloning one is cheap: its parts are shared.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnRow {
     pub key: SharedString,
+    /// Base key of the turn shared by every chunk when a long turn is split across virtualized rows.
+    pub turn_key: SharedString,
+    /// Zero-based chunk index inside a split turn (`0` for unsplit turns).
+    pub chunk_index: usize,
+    /// Total chunks belonging to this turn (`1` for unsplit turns).
+    pub chunk_count: usize,
+    /// Index of `blocks[0]` within the full turn's block sequence (for compact step folding).
+    pub block_offset: usize,
     pub user: Option<(SharedString, usize)>,
     /// Pre-escaped `<pre>` HTML for `user`, preserving `SharedString` pointer identity across frames.
     pub user_html: Option<SharedString>,
     pub blocks: Arc<[Block]>,
     pub live: bool,
     pub footer: Option<Footer>,
+    /// Turn duration carried on chunk 0 so the compact fold header shows "Worked for X" even when the footer
+    /// sits on the final chunk of a split turn.
+    pub fold_duration_ms: Option<f64>,
     pub copy: Option<SharedString>,
-    /// Blocks before this index are the steps the reply took; the rest is its answer.
+    /// Blocks before this index (in full-turn coordinates) are the steps the reply took; the rest is its answer.
     pub answer_from: usize,
     /// Model requests and tool results among the steps.
     pub work_steps: usize,

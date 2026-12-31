@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::url::Span;
-use super::{CHUNK, DownloadError, Expected, HashSink, Options, check_path, get, hash_from, io_error, partial_path, rename};
+use super::{CHUNK, DownloadError, Expected, HashSink, Options, check_path_under, get, hash_from, io_error, partial_path, rename};
 
 /// `<target>.partial.<index>`: one piece of a file received over several connections.
 pub(super) fn piece_path(target: &Path, index: u64) -> PathBuf {
@@ -75,7 +75,7 @@ pub(super) fn parallel(
         let ranges = pieces(expected.bytes, options.connections);
         let paths: Vec<PathBuf> = (0..ranges.len() as u64).map(|index| piece_path(target, index)).collect();
         for path in &paths {
-            check_path(path)?;
+            check_path_under(path, options.trusted_root.as_deref())?;
         }
         let mut kept = 0u64;
         for (path, (start, end)) in paths.iter().zip(&ranges) {

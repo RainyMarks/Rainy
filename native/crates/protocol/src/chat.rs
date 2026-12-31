@@ -477,6 +477,10 @@ pub struct ExternalAgentConfig {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking: Option<String>,
+    /// Whether the user explicitly authorized this agent in Rainy (required for interactive OAuth CLIs such as
+    /// Antigravity so startup and background tasks never launch sign-in windows unprompted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized: Option<bool>,
 }
 
 /// A slash command an external agent offers (ACP `available_commands_update`), sent to it as `/name text`.
@@ -525,6 +529,22 @@ pub struct ExternalAgentStatus {
     /// The account's usage limits as the agent last reported them (`external.quota`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<ExternalQuota>,
+    /// Whether this agent requires explicit user authorization in Rainy before running account/network commands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth_required: bool,
+    /// Whether the user has explicitly authorized this agent in Rainy (`true` when `!auth_required`).
+    #[serde(default)]
+    pub authorized: bool,
+    /// Whether an explicit authorization flow is currently in progress for this agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub authorizing: bool,
+}
+
+impl ExternalAgentStatus {
+    /// Whether this agent is waiting for explicit user authorization before Rainy will contact it.
+    pub fn needs_authorization(&self) -> bool {
+        self.auth_required && !self.authorized
+    }
 }
 
 /// An external agent account's usage limits: Codex's five-hour and weekly windows, Antigravity's per model group.
@@ -840,21 +860,58 @@ pub struct RetryWait {
     pub reason: String,
 }
 
-/// Earlier entries in chronological order, excluding the requested anchor.
-#[derive(Debug, Serialize, Deserialize)]
+/// Earlier entries in chronological order (before an anchor) or a window centered around an entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRequest {
     pub session_id: String,
-    pub before: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around: Option<String>,
     pub limit: usize,
 }
 
 /// A slice of an existing chat, in chronological order.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPage {
     pub entries: Vec<TranscriptEntry>,
     pub has_earlier: bool,
+    /// Exact number of entries strictly before this page, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_count: Option<usize>,
+}
+
+/// Request parameters for `sessions.searchEntries`: find matching entries across a chat's full history.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchEntriesRequest {
+    pub session_id: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One matching transcript entry returned by `sessions.searchEntries`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEntryMatch {
+    pub entry_id: String,
+    pub index: usize,
+    pub kind: String,
+    pub snippet: String,
+    pub timestamp: u64,
+}
+
+/// Response of `sessions.searchEntries`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchEntriesResponse {
+    #[serde(default)]
+    pub matches: Vec<SessionEntryMatch>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Everything needed to show one chat.
@@ -865,6 +922,9 @@ pub struct SessionSnapshot {
     /// Absent on older Hosts which only supported a count limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_earlier: Option<bool>,
+    /// Exact number of entries strictly before this window, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_count: Option<usize>,
     /// Present when all entries after this id fit in a reconnect response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_after: Option<String>,
@@ -1022,6 +1082,7 @@ mod tests {
 
         let cfg: ExternalAgentConfig = serde_json::from_value(json!({ "kind": "antigravity" })).unwrap();
         assert!(cfg.enabled);
+        assert_eq!(cfg.authorized, None);
         let status: ExternalStatusResponse = serde_json::from_value(json!({
             "agents": [{
                 "kind": "codex",
@@ -1030,11 +1091,23 @@ mod tests {
                 "installed": true,
                 "version": "0.170.0",
                 "models": [{ "id": "gpt-5.3-codex", "reasoningEfforts": ["low", "high"], "isDefault": true }]
+            }, {
+                "kind": "antigravity",
+                "label": "Antigravity",
+                "enabled": true,
+                "installed": true,
+                "authRequired": true,
+                "authorized": false
             }]
         }))
         .unwrap();
-        assert_eq!(status.agents.len(), 1);
+        assert_eq!(status.agents.len(), 2);
         assert_eq!(status.agents[0].models[0].id, "gpt-5.3-codex");
+        assert!(!status.agents[0].needs_authorization());
+        assert!(status.agents[1].needs_authorization());
+        let mut authorized_agy = status.agents[1].clone();
+        authorized_agy.authorized = true;
+        assert!(!authorized_agy.needs_authorization());
     }
 
     #[test]
@@ -1088,5 +1161,56 @@ mod tests {
         let state: SessionStateEvent = serde_json::from_value(json!({ "sessionId": "s0" })).unwrap();
         assert_eq!(state.session_id, "s0");
         assert!(state.approvals.is_empty());
+
+        let search_req: SessionSearchEntriesRequest =
+            serde_json::from_value(json!({ "sessionId": "s1", "query": "panic" })).unwrap();
+        assert_eq!(search_req.session_id, "s1");
+        assert_eq!(search_req.query, "panic");
+        assert_eq!(search_req.limit, None);
+        let search_res = SessionSearchEntriesResponse {
+            matches: vec![SessionEntryMatch {
+                entry_id: "e42".into(),
+                index: 41,
+                kind: "assistant".into(),
+                snippet: "found panic in host".into(),
+                timestamp: 1_700_000_000_000,
+            }],
+            truncated: true,
+        };
+        let encoded = serde_json::to_value(&search_res).unwrap();
+        assert_eq!(encoded["matches"][0]["entryId"], "e42");
+        assert_eq!(encoded["matches"][0]["index"], 41);
+        assert_eq!(encoded["truncated"], true);
+        let decoded: SessionSearchEntriesResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, search_res);
+
+        // `earlierCount` and `around` stay optional and backward-compatible with older Hosts/clients.
+        assert_eq!(snap.earlier_count, None);
+        assert!(serde_json::to_value(&snap).unwrap().get("earlierCount").is_none());
+        let snap_counted: SessionSnapshot = serde_json::from_value(json!({
+            "summary": { "id": "s1" }, "hasEarlier": true, "earlierCount": 42
+        }))
+        .unwrap();
+        assert_eq!(snap_counted.earlier_count, Some(42));
+        assert_eq!(serde_json::to_value(&snap_counted).unwrap()["earlierCount"], 42);
+
+        let legacy_page: HistoryPage = serde_json::from_value(json!({ "entries": [], "hasEarlier": false })).unwrap();
+        assert_eq!(legacy_page.earlier_count, None);
+        let counted_page = HistoryPage { entries: Vec::new(), has_earlier: true, earlier_count: Some(15) };
+        let encoded_page = serde_json::to_value(&counted_page).unwrap();
+        assert_eq!(encoded_page["earlierCount"], 15);
+        assert_eq!(serde_json::from_value::<HistoryPage>(encoded_page).unwrap(), counted_page);
+
+        let req_before = HistoryRequest { session_id: "s1".into(), before: Some("e10".into()), around: None, limit: 200 };
+        let encoded_before = serde_json::to_value(&req_before).unwrap();
+        assert_eq!(encoded_before["before"], "e10");
+        assert!(encoded_before.get("around").is_none());
+        assert_eq!(serde_json::from_value::<HistoryRequest>(encoded_before).unwrap(), req_before);
+
+        let req_around = HistoryRequest { session_id: "s1".into(), before: None, around: Some("e5".into()), limit: 100 };
+        let encoded_around = serde_json::to_value(&req_around).unwrap();
+        assert_eq!(encoded_around["around"], "e5");
+        assert!(encoded_around.get("before").is_none());
+        assert_eq!(serde_json::from_value::<HistoryRequest>(encoded_around).unwrap(), req_around);
     }
 }

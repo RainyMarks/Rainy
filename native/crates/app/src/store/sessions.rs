@@ -8,7 +8,7 @@ use rainy_protocol::{
 };
 use serde_json::json;
 
-use crate::store::chat::{ChatView, INITIAL_ENTRIES};
+use crate::store::chat::{AROUND_ENTRIES, ChatView, INITIAL_ENTRIES};
 use crate::store::{ChatModel, Store, StoreEvent};
 
 /// Maximum queued real-time events held while a chat's initial `sessions.get` is in flight.
@@ -109,6 +109,12 @@ fn resume_snapshot(snapshot: &mut SessionSnapshot, previous: &mut ChatView) {
     entries.append(&mut snapshot.entries);
     snapshot.entries = entries;
     snapshot.has_earlier = Some(previous.truncated);
+    snapshot.earlier_count = previous.earlier_count;
+}
+
+/// Whether `sessions.history { around }` may safely run without clobbering an in-flight `sessions.get`.
+fn can_load_around(fetching: bool, has_view: bool) -> bool {
+    !fetching && has_view
 }
 
 /// Insert or replace `summary` in-place while maintaining descending `updated_at` order without cloning the list.
@@ -315,6 +321,7 @@ impl Store {
             error: None,
             loading_older: false,
             loaded: 0,
+            prepended: 0,
             load: 0,
             fetching: false,
             pending_events: None,
@@ -355,7 +362,12 @@ impl Store {
             return self.load_chat(id, true, cx);
         }
         let Some(first) = view.snapshot.entries.first() else { return };
-        let params = rainy_protocol::HistoryRequest { session_id: id.to_owned(), before: first.id().to_owned(), limit: INITIAL_ENTRIES };
+        let params = rainy_protocol::HistoryRequest {
+            session_id: id.to_owned(),
+            before: Some(first.id().to_owned()),
+            around: None,
+            limit: INITIAL_ENTRIES,
+        };
         let request = rpc.request::<rainy_protocol::HistoryPage>("sessions.history", json!(params));
         let load = chat.update(cx, |chat, cx| {
             chat.load += 1;
@@ -374,8 +386,10 @@ impl Store {
                 match result {
                     Ok(page) => {
                         if let Some(view) = &mut chat.view {
-                            view.prepend(page);
-                            chat.loaded += 1;
+                            let added = view.prepend(page);
+                            if added > 0 || !view.truncated {
+                                chat.prepended += 1;
+                            }
                         }
                         chat.error = None;
                     }
@@ -387,11 +401,94 @@ impl Store {
         }).detach();
     }
 
+    /// Load a chronological window centered around `entry_id` so in-chat search / outline jumps can reveal unloaded history.
+    /// Returns `Ok(true)` when applied, or `Ok(false)` when deferred because a snapshot `sessions.get` is in flight
+    /// (or a newer load superseded it) so `chat.fetching` is never stranded.
+    pub fn load_around(&mut self, id: &str, entry_id: String, cx: &mut Context<Self>) -> Task<Result<bool, RpcError>> {
+        let disconnected = crate::i18n::text(self.locale(), "app.connectionLost").to_owned();
+        let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else {
+            return cx.spawn(async move |_, _| {
+                Err(RpcError { code: "disconnected".into(), message: disconnected, data: None })
+            });
+        };
+        let state = chat.read(cx);
+        if !can_load_around(state.fetching, state.view.is_some()) {
+            return cx.spawn(async move |_, _| Ok(false));
+        }
+        let params = rainy_protocol::HistoryRequest {
+            session_id: id.to_owned(),
+            before: None,
+            around: Some(entry_id),
+            limit: AROUND_ENTRIES,
+        };
+        let request = rpc.request::<rainy_protocol::HistoryPage>("sessions.history", json!(params));
+        let load = chat.update(cx, |chat, cx| {
+            chat.load += 1;
+            chat.loading_older = true;
+            cx.notify();
+            chat.load
+        });
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = cx.background_spawn(request).await;
+            let outcome = chat.update(cx, |chat, cx| {
+                if chat.load != load {
+                    return Ok(false);
+                }
+                chat.loading_older = false;
+                match result {
+                    Ok(page) => {
+                        if let Some(view) = &mut chat.view {
+                            view.apply_around(page);
+                            chat.loaded += 1;
+                        }
+                        chat.error = None;
+                        cx.notify();
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        cx.notify();
+                        Err(error)
+                    }
+                }
+            });
+            let _ = this.update(cx, |store, cx| store.evict_lru_chats("", cx));
+            outcome
+        })
+    }
+
+    /// Reload the authoritative live tail for `id` (used by "Back to latest" when viewing a detached historical window).
+    pub fn reload_latest(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.load_chat(id, false, cx);
+    }
+
+    /// Search all persisted entries of one chat via `sessions.searchEntries`.
+    pub fn search_entries(
+        &self,
+        id: &str,
+        query: &str,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<rainy_protocol::SessionSearchEntriesResponse, RpcError>> {
+        let disconnected = crate::i18n::text(self.locale(), "app.connectionLost").to_owned();
+        let Some(rpc) = self.rpc.clone() else {
+            return cx.spawn(async move |_, _| {
+                Err(RpcError { code: "disconnected".into(), message: disconnected, data: None })
+            });
+        };
+        let params = rainy_protocol::SessionSearchEntriesRequest {
+            session_id: id.to_owned(),
+            query: query.to_owned(),
+            limit: Some(limit),
+        };
+        let request = rpc.request::<rainy_protocol::SessionSearchEntriesResponse>("sessions.searchEntries", json!(params));
+        cx.spawn(async move |_, cx: &mut AsyncApp| cx.background_spawn(request).await)
+    }
+
     fn load_chat(&mut self, id: &str, whole: bool, cx: &mut Context<Self>) {
         let (Some(rpc), Some(chat)) = (self.rpc.clone(), self.chats.get(id).cloned()) else { return };
         let (load, after) = chat.update(cx, |chat, cx| {
-            // A failed or interrupted sync may already have appended live events beyond an unseen gap.
-            let reliable = !chat.fetching && chat.error.is_none();
+            // A failed, interrupted, or detached-history sync must request an authoritative tail without `after`.
+            let reliable = !chat.fetching && chat.error.is_none() && chat.view.as_ref().is_none_or(|v| !v.detached_tail);
             let after = if reliable { chat.view.as_ref().and_then(|v| v.snapshot.entries.last()).map(|entry| entry.id().to_owned()) } else { None };
             chat.load += 1;
             chat.fetching = true;
@@ -713,5 +810,13 @@ mod tests {
         replay_pending_events(&mut view, vec![PendingChatEvent::Entry(next_user), PendingChatEvent::State(next_state)]);
         assert_eq!(view.snapshot.entries.len(), 2);
         assert_eq!(view.snapshot.summary.status, "running");
+    }
+
+    #[test]
+    fn load_around_guard_rejects_in_flight_fetch_and_empty_view() {
+        assert!(!can_load_around(true, true));
+        assert!(!can_load_around(true, false));
+        assert!(!can_load_around(false, false));
+        assert!(can_load_around(false, true));
     }
 }

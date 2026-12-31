@@ -71,6 +71,54 @@ fn tool_output(model: &Model, content: &[ResultContent]) -> Value {
     Value::Array(output)
 }
 
+/// Whether this Responses endpoint is DeepSeek, which rejects active-turn assistant tool calls lacking a reasoning
+/// item when thinking mode is enabled (`400 The 'reasoning_text' in the thinking mode must be passed back`).
+fn is_deepseek_responses(model: &Model) -> bool {
+    model.provider.to_ascii_lowercase().contains("deepseek") || model.base_url.to_ascii_lowercase().contains("deepseek.com")
+}
+
+/// Marker written into compacted `thinkingSignature` JSON when the single `reasoning_text` content entry was omitted
+/// to avoid storing a verbatim duplicate of `AssistantBlock::Thinking.thinking`.
+const COMPACT_REASONING_TEXT_KEY: &str = "_rainy_reasoning_text";
+
+/// Compact a finished Responses `reasoning` item for storage in `thinkingSignature`: when `summary` is empty and
+/// `content` is a single `{"type":"reasoning_text","text":...}` element matching `thinking` verbatim, omit `content`
+/// and mark `_rainy_reasoning_text: true` (keeping `id`, `status`, `summary`, `encrypted_content`, etc. untouched).
+fn compact_reasoning_signature(item: &Value, thinking: &str) -> String {
+    let Some(obj) = item.as_object() else { return item.to_string() };
+    let empty_summary = obj.get("summary").is_none_or(|s| s.as_array().is_some_and(Vec::is_empty));
+    let single_matching_text = obj
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|parts| parts.len() == 1)
+        .and_then(|parts| parts[0].as_object())
+        .is_some_and(|part| {
+            part.len() == 2
+                && part.get("type").and_then(Value::as_str) == Some("reasoning_text")
+                && part.get("text").and_then(Value::as_str) == Some(thinking)
+        });
+    if empty_summary && single_matching_text {
+        let mut compact = obj.clone();
+        compact.remove("content");
+        compact.insert(COMPACT_REASONING_TEXT_KEY.into(), json!(true));
+        Value::Object(compact).to_string()
+    } else {
+        item.to_string()
+    }
+}
+
+/// Reconstruct a Responses `reasoning` item from `thinking_signature` and `thinking`, supporting both compacted
+/// signatures (`_rainy_reasoning_text: true`) and legacy full-JSON signatures verbatim.
+fn expand_reasoning_signature(thinking: &str, signature: &str) -> Option<Value> {
+    let mut item = serde_json::from_str::<Value>(signature).ok()?;
+    if let Some(obj) = item.as_object_mut()
+        && obj.remove(COMPACT_REASONING_TEXT_KEY).and_then(|v| v.as_bool()) == Some(true)
+    {
+        obj.insert("content".into(), json!([{ "type": "reasoning_text", "text": thinking }]));
+    }
+    Some(item)
+}
+
 /// The conversation as Responses input items.
 fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
     // Tools offered freeform, and the calls replayed as freeform ones, whose outputs must be of the same kind.
@@ -80,7 +128,11 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
     if !request.system.is_empty() {
         items.push(json!({ "role": if model.reasoning.reasons() { "developer" } else { "system" }, "content": request.system }));
     }
-    for (index, message) in replay(request.messages, model, &|id, source| normalize_id(id, model, source)).iter().enumerate() {
+    let replayed = replay(request.messages, model, &|id, source| normalize_id(id, model, source));
+    let thinking_on = model.level(request.reasoning).is_some_and(|(_, wire)| wire != Wire::Off);
+    let guard_deepseek_reasoning = is_deepseek_responses(model) && thinking_on;
+    let last_user_idx = replayed.iter().rposition(|message| matches!(message, Message::User { .. }));
+    for (index, message) in replayed.iter().enumerate() {
         match message {
             Message::User { content: UserContent::Text(text), .. } => items.push(json!({ "role": "user", "content": [{ "type": "input_text", "text": text }] })),
             Message::User { content: UserContent::Parts(parts), .. } => {
@@ -99,11 +151,14 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
                 let same_api = reply.provider == model.provider && reply.api == model.api.as_str();
                 let other_model = same_api && reply.model != model.id;
                 let mut text_index = 0;
+                let start_len = items.len();
+                let mut emitted_reasoning = false;
                 for block in &reply.content {
                     match block {
-                        AssistantBlock::Thinking { thinking_signature: Some(signature), .. } if !signature.is_empty() => {
-                            if let Ok(item) = serde_json::from_str::<Value>(signature) {
+                        AssistantBlock::Thinking { thinking, thinking_signature: Some(signature), .. } if !signature.is_empty() => {
+                            if let Some(item) = expand_reasoning_signature(thinking, signature) {
                                 items.push(item);
+                                emitted_reasoning = true;
                             }
                         }
                         AssistantBlock::Thinking { .. } => {}
@@ -140,6 +195,20 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
                             items.push(entry);
                         }
                     }
+                }
+                // Mirror completions.rs DeepSeek guard: if an active-turn assistant message lacks reasoning (e.g.
+                // after an off->on toggle or retry), prepend an empty reasoning_text item so DeepSeek accepts it.
+                if guard_deepseek_reasoning && !emitted_reasoning && items.len() > start_len && last_user_idx.is_none_or(|u| index > u) {
+                    items.insert(
+                        start_len,
+                        json!({
+                            "type": "reasoning",
+                            "id": format!("rs_pi_{index}"),
+                            "status": "completed",
+                            "content": [{ "type": "reasoning_text", "text": "" }],
+                            "summary": []
+                        }),
+                    );
                 }
             }
             Message::ToolResult(result) => {
@@ -277,6 +346,9 @@ impl ResponsesReader {
     }
 
     fn append(output: &mut AssistantMessage, slot: Option<Slot>, delta: &str, emit: &mut dyn FnMut(Event, &AssistantMessage)) {
+        if delta.is_empty() {
+            return;
+        }
         let index = match (slot, delta) {
             (Some(Slot::Thinking(index)), delta) => {
                 if let AssistantBlock::Thinking { thinking, .. } = &mut output.content[index] {
@@ -332,6 +404,16 @@ impl ResponsesReader {
         };
         if output.stop_reason == "stop" && output.content.iter().any(|block| matches!(block, AssistantBlock::ToolCall { .. })) {
             output.stop_reason = "toolUse".into();
+        }
+        // A stalled server can finalize with status="completed" after emitting only a 1-token thinking fragment and
+        // zero text/tool calls; treat it as a retryable incomplete stream rather than silently ending the turn.
+        if output.stop_reason == "stop" && output.usage.output <= 1.0 {
+            let has_text = output.content.iter().any(|block| matches!(block, AssistantBlock::Text { text, .. } if !text.trim().is_empty()));
+            let has_thinking = output.content.iter().any(|block| matches!(block, AssistantBlock::Thinking { .. }));
+            if !has_text && has_thinking {
+                output.error_message = Some("OpenAI Responses stream ended without text or tool output (thinking only)".into());
+                output.stop_reason = "error".into();
+            }
         }
     }
 }
@@ -404,7 +486,7 @@ impl Reader for ResponsesReader {
                             } else if !content.is_empty() {
                                 *thinking = content;
                             }
-                            *thinking_signature = Some(item.to_string());
+                            *thinking_signature = Some(compact_reasoning_signature(item, thinking));
                         }
                         if let Some(id) = item["id"].as_str() {
                             self.reasoning.insert(id.to_owned(), index);
@@ -629,4 +711,112 @@ mod tests {
         assert_eq!(reasoning_fields(&body_for(&openai, Some(Level::Off))), json!({ "reasoning": { "effort": "none" } }));
     }
 
+    #[test]
+    fn compacts_and_reconstructs_deepseek_reasoning_signature_and_keeps_legacy_compat() {
+        let deepseek = Model::from_setup(
+            &ModelSetup { provider: "rainy-deepseek".into(), ..setup(Api::Responses, "https://api.deepseek.com", "deepseek-flash") },
+            8000,
+        );
+        let thought = "step by step analysis ".repeat(40);
+        let mut output = crate::agent::llm::empty_reply(&deepseek);
+        let mut reader = ResponsesReader::default();
+        let mut emit = |_: Event, _: &AssistantMessage| {};
+        let done_event = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "reasoning",
+                "id": "rs_ds_1",
+                "status": "completed",
+                "content": [{ "type": "reasoning_text", "text": thought }],
+                "summary": []
+            }
+        })
+        .to_string();
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ds_1",
+                "status": "completed",
+                "output": [{ "type": "reasoning", "id": "rs_ds_1", "encrypted_content": "enc-uuid-123" }],
+                "usage": { "input_tokens": 100, "output_tokens": 50 }
+            }
+        })
+        .to_string();
+        let text_done = json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": { "type": "message", "id": "msg_1", "status": "completed", "content": [{ "type": "output_text", "text": "done" }] }
+        })
+        .to_string();
+        for data in [done_event, text_done, completed] {
+            reader.event("", &data, &mut output, &mut emit).unwrap();
+        }
+        reader.finish(&mut output, &mut emit).unwrap();
+        let AssistantBlock::Thinking { thinking, thinking_signature: Some(sig), .. } = &output.content[0] else { panic!("no thinking") };
+        assert_eq!(thinking, &thought);
+        assert!(!sig.contains("step by step"), "plaintext thinking must not be duplicated inside thinkingSignature: {sig}");
+        assert!(sig.contains("enc-uuid-123"), "encrypted_content must stay preserved in signature");
+
+        // Replaying reconstructs the exact wire item with content: [{type: "reasoning_text", text: thought}].
+        let messages = vec![Message::user("hi"), Message::Assistant(output)];
+        let (http, _) = super::request(&deepseek, &Request { reasoning: Some(Level::Low), ..Request::new("sys", &messages, &[]) }, None, "ua");
+        let replayed_item = &http.body["input"][2];
+        assert_eq!(replayed_item["type"], "reasoning");
+        assert_eq!(replayed_item["encrypted_content"], "enc-uuid-123");
+        assert_eq!(replayed_item["content"][0]["type"], "reasoning_text");
+        assert_eq!(replayed_item["content"][0]["text"], thought);
+        assert!(replayed_item.get(COMPACT_REASONING_TEXT_KEY).is_none());
+
+        // Legacy full-JSON signature (no marker) continues to replay identically.
+        let legacy_sig = json!({ "type": "reasoning", "id": "rs_old", "status": "completed", "content": [{ "type": "reasoning_text", "text": "legacy" }], "summary": [] }).to_string();
+        let expanded = expand_reasoning_signature("legacy", &legacy_sig).unwrap();
+        assert_eq!(expanded["content"][0]["text"], "legacy");
+    }
+
+    #[test]
+    fn deepseek_guard_injects_empty_reasoning_for_active_turn_tool_call_without_thinking() {
+        let deepseek = Model::from_setup(
+            &ModelSetup { provider: "rainy-deepseek".into(), ..setup(Api::Responses, "https://api.deepseek.com", "deepseek-flash") },
+            8000,
+        );
+        let mut reply = crate::agent::llm::empty_reply(&deepseek);
+        reply.stop_reason = "toolUse".into();
+        reply.content = vec![AssistantBlock::ToolCall { id: "call_1|fc_1".into(), name: "pwsh".into(), arguments: Map::new(), rest: Map::new() }];
+        let res = super::super::ToolResult {
+            tool_call_id: "call_1|fc_1".into(),
+            tool_name: "pwsh".into(),
+            content: vec![ResultContent::Text { text: "ok".into() }],
+            is_error: false,
+            details: None,
+            timestamp: 2.0,
+        };
+        let messages = vec![Message::user("run it"), Message::Assistant(reply), Message::ToolResult(res)];
+        let (http, _) = super::request(&deepseek, &Request { reasoning: Some(Level::Low), ..Request::new("sys", &messages, &[]) }, None, "ua");
+        let input = http.body["input"].as_array().unwrap();
+        assert_eq!(input[2]["type"], "reasoning");
+        assert_eq!(input[2]["content"][0]["type"], "reasoning_text");
+        assert_eq!(input[2]["content"][0]["text"], "");
+        assert_eq!(input[3]["type"], "function_call");
+    }
+
+    #[test]
+    fn thinking_only_single_token_completed_reply_is_retryable_error() {
+        let deepseek = Model::from_setup(
+            &ModelSetup { provider: "rainy-deepseek".into(), ..setup(Api::Responses, "https://api.deepseek.com", "deepseek-flash") },
+            8000,
+        );
+        let mut output = crate::agent::llm::empty_reply(&deepseek);
+        let mut reader = ResponsesReader::default();
+        let mut emit = |_: Event, _: &AssistantMessage| {};
+        for data in [
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","status":"completed","content":[{"type":"reasoning_text","text":"Now"}],"summary":[]}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"output_tokens_details":{"reasoning_tokens":1}}}}"#,
+        ] {
+            reader.event("", data, &mut output, &mut emit).unwrap();
+        }
+        assert!(reader.finish(&mut output, &mut emit).is_err());
+        assert_eq!(output.stop_reason, "error");
+        assert!(crate::agent::llm::retryable(&output));
+    }
 }

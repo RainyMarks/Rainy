@@ -188,27 +188,37 @@ impl Session {
     fn emit_stream(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.stream_armed = false;
-        let Some(message) = inner.streaming.as_ref() else { return };
         let now = now_ms();
-        let (patch, next, whole_at) = match &inner.stream_sent {
-            Some((baseline, whole_at)) if now.saturating_sub(*whole_at) < STREAM_WHOLE_MS => {
-                let (patch, next) = stream::patch(baseline, message);
-                (patch, next, *whole_at)
+        let outgoing = {
+            let inner = &mut *inner;
+            let Some(message) = inner.streaming.as_ref() else { return };
+            match inner.stream_sent.as_mut() {
+                Some((baseline, whole_at)) if now.saturating_sub(*whole_at) < STREAM_WHOLE_MS => {
+                    if let Some(patch) = stream::patch_in_place(baseline, message) {
+                        Ok(patch)
+                    } else {
+                        // `patch_in_place` already replaced `baseline` with `stream::baseline(message)`.
+                        *whole_at = now;
+                        Err(message.clone())
+                    }
+                }
+                _ => {
+                    inner.stream_sent = Some((stream::baseline(message), now));
+                    Err(message.clone())
+                }
             }
-            _ => (None, stream::baseline(message), now),
         };
-        if let Some(patch) = patch {
-            inner.stream_sent = Some((next, whole_at));
-            drop(inner);
-            if patch.as_object().is_some_and(|patch| !patch.is_empty()) {
-                self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "patch": patch }));
-            }
-            return;
-        }
-        let message = message.clone();
-        inner.stream_sent = Some((next, now));
         drop(inner);
-        self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "message": message }));
+        match outgoing {
+            Ok(patch) => {
+                if patch.as_object().is_some_and(|patch| !patch.is_empty()) {
+                    self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "patch": patch }));
+                }
+            }
+            Err(message) => {
+                self.services.rpc.emit("session.stream", json!({ "sessionId": self.id, "message": message }));
+            }
+        }
     }
 }
 

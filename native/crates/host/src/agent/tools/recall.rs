@@ -75,6 +75,10 @@ impl Tool for Recall {
         &self.spec
     }
 
+    fn sequential(&self) -> bool {
+        false
+    }
+
     fn execute(&self, _call_id: String, args: Value, _cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
         Box::pin(async move {
             let params: Params = params(args)?;

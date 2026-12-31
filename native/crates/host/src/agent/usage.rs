@@ -3,14 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::SystemTime;
 
 use rainy_protocol::{ACTIVITY_DAYS, ModelUsage, UsageStats, UsageStatsParams};
 use serde::Deserialize;
 
 use super::store::ChatStore;
-use super::util::JsonlTail;
+use super::util::{JsonlTail, TailEvent};
 
 const DAY_MS: f64 = 86_400_000.0;
+/// Memory cap for cached per-chat usage tallies; least-recently-used chats are evicted past this cap.
+const TALLY_CACHE_BYTES: usize = 16 << 20;
+/// Maximum number of per-chat tallies retained simultaneously.
+const MAX_TALLIED_CHATS: usize = 512;
 
 /// One message of a chat file: when, and for a reply its model and tokens.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,12 +37,83 @@ struct ExtraUsage {
 /// What was counted of one chat file, and how far it was read.
 #[derive(Default)]
 pub struct Tally {
-    read: u64,
+    pub(crate) read: u64,
     tail: JsonlTail,
+    /// File `(len, mtime)` from the chat directory listing when last synced; avoids opening unchanged files.
+    listed: Option<(u64, Option<SystemTime>)>,
+    /// Monotonic touch sequence for LRU eviction.
+    last_used: u64,
     /// `(provider, model)` of the replies, each once.
     models: Vec<(String, String)>,
     messages: Vec<Message>,
     extra: Vec<ExtraUsage>,
+}
+
+/// Bounded LRU cache of per-chat usage tallies.
+pub struct TallyCache {
+    chats: HashMap<String, Tally>,
+    bytes: usize,
+    limit_bytes: usize,
+    limit_chats: usize,
+    clock: u64,
+}
+
+impl Default for TallyCache {
+    fn default() -> Self {
+        Self {
+            chats: HashMap::new(),
+            bytes: 0,
+            limit_bytes: TALLY_CACHE_BYTES,
+            limit_chats: MAX_TALLIED_CHATS,
+            clock: 0,
+        }
+    }
+}
+
+impl TallyCache {
+    pub fn remove(&mut self, id: &str) {
+        if let Some(old) = self.chats.remove(id) {
+            self.bytes = self.bytes.saturating_sub(old.bytes());
+        }
+    }
+
+    fn take(&mut self, id: &str) -> Tally {
+        match self.chats.remove(id) {
+            Some(tally) => {
+                self.bytes = self.bytes.saturating_sub(tally.bytes());
+                tally
+            }
+            None => Tally::default(),
+        }
+    }
+
+    fn put(&mut self, id: String, mut tally: Tally) {
+        self.clock = self.clock.saturating_add(1);
+        tally.last_used = self.clock;
+        let size = tally.bytes();
+        if size > self.limit_bytes || self.limit_chats == 0 {
+            return;
+        }
+        while (self.bytes + size > self.limit_bytes || self.chats.len() >= self.limit_chats) && !self.chats.is_empty() {
+            let Some(victim) = self.chats.iter().min_by_key(|(_, item)| item.last_used).map(|(key, _)| key.clone()) else {
+                break;
+            };
+            self.remove(&victim);
+        }
+        if self.bytes + size <= self.limit_bytes && self.chats.len() < self.limit_chats {
+            self.bytes += size;
+            if let Some(old) = self.chats.insert(id, tally) {
+                self.bytes = self.bytes.saturating_sub(old.bytes());
+            }
+        }
+    }
+
+    fn retain_ids(&mut self, alive: &HashSet<&str>) {
+        let gone: Vec<String> = self.chats.keys().filter(|id| !alive.contains(id.as_str())).cloned().collect();
+        for id in gone {
+            self.remove(&id);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,76 +183,113 @@ fn number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::E
     Ok(Option::<f64>::deserialize(deserializer)?.filter(|value| value.is_finite() && *value >= 0.0).unwrap_or(0.0))
 }
 
+/// Tight prefilter rejecting regular tool results (even when their text mentions `"user"` or `"assistant"`),
+/// while still accepting compact and spaced JSON lines for usage-bearing entry kinds.
+fn has_usage_kind(line: &str) -> bool {
+    if !line.contains("\"entry\"") {
+        return false;
+    }
+    if line.contains("\"kind\":\"user\"")
+        || line.contains("\"kind\":\"assistant\"")
+        || line.contains("\"kind\":\"compaction\"")
+        || (line.contains("\"kind\":\"toolResult\"") && line.contains("\"toolName\":\"task\"") && line.contains("\"usage\""))
+    {
+        return true;
+    }
+    line.contains("\"kind\": ")
+        && (line.contains("\"kind\": \"user\"")
+            || line.contains("\"kind\": \"assistant\"")
+            || line.contains("\"kind\": \"compaction\"")
+            || (line.contains("\"kind\": \"toolResult\"") && line.contains("\"task\"") && line.contains("\"usage\"")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual file scans in `Tally::update` so tests can assert unchanged files are not opened.
+    static USAGE_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Tally {
-    fn intern_model(&mut self, provider: String, model: String) -> usize {
-        let key = (provider, model);
-        match self.models.iter().position(|known| *known == key) {
-            Some(index) => index,
-            None => {
-                self.models.push(key);
-                self.models.len() - 1
-            }
-        }
+    fn bytes(&self) -> usize {
+        let models: usize = self.models.iter().map(|(p, m)| p.capacity() + m.capacity()).sum();
+        models
+            + self.models.capacity() * std::mem::size_of::<(String, String)>()
+            + self.messages.capacity() * std::mem::size_of::<Message>()
+            + self.extra.capacity() * std::mem::size_of::<ExtraUsage>()
+            + std::mem::size_of::<Self>()
+            + 256
     }
 
-    /// Bring the count up to date with the file at `path`.
+    /// Bring the count up to date with the file at `path`, streaming line by line without full-file buffering.
     fn update(&mut self, path: &Path) -> std::io::Result<()> {
-        let delta = self.tail.update(path)?;
-        if delta.reset {
-            self.models.clear();
-            self.messages.clear();
-            self.extra.clear();
-        }
-        self.read = delta.offset;
-        if !delta.added.is_empty() {
-            self.add_lines(&delta.added);
-        }
+        #[cfg(test)]
+        USAGE_UPDATES.with(|count| count.set(count.get() + 1));
+        let (models, messages, extra) = (&mut self.models, &mut self.messages, &mut self.extra);
+        let scan = self.tail.scan(path, |event| match event {
+            TailEvent::Reset => {
+                models.clear();
+                messages.clear();
+                extra.clear();
+            }
+            TailEvent::Line { text, .. } => add_line_into(models, messages, extra, text),
+        })?;
+        self.read = scan.offset;
         Ok(())
     }
 
+    #[cfg(test)]
     fn add_lines(&mut self, lines: &str) {
         for line in lines.split('\n') {
-            // Most lines are regular tool results and stream records: skip them before parsing.
-            if !line.contains("\"entry\"")
-                || !(line.contains("\"user\"")
-                    || line.contains("\"assistant\"")
-                    || line.contains("\"compaction\"")
-                    || (line.contains("\"toolResult\"") && line.contains("\"task\"") && line.contains("\"usage\"")))
-            {
-                continue;
-            }
-            let Ok(Line { entry }) = serde_json::from_str::<Line>(line) else { continue };
-            match entry.kind.as_str() {
-                "user" => self.messages.push(Message { ts: entry.ts, model: None, tokens: [0.0; 4] }),
-                "assistant" => {
-                    let Some(reply) = entry.message else { continue };
-                    let model = self.intern_model(reply.provider, reply.model);
-                    let usage = reply.usage;
-                    let ts = if entry.ts > 0.0 { entry.ts } else { reply.timestamp };
-                    self.messages.push(Message { ts, model: Some(model), tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
+            add_line_into(&mut self.models, &mut self.messages, &mut self.extra, line);
+        }
+    }
+}
+
+fn intern_model_in(models: &mut Vec<(String, String)>, provider: String, model: String) -> usize {
+    let key = (provider, model);
+    match models.iter().position(|known| *known == key) {
+        Some(index) => index,
+        None => {
+            models.push(key);
+            models.len() - 1
+        }
+    }
+}
+
+fn add_line_into(models: &mut Vec<(String, String)>, messages: &mut Vec<Message>, extra: &mut Vec<ExtraUsage>, line: &str) {
+    if !has_usage_kind(line) {
+        return;
+    }
+    let Ok(Line { entry }) = serde_json::from_str::<Line>(line) else { return };
+    match entry.kind.as_str() {
+        "user" => messages.push(Message { ts: entry.ts, model: None, tokens: [0.0; 4] }),
+        "assistant" => {
+            let Some(reply) = entry.message else { return };
+            let model = intern_model_in(models, reply.provider, reply.model);
+            let usage = reply.usage;
+            let ts = if entry.ts > 0.0 { entry.ts } else { reply.timestamp };
+            messages.push(Message { ts, model: Some(model), tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
+        }
+        "compaction" => {
+            if let Some(usage) = entry.request.and_then(|req| req.usage) {
+                let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+                if total > 0.0 {
+                    extra.push(ExtraUsage { ts: entry.ts, model: None, tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
                 }
-                "compaction" => {
-                    if let Some(usage) = entry.request.and_then(|req| req.usage) {
-                        let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
-                        if total > 0.0 {
-                            self.extra.push(ExtraUsage { ts: entry.ts, model: None, tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
-                        }
-                    }
-                }
-                "toolResult" if entry.tool_name.as_deref() == Some("task") => {
-                    if let Some(details) = entry.details
-                        && let Some(usage) = details.usage
-                    {
-                        let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
-                        if total > 0.0 {
-                            let model = (!details.model.is_empty()).then(|| self.intern_model(details.provider, details.model));
-                            self.extra.push(ExtraUsage { ts: entry.ts, model, tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
-                        }
-                    }
-                }
-                _ => {}
             }
         }
+        "toolResult" if entry.tool_name.as_deref() == Some("task") => {
+            if let Some(details) = entry.details
+                && let Some(usage) = details.usage
+            {
+                let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+                if total > 0.0 {
+                    let model = (!details.model.is_empty()).then(|| intern_model_in(models, details.provider, details.model));
+                    extra.push(ExtraUsage { ts: entry.ts, model, tokens: [usage.input, usage.output, usage.cache_read, usage.cache_write] });
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -193,15 +306,24 @@ impl ChatStore {
         let first_day = (params.days > 0).then(|| today - i64::from(params.days) + 1);
         let first_mapped = today - ACTIVITY_DAYS as i64 + 1;
         let chats = self.list();
+        // One directory listing gives every file's `(len, mtime)` without opening unchanged files.
+        let files = self.list_chat_files();
+        let alive: HashSet<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
         let mut tallied = self.tallied.lock().unwrap();
-        tallied.retain(|id, _| chats.iter().any(|chat| &chat.id == id));
+        tallied.retain_ids(&alive);
         let mut stats = UsageStats { activity: vec![0; ACTIVITY_DAYS], ..UsageStats::default() };
         let mut days = HashSet::new();
         let mut models: HashMap<(String, String), ModelUsage> = HashMap::new();
-        for chat in chats.iter().filter(|chat| params.workspace_id.is_none() || chat.workspace_id == params.workspace_id) {
-            let tally = tallied.entry(chat.id.clone()).or_default();
-            if tally.update(&self.chat_path(&chat.id)).is_err() {
-                continue;
+        // Iterate oldest-first so when total chats exceed `TallyCache` bounds, the newest active chats get the
+        // highest `last_used` timestamps and remain resident instead of being evicted by older chats.
+        for chat in chats.iter().rev().filter(|chat| params.workspace_id.is_none() || chat.workspace_id == params.workspace_id) {
+            let mut tally = tallied.take(&chat.id);
+            let file = files.get(chat.id.as_str()).copied();
+            if file.is_none() || tally.listed != file {
+                if tally.update(&self.chat_path(&chat.id)).is_err() {
+                    continue;
+                }
+                tally.listed = file;
             }
             let mut counted = false;
             for message in &tally.messages {
@@ -248,6 +370,7 @@ impl ChatStore {
                 }
             }
             stats.sessions += u64::from(counted);
+            tallied.put(chat.id.clone(), tally);
         }
         stats.active_days = days.len() as u64;
         stats.models = models.into_values().collect();
@@ -297,7 +420,10 @@ mod tests {
         assert_eq!(all.activity.iter().sum::<u32>(), 5);
         assert_eq!(*all.activity.last().unwrap(), 1);
 
+        // Unchanged files are not opened again on the next call.
+        let before_updates = USAGE_UPDATES.with(|count| count.get());
         let week = store.usage_stats(&UsageStatsParams { days: 7, ..UsageStatsParams::default() }, now);
+        assert_eq!(USAGE_UPDATES.with(|count| count.get()), before_updates);
         assert_eq!((week.sessions, week.messages, week.models.len()), (1, 3, 1));
         // The activity map covers its whole span whatever the range.
         assert_eq!(week.activity.iter().sum::<u32>(), 5);
@@ -305,20 +431,41 @@ mod tests {
         assert_eq!((project.sessions, project.messages), (1, 2));
 
         // Appended lines are added to what was counted, not counted twice.
-        let read = store.tallied.lock().unwrap()[&b.id].read;
+        let read = store.tallied.lock().unwrap().chats[&b.id].read;
         store.append(&b.id, &[user("u3", now)]).await.unwrap();
         let again = store.usage_stats(&UsageStatsParams::default(), now);
         assert_eq!(again.messages, 6);
-        assert!(store.tallied.lock().unwrap()[&b.id].read > read);
+        assert!(store.tallied.lock().unwrap().chats[&b.id].read > read);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn reads_messages_however_the_json_is_spaced() {
+    fn reads_messages_however_the_json_is_spaced_and_prefilters_tool_results() {
         let mut tally = Tally::default();
-        // A spaced user message, and a tool result whose text is "user": it passes the prefilter and is dropped.
-        tally.add_lines("{\"type\": \"entry\", \"entry\": {\"kind\": \"user\", \"id\": \"u\", \"ts\": 5, \"text\": \"hi\"}}\n{\"type\":\"entry\",\"entry\":{\"kind\":\"toolResult\",\"id\":\"t\",\"ts\":6,\"toolCallId\":\"c\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"user\"}],\"isError\":false}}");
+        let tool_line = "{\"type\":\"entry\",\"entry\":{\"kind\":\"toolResult\",\"id\":\"t\",\"ts\":6,\"toolCallId\":\"c\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"\\\"user\\\" and \\\"assistant\\\"\"}],\"isError\":false}}";
+        assert!(!has_usage_kind(tool_line), "regular toolResult should be rejected by tight prefilter");
+        tally.add_lines(&format!("{{\"type\": \"entry\", \"entry\": {{\"kind\": \"user\", \"id\": \"u\", \"ts\": 5, \"text\": \"hi\"}}}}\n{tool_line}"));
         assert_eq!(tally.messages, [Message { ts: 5.0, model: None, tokens: [0.0; 4] }]);
+    }
+
+    #[tokio::test]
+    async fn tallied_cache_evicts_oldest_and_retains_newest_chats_under_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::load(dir.path().to_owned()).unwrap();
+        store.tallied.lock().unwrap().limit_chats = 2;
+        let now = 1_764_000_000_000.0;
+        let mut ids = Vec::new();
+        for idx in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let chat = store.create(NewChat { cwd: "/w".into(), ..NewChat::default() }).unwrap();
+            store.append(&chat.id, &[user(&format!("u{idx}"), now)]).await.unwrap();
+            ids.push(chat.id);
+        }
+        let stats = store.usage_stats(&UsageStatsParams::default(), now);
+        assert_eq!(stats.messages, 4);
+        let cache = store.tallied.lock().unwrap();
+        assert_eq!(cache.chats.len(), 2);
+        assert!(cache.chats.contains_key(&ids[2]) && cache.chats.contains_key(&ids[3]), "newest chats must stay cached");
     }
 
     #[test]

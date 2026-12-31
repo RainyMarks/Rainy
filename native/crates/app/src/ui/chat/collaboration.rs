@@ -201,7 +201,7 @@ struct Choice {
 
 fn choices(store: &Store) -> Vec<Choice> {
     let mut choices = Vec::new();
-    for agent in store.external_agents.iter().filter(|a| a.enabled && a.installed) {
+    for agent in store.external_agents.iter().filter(|a| a.enabled && a.installed && !a.needs_authorization()) {
         if agent.models.is_empty() {
             let model = external_default_selection(agent, None);
             choices.push(Choice { label: format!("{} · {}", agent.label, model.model), model, levels: vec![] });

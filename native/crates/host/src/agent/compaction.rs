@@ -2,14 +2,14 @@
 //! older span is replaced with a checkpoint, a summary the model writes or an index the Host builds. The chat file
 //! keeps everything, and the `recall` tool reads it back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rainy_protocol::chat::{AssistantBlock, TranscriptEntry, UsageSummary};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::budget::{Budget, estimate_messages, estimate_text, resolve_budget};
-use super::context::{Item, cleared_output, compaction_range, tool_pairs_balanced};
+use super::budget::{Budget, estimate_message, estimate_message_without_thinking, estimate_messages, estimate_text, resolve_budget};
+use super::context::{Item, cleared_output, compaction_range};
 use super::history;
 use super::llm::{self, Message, Request, ToolSpec};
 use super::models::{Models, Resolved};
@@ -43,6 +43,17 @@ impl Strategy {
     }
 }
 
+/// Target ceiling below which clearing old tool outputs alone is worthwhile before falling through to compaction.
+/// Under `Strategy::Recall` (zero LLM cost), prefix-mutating `CLEARED` busts the same prompt cache as compaction,
+/// so clearing alone is only preferred when it shrinks context below 45% of `compact_at`; otherwise go straight to
+/// recall compaction to avoid paying a large cache bust for <25% headroom. `Strategy::Summary` keeps 80%.
+pub fn clear_target_ceiling(strategy: Strategy, compact_at: u64) -> u64 {
+    match strategy {
+        Strategy::Summary => compact_at * 4 / 5,
+        Strategy::Recall => compact_at * 45 / 100,
+    }
+}
+
 /// The checkpoint instruction; `shared` follows the whole conversation, tools still declared.
 fn directive(summary_tokens: u64, shared: bool) -> String {
     [
@@ -61,22 +72,126 @@ fn directive(summary_tokens: u64, shared: bool) -> String {
 }
 
 fn item_tokens(item: &Item) -> u64 {
-    estimate_messages("", &[], std::slice::from_ref(&item.message)).saturating_sub(16)
+    estimate_message(&item.message)
+}
+
+/// Linear-time index of tool call/result pairing over `items` so `select_span` and `compact` avoid O(M^2) scans.
+struct ToolPairIndex {
+    /// For each `ToolResult` at `i`, the index of its matching `ToolCall` (`None` if orphaned/unmatched).
+    /// Non-`ToolResult` slots are `Some(usize::MAX)` (never constrains `start`).
+    result_call: Vec<Option<usize>>,
+    /// For each `Assistant` at `i`, the largest index of a `ToolResult` answering any of its calls (`0` if none).
+    call_max_answer: Vec<usize>,
+}
+
+impl ToolPairIndex {
+    fn new(items: &[Item]) -> Self {
+        let n = items.len();
+        let mut result_call = vec![Some(usize::MAX); n];
+        let mut call_max_answer = vec![0usize; n];
+        let mut open: HashMap<&str, usize> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            match &item.message {
+                Message::Assistant(reply) => {
+                    for block in &reply.content {
+                        if let AssistantBlock::ToolCall { id, .. } = block {
+                            open.insert(id.as_str(), i);
+                        }
+                    }
+                }
+                Message::ToolResult(result) => {
+                    if let Some(call_idx) = open.remove(result.tool_call_id.as_str()) {
+                        result_call[i] = Some(call_idx);
+                        call_max_answer[call_idx] = call_max_answer[call_idx].max(i);
+                    } else {
+                        result_call[i] = None;
+                    }
+                }
+                Message::User { .. } => {}
+            }
+        }
+        Self { result_call, call_max_answer }
+    }
+
+    fn is_single_balanced(&self, idx: usize) -> bool {
+        self.result_call[idx].is_some_and(|c| c >= idx) && self.call_max_answer[idx] <= idx
+    }
+
+    /// Largest `end` in `start..=initial_end` such that `start..=end` is tool-pair balanced, in O(M).
+    fn largest_balanced_end(&self, start: usize, initial_end: usize) -> Option<usize> {
+        let mut max_needed = start;
+        let mut best = None;
+        for i in start..=initial_end {
+            match self.result_call[i] {
+                None => break,
+                Some(c) if c < start => break,
+                _ => {}
+            }
+            max_needed = max_needed.max(self.call_max_answer[i]);
+            if i >= max_needed {
+                best = Some(i);
+            }
+        }
+        best
+    }
+
+    /// Smallest `start` in `min_start..=end` such that `start..=end` is tool-pair balanced, in O(M).
+    fn smallest_balanced_start(&self, min_start: usize, end: usize) -> Option<usize> {
+        let mut has_orphan = false;
+        let mut min_call = usize::MAX;
+        let mut max_answer = 0usize;
+        let mut best = None;
+        for i in (min_start..=end).rev() {
+            match self.result_call[i] {
+                None => has_orphan = true,
+                Some(c) if c != usize::MAX => min_call = min_call.min(c),
+                _ => {}
+            }
+            max_answer = max_answer.max(self.call_max_answer[i]);
+            if !has_orphan && min_call >= i && max_answer <= end {
+                best = Some(i);
+            }
+        }
+        best
+    }
 }
 
 /// The span to compact: older than the most recent `keep_recent_tokens`, never the latest user request, never
 /// separating a tool call from its result. `manual` takes the largest eligible span. When a single oversized message
 /// fills the window on its own, allow compacting that single balanced item so compaction cannot deadlock.
 pub fn select_span(items: &[Item], budget: &Budget, latest_user: Option<&str>, manual: bool) -> Option<(usize, usize)> {
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
     let user = latest_user.and_then(|id| items.iter().position(|item| item.entry_id == id));
-    let mut keep_from = items.len();
+    let tokens: Vec<u64> = items.iter().map(item_tokens).collect();
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0u64);
+    for &t in &tokens {
+        prefix.push(prefix.last().copied().unwrap_or(0) + t);
+    }
+    let pairs = ToolPairIndex::new(items);
+
+    let mut keep_from = n;
     if manual {
-        keep_from = items.len().saturating_sub(1);
+        keep_from = n.saturating_sub(1);
     } else {
-        let mut kept = 0;
-        while keep_from > 0 && kept + item_tokens(&items[keep_from - 1]) <= budget.keep_recent_tokens {
-            keep_from -= 1;
-            kept += item_tokens(&items[keep_from]);
+        let mut kept = 0u64;
+        while keep_from > 0 {
+            let idx = keep_from - 1;
+            // Prior-turn items before `latest_user` will have their stale `Thinking` blocks stripped once this
+            // compaction lands, so size the kept tail against their post-compaction non-thinking token footprint.
+            let cost = if user.is_some_and(|u| idx < u) {
+                estimate_message_without_thinking(&items[idx].message)
+            } else {
+                tokens[idx]
+            };
+            if kept + cost > budget.keep_recent_tokens {
+                break;
+            }
+            keep_from = idx;
+            kept += cost;
         }
     }
     let candidates: Vec<(i64, i64)> = match user {
@@ -91,26 +206,27 @@ pub fn select_span(items: &[Item], budget: &Budget, latest_user: Option<&str>, m
         }
     };
     for (start, initial_end) in &candidates {
-        let mut end = *initial_end;
-        while end > *start && !tool_pairs_balanced(items, *start as usize, end as usize) {
-            end -= 1;
-        }
-        if end <= *start {
+        if *initial_end <= *start || *start < 0 {
             continue;
         }
-        let tokens: u64 = items[*start as usize..=end as usize].iter().map(item_tokens).sum();
-        if tokens > budget.summary_tokens + 512 {
-            return Some((*start as usize, end as usize));
+        let (s, e_init) = (*start as usize, *initial_end as usize);
+        let Some(end) = pairs.largest_balanced_end(s, e_init) else { continue };
+        if end <= s {
+            continue;
+        }
+        let span_tokens = prefix[end + 1] - prefix[s];
+        if span_tokens > budget.summary_tokens + 512 {
+            return Some((s, end));
         }
     }
     // Fallback for a single oversized balanced item (e.g. giant context or user message before latest_user) to avoid
     // context-overflow deadlocks when no multi-message span exists.
     let single_threshold = (budget.compact_at / 2).max(budget.summary_tokens + 512);
-    for (idx, item) in items.iter().enumerate() {
-        if user == Some(idx) && items.len() == 1 {
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if user == Some(idx) && n == 1 {
             // Even when there is only one item, if it alone exceeds input_limit on overflow/auto we still allow
             // compacting it so the chat can recover instead of looping forever.
-            if !manual && item_tokens(item) >= budget.input_limit && tool_pairs_balanced(items, idx, idx) {
+            if !manual && tok >= budget.input_limit && pairs.is_single_balanced(idx) {
                 return Some((idx, idx));
             }
             continue;
@@ -118,7 +234,7 @@ pub fn select_span(items: &[Item], budget: &Budget, latest_user: Option<&str>, m
         if user == Some(idx) {
             continue;
         }
-        if item_tokens(item) > single_threshold && tool_pairs_balanced(items, idx, idx) {
+        if tok > single_threshold && pairs.is_single_balanced(idx) {
             return Some((idx, idx));
         }
     }
@@ -238,6 +354,8 @@ pub struct CompactionRequest<'a> {
     pub strategy: Strategy,
     /// The chat's entries, which a `recall` index is built from.
     pub entries: &'a [TranscriptEntry],
+    /// Calibrated or provider-reported context token count before compaction (falls back to calibrated estimate).
+    pub tokens_before: Option<u64>,
 }
 
 /// A usage summary of one reply.
@@ -279,8 +397,11 @@ async fn ask(request: &CompactionRequest<'_>, llm_request: &Request<'_>) -> rain
 pub async fn compact(request: CompactionRequest<'_>) -> HostResult<Option<TranscriptEntry>> {
     let budget = resolve_budget(request.resolved.setup.context_window, request.resolved.setup.max_tokens)?;
     let Some(span) = select_span(request.items, &budget, request.latest_user, request.trigger == "manual") else { return Ok(None) };
-    let messages: Vec<Message> = request.items.iter().map(|item| item.message.clone()).collect();
-    let tokens_before = estimate_messages(request.system, request.tools, &messages);
+    let tokens_before = request.tokens_before.unwrap_or_else(|| {
+        let fixed = estimate_messages(request.system, request.tools, &[]);
+        let items_sum: u64 = request.items.iter().map(item_tokens).sum();
+        ((fixed + items_sum) as f64 * request.estimate_ratio).ceil() as u64
+    });
     let entry = |items: &[Item], summary: String, mode: &str, usage: UsageSummary| TranscriptEntry::Compaction {
         id: uuid::Uuid::new_v4().to_string(),
         ts: crate::text::now_ms() as f64,
@@ -325,23 +446,32 @@ pub async fn compact(request: CompactionRequest<'_>) -> HostResult<Option<Transc
     let (mut start, end) = span;
     let summary_budget = resolve_budget(budget.context_window, Some(budget.summary_tokens))?;
     let fixed = estimate_messages(request.system, request.tools, &[]) + 256;
+    // O(M) prefix sums and linear tool-pair balance instead of O(M^2) rescanning.
+    let item_toks: Vec<u64> = request.items[..=end].iter().map(item_tokens).collect();
+    let mut prefix = Vec::with_capacity(end + 2);
+    prefix.push(0u64);
+    for &t in &item_toks {
+        prefix.push(prefix.last().copied().unwrap_or(0) + t);
+    }
     // A span larger than one summary request can hold is shortened from its start; later compactions take the rest.
-    while start < end && fixed + request.items[start..=end].iter().map(item_tokens).sum::<u64>() > summary_budget.input_limit {
+    while start < end && fixed + (prefix[end + 1] - prefix[start]) > summary_budget.input_limit {
         start += 1;
     }
-    while start < end && !tool_pairs_balanced(request.items, start, end) {
-        start += 1;
-    }
+    let pairs = ToolPairIndex::new(request.items);
+    let Some(start) = pairs.smallest_balanced_start(start, end) else {
+        return Ok(None);
+    };
     let items = &request.items[start..=end];
-    if items.is_empty() || !tool_pairs_balanced(request.items, start, end) {
+    if items.is_empty() {
         return Ok(None);
     }
     let available = summary_budget.input_limit.saturating_sub(fixed).max(512);
     let per_item = (available / items.len() as u64).max(256);
     let mut conversation: Vec<Message> = items
         .iter()
-        .map(|item| {
-            if item_tokens(item) > per_item {
+        .enumerate()
+        .map(|(offset, item)| {
+            if item_toks[start + offset] > per_item {
                 truncate_message_to_fit(&item.message, per_item)
             } else {
                 item.message.clone()
@@ -459,7 +589,63 @@ mod tests {
                 }),
             },
         ];
-        assert!(tool_pairs_balanced(&items, 0, 1));
-        assert!(!tool_pairs_balanced(&items, 1, 1));
+        assert!(super::super::context::tool_pairs_balanced(&items, 0, 1));
+        assert!(!super::super::context::tool_pairs_balanced(&items, 1, 1));
+        let idx = ToolPairIndex::new(&items);
+        assert_eq!(idx.largest_balanced_end(0, 1), Some(1));
+        assert_eq!(idx.smallest_balanced_start(1, 1), None);
+        assert!(!idx.is_single_balanced(0));
+        assert!(!idx.is_single_balanced(1));
+    }
+
+    #[test]
+    fn clear_target_ceiling_prefers_compaction_under_recall_and_keeps_summary_threshold() {
+        assert_eq!(clear_target_ceiling(Strategy::Summary, 100_000), 80_000);
+        assert_eq!(clear_target_ceiling(Strategy::Recall, 100_000), 45_000);
+    }
+
+    #[test]
+    fn linear_tool_pair_index_matches_reference_balance_for_all_subspans() {
+        use rainy_protocol::chat::{AssistantMessage, ResultContent};
+        let call = |ids: &[&str]| {
+            let content: Vec<_> = ids.iter().map(|id| json!({ "type": "toolCall", "id": id, "name": "bash", "arguments": {} })).collect();
+            let reply: AssistantMessage = serde_json::from_value(json!({
+                "role": "assistant", "content": content, "api": "x", "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 1, "usage": {}
+            }))
+            .unwrap();
+            Message::Assistant(reply)
+        };
+        let res = |id: &str| {
+            Message::ToolResult(llm::ToolResult {
+                tool_call_id: id.into(),
+                tool_name: "bash".into(),
+                content: vec![ResultContent::Text { text: "ok".into() }],
+                is_error: false,
+                details: None,
+                timestamp: 2.0,
+            })
+        };
+        let msgs = [
+            Message::user("u0"),
+            call(&["c1", "c2"]),
+            res("c1"),
+            res("c2"),
+            Message::user("u1"),
+            call(&["c3"]), // unanswered
+            call(&["c4"]),
+            res("c4"),
+            res("orphan"),
+            Message::user("u2"),
+        ];
+        let items: Vec<Item> = msgs.into_iter().enumerate().map(|(i, message)| Item { entry_id: format!("e{i}"), number: i + 1, message }).collect();
+        let idx = ToolPairIndex::new(&items);
+        for s in 0..items.len() {
+            for e in s..items.len() {
+                let expected = (s..=e).rev().find(|&cand| super::super::context::tool_pairs_balanced(&items, s, cand));
+                assert_eq!(idx.largest_balanced_end(s, e), expected, "largest_balanced_end({s}, {e})");
+                let expected_start = (s..=e).find(|&cand| super::super::context::tool_pairs_balanced(&items, cand, e));
+                assert_eq!(idx.smallest_balanced_start(s, e), expected_start, "smallest_balanced_start({s}, {e})");
+            }
+        }
     }
 }

@@ -36,7 +36,6 @@ fn theme_cache() -> &'static ThemePairCache {
 const THEMES: &str = include_str!("../assets/rainy-theme.json");
 const SCHEMES: &str = include_str!("../assets/schemes.json");
 const UI_FONT: &str = "Segoe UI";
-const CODE_FONT: &str = "Cascadia Mono";
 
 type Ramp = HashMap<String, String>;
 
@@ -202,7 +201,9 @@ pub fn apply(prefs: &UiPreferences, zoom: i32, window: Option<&mut Window>, cx: 
         ui_font_size: prefs.ui_font_size.clamp(11.0, 20.0) * scale,
         code_font_size: prefs.code_font_size.clamp(10.0, 24.0) * scale,
     };
-    if cx.try_global::<AppliedTheme>().is_some_and(|applied| *applied == next) {
+    // A downloaded font must load before any early return, in case preferences already named it before download finished.
+    let loaded_font = crate::fonts::load_chosen(prefs, cx);
+    if !loaded_font && cx.try_global::<AppliedTheme>().is_some_and(|applied| *applied == next) {
         return;
     }
     let palette_changed = cx
@@ -219,11 +220,10 @@ pub fn apply(prefs: &UiPreferences, zoom: i32, window: Option<&mut Window>, cx: 
     if palette_changed || mode_changed {
         Theme::change(mode, window, cx);
     }
-    // A downloaded font is loaded before the theme names it.
-    crate::fonts::load_chosen(prefs, cx);
+    let default_code = crate::fonts::default_code_font(cx);
     Theme::update(cx, |theme| {
         theme.font_family = family(&next.ui_font, UI_FONT);
-        theme.mono_font_family = family(&next.code_font, CODE_FONT);
+        theme.mono_font_family = family(&next.code_font, default_code);
         theme.font_size = px(next.ui_font_size);
         theme.mono_font_size = px(next.code_font_size);
     });
@@ -237,6 +237,7 @@ mod tests {
     #[test]
     fn picks_the_first_font_family() {
         assert_eq!(family("", UI_FONT), "Segoe UI");
+        assert_eq!(family("", "Consolas"), "Consolas");
         assert_eq!(family("'LXGW WenKai', serif", UI_FONT), "LXGW WenKai");
     }
 

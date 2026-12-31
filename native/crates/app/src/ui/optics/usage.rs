@@ -13,7 +13,7 @@ use chrono::{Datelike as _, Local, NaiveDate};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_protocol::{RpcError, UsageStats};
@@ -501,14 +501,36 @@ impl UsageCard {
     }
 
     fn limits(&self, locale: Locale, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let store_handle = self.store.clone();
         let store = self.store.read(cx);
         let sections: Vec<AnyElement> = store
             .external_agents
             .iter()
             .filter(|agent| agent.enabled)
-            .filter_map(|agent| {
+            .enumerate()
+            .filter_map(|(index, agent)| {
                 let section = crate::ui::quota::section(agent, None, locale, cx)?;
-                Some(v_flex().gap_1().child(div().text_sm().font_medium().child(agent.label.clone())).child(section).into_any_element())
+                let mut block = v_flex().gap_1().child(div().text_sm().font_medium().child(agent.label.clone())).child(section);
+                if agent.needs_authorization() {
+                    let store = store_handle.clone();
+                    let kind = agent.kind.clone();
+                    let label = agent.label.clone();
+                    let authorizing = agent.authorizing;
+                    block = block.child(
+                        h_flex().pt_0p5().child(
+                            Button::new(ElementId::Name(format!("usage-limits-auth-{index}").into()))
+                                .outline()
+                                .xsmall()
+                                .label(i18n::text(locale, if authorizing { "external.authorizing" } else { "external.authorize" }))
+                                .loading(authorizing)
+                                .disabled(authorizing)
+                                .on_click(move |_, window, cx| {
+                                    crate::ui::quota::authorize(&store, kind.clone(), label.clone(), false, window, cx);
+                                }),
+                        ),
+                    );
+                }
+                Some(block.into_any_element())
             })
             .collect();
         if sections.is_empty() {
@@ -525,9 +547,16 @@ impl UsageCard {
         crate::ui::chat::short_model_name(model, preset.as_deref())
     }
 
-    /// Ask the Host for the external agents' limits again, as the model card does when it opens.
+    /// Ask the Host for the external agents' limits again, skipping unauthorized agents so no login popup fires.
     pub fn read_limits(&self, cx: &mut App) {
-        let kinds: Vec<String> = self.store.read(cx).external_agents.iter().filter(|agent| agent.enabled && agent.installed).map(|agent| agent.kind.clone()).collect();
+        let kinds: Vec<String> = self
+            .store
+            .read(cx)
+            .external_agents
+            .iter()
+            .filter(|agent| agent.enabled && agent.installed && !agent.needs_authorization())
+            .map(|agent| agent.kind.clone())
+            .collect();
         for kind in kinds {
             crate::ui::quota::refresh(&self.store, &kind, false, cx);
         }

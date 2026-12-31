@@ -1,6 +1,6 @@
 //! Context breakdown, instruction/memory injection, tool assembly, system prompt building, and recall/sub-agent bridges.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -9,7 +9,7 @@ use rainy_protocol::chat::{ContextBreakdown, ContextBreakdownSegments, Transcrip
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::super::budget::{Budget, estimate_breakdown, resolve_budget};
+use super::super::budget::{Budget, calibration_key, estimate_breakdown_with_labels, resolve_budget};
 use super::super::changes;
 use super::super::context::build_context;
 use super::super::instructions::{load_baseline, loaded_from, render_additional, render_baseline};
@@ -45,16 +45,29 @@ impl Session {
         let tools = self.tools();
         let specs: Vec<llm::ToolSpec> = tools.iter().map(|tool| tool.spec().clone()).collect();
         let system = self.system_prompt(&tools);
-        let model_key = format!("{}/{}", resolved.model.provider, resolved.model.id);
-        let (items, entries, ratio, reported_tokens, kind) = {
+        let cal_key = calibration_key(&resolved.model, resolved.thinking);
+        // Only copy the `Arc` handle and scalar metadata under lock; rebuild & estimate entirely off-lock.
+        let (entries, ratio, reported_tokens, kind) = {
             let inner = self.inner.lock().unwrap();
-            let items = build_context(&inner.entries);
-            let ratio = inner.calibration.factor_for(&model_key);
+            let ratio = inner.calibration.factor_for(&cal_key);
             let reported = inner.context.as_ref().filter(|c| c.kind == "exact").map(|c| c.tokens.max(0.0) as u64);
             let kind = if reported.is_some() { "reported".to_owned() } else { "estimated".to_owned() };
-            (items, inner.entries.clone(), ratio, reported, kind)
+            (Arc::clone(&inner.entries), ratio, reported, kind)
         };
-        let seg = estimate_breakdown(&system, &specs, &items, &entries);
+        let items = build_context(&entries);
+        let mut labels: HashMap<&str, &str> = HashMap::new();
+        for entry in entries.iter() {
+            match entry {
+                TranscriptEntry::Context { id, label, .. } => {
+                    labels.insert(id.as_str(), label.as_str());
+                }
+                TranscriptEntry::Compaction { id, .. } => {
+                    labels.insert(id.as_str(), "compaction");
+                }
+                _ => {}
+            }
+        }
+        let seg = estimate_breakdown_with_labels(&system, &specs, &items, &labels);
         let total = seg.total();
         let calibrated_total = reported_tokens.unwrap_or_else(|| (total as f64 * ratio).ceil() as u64);
         Ok(ContextBreakdown {
@@ -284,14 +297,14 @@ impl Session {
     }
 }
 
-/// The record `recall` reads: clones entries briefly and runs the lookup closure off-lock.
+/// The record `recall` reads: shares the transcript via O(1) `Arc::clone` and runs the lookup off-lock.
 struct ChatHistory(Weak<Session>);
 
 impl History for ChatHistory {
     fn look(&self, look: &mut dyn FnMut(&[TranscriptEntry]) -> String) -> String {
         match self.0.upgrade() {
             Some(session) => {
-                let entries = session.inner.lock().unwrap().entries.clone();
+                let entries = Arc::clone(&session.inner.lock().unwrap().entries);
                 look(&entries)
             }
             None => look(&[]),

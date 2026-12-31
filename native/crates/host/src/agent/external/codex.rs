@@ -822,6 +822,34 @@ fn handle_item_started(item: &Value, tool_names: &mut HashMap<String, String>, e
     }
 }
 
+/// Cap persisted Codex tool outputs so giant command logs or MCP payloads cannot bloat chat JSONL.
+const MAX_CODEX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Keep the trailing `MAX_CODEX_TOOL_OUTPUT_BYTES` of a command output cleanly on a UTF-8 boundary.
+fn bound_codex_tail(text: String) -> String {
+    if text.len() <= MAX_CODEX_TOOL_OUTPUT_BYTES {
+        return text;
+    }
+    let start = crate::agent::util::ceil_char_boundary(&text, text.len().saturating_sub(MAX_CODEX_TOOL_OUTPUT_BYTES));
+    format!("[output truncated: omitted {start} bytes]\n{}", &text[start..])
+}
+
+/// Keep head + tail of an MCP result payload cleanly on UTF-8 boundaries.
+fn bound_codex_head_tail(text: String) -> String {
+    if text.len() <= MAX_CODEX_TOOL_OUTPUT_BYTES {
+        return text;
+    }
+    let head_cap = MAX_CODEX_TOOL_OUTPUT_BYTES * 3 / 4;
+    let tail_cap = MAX_CODEX_TOOL_OUTPUT_BYTES - head_cap;
+    let head_end = crate::agent::util::floor_char_boundary(&text, head_cap);
+    let tail_start = crate::agent::util::ceil_char_boundary(&text, text.len().saturating_sub(tail_cap));
+    if head_end >= tail_start {
+        return text;
+    }
+    let omitted = tail_start - head_end;
+    format!("{}\n[output truncated: omitted {omitted} bytes]\n{}", &text[..head_end], &text[tail_start..])
+}
+
 fn handle_item_completed(
     item: &Value,
     tool_names: &mut HashMap<String, String>,
@@ -857,12 +885,13 @@ fn handle_item_completed(
         "commandExecution" => {
             let name = tool_names.remove(id).unwrap_or_else(|| if cfg!(windows) { "pwsh".into() } else { "bash".into() });
             let buffered = tool_outputs.remove(id).unwrap_or_default();
-            let output = item
+            let raw_output = item
                 .get("aggregatedOutput")
                 .or_else(|| item.get("output"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or(buffered);
+            let output = bound_codex_tail(raw_output);
             let exit_code = item.get("exitCode").and_then(Value::as_i64);
             let status = item.get("status").and_then(Value::as_str).unwrap_or("completed");
             let is_error = status == "failed" || status == "declined" || exit_code.is_some_and(|code| code != 0);
@@ -911,7 +940,7 @@ fn handle_item_completed(
             });
             let status = item.get("status").and_then(Value::as_str).unwrap_or("completed");
             let is_error = status == "failed" || item.get("error").is_some_and(|e| !e.is_null());
-            let output = item
+            let raw_output = item
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
@@ -920,6 +949,7 @@ fn handle_item_completed(
                         .map(|r| r.as_str().map(str::to_owned).unwrap_or_else(|| r.to_string()))
                 })
                 .unwrap_or_default();
+            let output = bound_codex_head_tail(raw_output);
             let _ = events.send(ExternalEvent::ToolCompleted { id: id.to_owned(), name, output, is_error, details: Some(json!({ "external": true })) });
         }
         "webSearch" => {
@@ -1087,5 +1117,48 @@ mod tests {
         assert_eq!(models[0].reasoning_efforts, vec!["low", "medium", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
         assert_eq!(models[0].is_default, Some(true));
+    }
+
+    #[test]
+    fn bounds_oversized_codex_command_and_mcp_outputs_cleanly() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut names = HashMap::new();
+        let mut outputs = HashMap::new();
+        let deltas = HashSet::new();
+
+        // Huge commandExecution output with multi-byte UTF-8 keeps bounded tail + marker.
+        let huge_cmd = format!("{}TAIL-END-MARKER", "中文日志line\n".repeat(4000));
+        handle_item_completed(
+            &json!({ "type": "commandExecution", "id": "cmd-1", "aggregatedOutput": huge_cmd, "exitCode": 0, "status": "completed" }),
+            &mut names,
+            &mut outputs,
+            &deltas,
+            false,
+            &tx,
+        );
+        let ExternalEvent::ToolCompleted { id, output, is_error, .. } = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(id, "cmd-1");
+        assert!(!is_error);
+        assert!(output.starts_with("[output truncated: omitted "));
+        assert!(output.ends_with("TAIL-END-MARKER"));
+        assert!(output.len() <= MAX_CODEX_TOOL_OUTPUT_BYTES + 128);
+
+        // Huge mcpToolCall output keeps head + tail cleanly on UTF-8 boundaries.
+        let huge_mcp = format!("HEAD-START-{}TAIL-FINISH", "数据块".repeat(8000));
+        handle_item_completed(
+            &json!({ "type": "mcpToolCall", "id": "mcp-1", "server": "srv", "tool": "fetch", "status": "completed", "result": huge_mcp }),
+            &mut names,
+            &mut outputs,
+            &deltas,
+            false,
+            &tx,
+        );
+        let ExternalEvent::ToolCompleted { id, output, is_error, .. } = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(id, "mcp-1");
+        assert!(!is_error);
+        assert!(output.starts_with("HEAD-START-"));
+        assert!(output.contains("[output truncated: omitted "));
+        assert!(output.ends_with("TAIL-FINISH"));
+        assert!(output.len() <= MAX_CODEX_TOOL_OUTPUT_BYTES + 128);
     }
 }

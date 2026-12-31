@@ -11,17 +11,40 @@ use axum::extract::ws::{Message, WebSocket};
 use futures::future::BoxFuture;
 use futures::{SinkExt as _, StreamExt as _};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{HostError, HostResult};
 
-type Handler = Arc<dyn Fn(Value) -> BoxFuture<'static, HostResult<Value>> + Send + Sync>;
+type Handler = Arc<dyn Fn(Value) -> BoxFuture<'static, HostResult<String>> + Send + Sync>;
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const CLIENT_QUEUE_CAPACITY: usize = 2048;
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+
+#[derive(Serialize)]
+struct EventFrame<'a, T: Serialize> {
+    event: &'a str,
+    data: &'a T,
+}
+
+#[derive(Serialize)]
+struct ErrorResponseFrame<'a> {
+    id: &'a serde_json::Number,
+    error: &'a HostError,
+}
+
+fn encode_result_frame(id: &serde_json::Number, result_json: &str) -> String {
+    let id_json = id.to_string();
+    let mut out = String::with_capacity(id_json.len() + result_json.len() + 20);
+    out.push_str("{\"id\":");
+    out.push_str(&id_json);
+    out.push_str(",\"result\":");
+    out.push_str(result_json);
+    out.push('}');
+    out
+}
 
 /// High-frequency streaming/output events that can be shed individually under backpressure without losing
 /// durable UI state transitions (unlike `session.state`, `session.entry`, approvals, or `sessions.changed`).
@@ -42,7 +65,7 @@ pub struct RpcHub {
 }
 
 impl RpcHub {
-    /// Register the handler of one method; its result is serialized as the response.
+    /// Register the handler of one method; its result is serialized directly to JSON without a `Value` DOM.
     pub fn register<F, Fut, T>(&self, method: &str, handler: F)
     where
         F: Fn(Value) -> Fut + Send + Sync + 'static,
@@ -51,21 +74,21 @@ impl RpcHub {
     {
         let handler: Handler = Arc::new(move |params| {
             let future = handler(params);
-            Box::pin(async move { future.await.and_then(|value| serde_json::to_value(value).map_err(|error| HostError::other(error.to_string()))) })
+            Box::pin(async move { future.await.and_then(|value| serde_json::to_string(&value).map_err(|error| HostError::other(error.to_string()))) })
         });
         let previous = self.handlers.write().unwrap().insert(method.to_owned(), handler);
         assert!(previous.is_none(), "RPC method {method} is already registered");
     }
 
-    /// Send an event to every connected window. Serialization runs outside the clients lock; ephemeral streaming
-    /// frames shed under backpressure, while overflowing a durable state event closes that stalled socket so the
-    /// client reconnects and resyncs full state rather than silently missing transitions or approval prompts.
+    /// Send an event to every connected window. Serialization runs directly to JSON outside the clients lock;
+    /// ephemeral streaming frames shed under backpressure, while overflowing a durable state event closes that
+    /// stalled socket so the client reconnects and resyncs full state rather than silently missing transitions or
+    /// approval prompts.
     pub fn emit(&self, event: &str, data: impl Serialize) {
         if self.clients.lock().unwrap().is_empty() {
             return;
         }
-        let Ok(data) = serde_json::to_value(data) else { return };
-        let text = json!({ "event": event, "data": data }).to_string();
+        let Ok(text) = serde_json::to_string(&EventFrame { event, data: &data }) else { return };
         let ephemeral = is_ephemeral_event(event);
         let mut clients = self.clients.lock().unwrap();
         let mut stale = Vec::new();
@@ -88,8 +111,8 @@ impl RpcHub {
         }
     }
 
-    /// Run one request; failures are encoded in the response.
-    pub async fn dispatch(&self, method: &str, params: Value) -> HostResult<Value> {
+    /// Run one request and return its serialized JSON result; failures are encoded in the response.
+    pub async fn dispatch_json(&self, method: &str, params: Value) -> HostResult<String> {
         let handler = self.handlers.read().unwrap().get(method).cloned();
         match handler {
             Some(handler) => handler(params).await,
@@ -150,7 +173,7 @@ impl RpcHub {
                     break;
                 }
             };
-            let (Some(request), Some(method)) = (frame.get("id").filter(|id| id.is_number()).cloned(), frame.get("method").and_then(Value::as_str)) else {
+            let (Some(request), Some(method)) = (frame.get("id").and_then(Value::as_number).cloned(), frame.get("method").and_then(Value::as_str)) else {
                 let _ = outgoing.try_send(close_frame(1003, "invalid frame"));
                 break;
             };
@@ -164,11 +187,12 @@ impl RpcHub {
             let (hub, method, params, reply) = (self.clone(), method.to_owned(), frame.get("params").cloned().unwrap_or(Value::Null), outgoing.clone());
             tokio::spawn(async move {
                 let _permit = permit;
-                let response = match hub.dispatch(&method, params).await {
-                    Ok(result) => json!({ "id": request, "result": result }),
-                    Err(error) => json!({ "id": request, "error": error }),
+                let frame_json = match hub.dispatch_json(&method, params).await {
+                    Ok(result_json) => encode_result_frame(&request, &result_json),
+                    Err(error) => serde_json::to_string(&ErrorResponseFrame { id: &request, error: &error })
+                        .unwrap_or_else(|_| format!("{{\"id\":{request},\"error\":{{\"code\":\"internal\",\"message\":\"serialization error\"}}}}")),
                 };
-                let _ = reply.send(Message::Text(response.to_string().into())).await;
+                let _ = reply.send(Message::Text(frame_json.into())).await;
             });
         }
         self.clients.lock().unwrap().remove(&id);
@@ -196,6 +220,7 @@ pub fn params<T: serde::de::DeserializeOwned>(value: Value) -> HostResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn disconnects_stalled_client_on_state_event_overflow_but_sheds_streaming() {
@@ -215,5 +240,30 @@ mod tests {
         hub.emit("session.state", json!({ "status": "idle" }));
         assert!(disconnect.is_cancelled());
         assert!(!hub.clients.lock().unwrap().contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn serializes_rpc_responses_and_events_directly_without_value_dom() {
+        #[derive(Serialize)]
+        struct Payload {
+            ok: bool,
+            text: &'static str,
+        }
+        let hub = RpcHub::default();
+        hub.register("demo.echo", |params| async move {
+            let msg = params["msg"].as_str().unwrap_or_default().to_owned();
+            Ok(json!({ "echo": msg }))
+        });
+        let raw = hub.dispatch_json("demo.echo", json!({ "msg": "你好" })).await.unwrap();
+        let frame = encode_result_frame(&serde_json::Number::from(7), &raw);
+        let parsed: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(parsed, json!({ "id": 7, "result": { "echo": "你好" } }));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        hub.clients.lock().unwrap().insert(1, ClientHandle { tx, disconnect: CancellationToken::new() });
+        hub.emit("demo.event", Payload { ok: true, text: "direct" });
+        let Some(Message::Text(sent)) = rx.recv().await else { panic!("expected text frame") };
+        let event: Value = serde_json::from_str(sent.as_str()).unwrap();
+        assert_eq!(event, json!({ "event": "demo.event", "data": { "ok": true, "text": "direct" } }));
     }
 }

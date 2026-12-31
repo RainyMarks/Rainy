@@ -29,7 +29,7 @@ use crate::store::Store;
 use crate::store::ide::Ide;
 use crate::ui::tr;
 
-actions!(rainy, [SaveFile, CloseFile, OpenFolder, FindInFiles, ReplaceInFiles, ShowExplorer, ShowSourceControl, ToggleTerminal, QuickOpen, OpenSettings, NewChat, AiEditSelection, CommandPalette, OpenRuntimeSettings, ShowChat, RunFile, DebugFile, StopRun, StepOver, StepInto, StepOut, ToggleBreakpoint, RunProfiles, GoToLine, FormatDocument, CompareWithSaved, SendSelection, FindReferences, RenameSymbol, ExportPdf, ExportHtml, ShowOutline, MarkdownSource, MarkdownFocus, MarkdownTypewriter, MarkdownPreview, MarkdownSplit, AttachFolder, SaveAll, ToggleFiles, ToggleAgent, FocusEditor, ShowProblems, SearchHistory, GitRefresh, CheckUpdates]);
+actions!(rainy, [SaveFile, CloseFile, OpenFolder, FindInFiles, ReplaceInFiles, ShowExplorer, ShowSourceControl, ToggleTerminal, QuickOpen, OpenSettings, NewChat, AiEditSelection, CommandPalette, OpenRuntimeSettings, ShowChat, RunFile, DebugFile, StopRun, StepOver, StepInto, StepOut, ToggleBreakpoint, RunProfiles, GoToLine, FormatDocument, CompareWithSaved, SendSelection, FindReferences, RenameSymbol, ExportPdf, ExportHtml, ShowOutline, MarkdownSource, MarkdownFocus, MarkdownTypewriter, MarkdownPreview, MarkdownSplit, AttachFolder, SaveAll, ToggleFiles, ToggleAgent, FocusEditor, ShowProblems, SearchHistory, FindInChat, ToggleChatOutline, GitRefresh, CheckUpdates]);
 
 /// The key context of a Markdown tab's views and toolbar.
 pub const MARKDOWN_TAB: &str = "MarkdownTab";
@@ -97,6 +97,11 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-a", crate::ui::agent::ToggleMode, Some("Input")),
         KeyBinding::new("ctrl-n", NewChat, Some("Workbench && !Terminal")),
         KeyBinding::new("ctrl-b", crate::ui::agent::ToggleSidebar, Some("Workbench && !Terminal")),
+        // In-chat search (`Ctrl+F`) binds inside `ChatPane` (including its composer & search input) and on unfocused
+        // workbench areas, leaving the code editor's `Input && mode == editor` and `Terminal` completely untouched.
+        KeyBinding::new("ctrl-f", FindInChat, Some("ChatPane")),
+        KeyBinding::new("ctrl-f", FindInChat, Some("ChatPane > Input")),
+        KeyBinding::new("ctrl-f", FindInChat, Some("Workbench && !Terminal && !Input")),
     ]
 }
 
@@ -185,7 +190,10 @@ mod tests {
     /// The actions `keys` runs with the keyboard in `contexts` (outermost first), and whether more keys could follow.
     fn resolve(keys: &str, contexts: &[&str]) -> (Vec<&'static str>, bool) {
         // The text fields' own bindings come first, as `gpui_kit::init` binds them before `bind_keys`.
-        let mut bindings = vec![KeyBinding::new("ctrl-shift-a", gpui_kit::component::input::SelectToStartOfLine, Some("Input"))];
+        let mut bindings = vec![
+            KeyBinding::new("ctrl-shift-a", gpui_kit::component::input::SelectToStartOfLine, Some("Input")),
+            KeyBinding::new("ctrl-f", gpui_kit::component::input::Search, Some("Input")),
+        ];
         bindings.extend(key_bindings());
         let keymap = Keymap::new(bindings);
         let input: Vec<Keystroke> = keys.split(' ').map(|key| Keystroke::parse(key).expect("a keystroke")).collect();
@@ -233,5 +241,19 @@ mod tests {
         assert_eq!(resolve("ctrl-k", &code), (vec!["rainy::AiEditSelection"], false));
         assert_eq!(resolve("ctrl-shift-v", &code), (vec![], false));
         assert_eq!(resolve("ctrl-shift-v", &["Root", "Input mode=textarea"]), (vec![], false));
+    }
+
+    #[test]
+    fn ctrl_f_opens_in_chat_search_without_stealing_editor_or_terminal() {
+        let editor = ["Root", "Workbench", "Input mode=editor"];
+        let composer = ["Root", "Workbench", "ChatPane", "Input mode=textarea"];
+        let chat_search = ["Root", "Workbench", "ChatPane", "Input"];
+        let chat_body = ["Root", "Workbench", "ChatPane"];
+        let terminal = ["Root", "Workbench", "Terminal"];
+        assert_eq!(resolve("ctrl-f", &editor).0.first(), Some(&"input::Search"));
+        assert_eq!(resolve("ctrl-f", &composer).0.first(), Some(&"rainy::FindInChat"));
+        assert_eq!(resolve("ctrl-f", &chat_search).0.first(), Some(&"rainy::FindInChat"));
+        assert_eq!(resolve("ctrl-f", &chat_body).0.first(), Some(&"rainy::FindInChat"));
+        assert_eq!(resolve("ctrl-f", &terminal), (vec![], false));
     }
 }

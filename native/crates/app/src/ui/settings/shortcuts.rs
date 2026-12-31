@@ -29,6 +29,7 @@ const GROUPS: [(Option<&str>, Shortcuts); 5] = [
     (Some("settings.groupChat"), &[
         (&[&["Ctrl", "N"], &["Ctrl", "Alt", "N"]], "settings.shortcutNewChat"),
         (&[&["Ctrl", "Alt", "K"]], "settings.shortcutSearchChats"),
+        (&[&["Ctrl", "F"]], "settings.shortcutFindInChat"),
         (&[&["Enter"]], "settings.shortcutSend"),
         (&[&["Shift", "Enter"]], "settings.shortcutNewline"),
         (&[&["Ctrl", "Enter"]], "settings.shortcutAlternate"),

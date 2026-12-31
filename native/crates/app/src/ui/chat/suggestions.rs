@@ -23,6 +23,97 @@ pub(super) enum Suggestion {
     Completion { kind: String, insert: String, label: String, detail: Option<String> },
 }
 
+/// Check whether chunked text contains any non-whitespace character without materializing a `String`.
+pub(super) fn has_non_whitespace<'a>(chunks: impl IntoIterator<Item = &'a str>) -> bool {
+    chunks.into_iter().any(|chunk| !chunk.trim().is_empty())
+}
+
+/// Zero-clone equivalent of `composer::find_trigger(&text[..caret])` over borrowed `Rope` chunks.
+/// Allocates only the matched command/reference query when a trigger is actually active.
+pub(super) fn find_trigger_in_chunks<'a>(chunks: impl IntoIterator<Item = &'a str>, caret: usize) -> Option<crate::ui::composer::Trigger> {
+    if caret == 0 {
+        return None;
+    }
+    let mut iter = chunks.into_iter().filter(|chunk| !chunk.is_empty());
+    let first = iter.next()?;
+    // Common case: single chunk covers `caret` -> slice `&str` directly with zero allocations.
+    if first.len() >= caret {
+        return first.is_char_boundary(caret).then(|| crate::ui::composer::find_trigger(&first[..caret])).flatten();
+    }
+
+    // Multi-chunk text (e.g. a large pasted prompt): scan chunks up to `caret` without cloning the whole document.
+    let mut slices: Vec<&'a str> = Vec::new();
+    let mut offset = 0usize;
+    let starts_with_slash = first.starts_with('/');
+    let mut all_cmd_chars = starts_with_slash;
+    let mut last_at: Option<(usize, bool)> = None;
+    let mut prev_char: Option<char> = None;
+
+    for chunk in std::iter::once(first).chain(iter) {
+        if offset >= caret {
+            break;
+        }
+        let take = (caret - offset).min(chunk.len());
+        if !chunk.is_char_boundary(take) {
+            return None;
+        }
+        let part = &chunk[..take];
+        if all_cmd_chars {
+            let check = if offset == 0 { part.strip_prefix('/').unwrap_or(part) } else { part };
+            if !check.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                all_cmd_chars = false;
+            }
+        }
+        for (rel, ch) in part.char_indices() {
+            if ch == '@' {
+                let preceded = prev_char.is_none_or(char::is_whitespace);
+                last_at = Some((offset + rel, preceded));
+            }
+            prev_char = Some(ch);
+        }
+        slices.push(part);
+        offset += take;
+    }
+
+    if offset < caret {
+        return None;
+    }
+    if starts_with_slash && all_cmd_chars {
+        let mut query = String::with_capacity(caret.saturating_sub(1));
+        for (i, part) in slices.iter().enumerate() {
+            query.push_str(if i == 0 { part.strip_prefix('/').unwrap_or(part) } else { part });
+        }
+        return Some(crate::ui::composer::Trigger::Command { query });
+    }
+    let (at, preceded) = last_at?;
+    if !preceded {
+        return None;
+    }
+    let rest_start = at + 1;
+    let mut rest = String::with_capacity(caret.saturating_sub(rest_start));
+    let mut pos = 0usize;
+    for part in slices {
+        let end = pos + part.len();
+        if end > rest_start {
+            let from = rest_start.saturating_sub(pos);
+            rest.push_str(&part[from..]);
+        }
+        pos = end;
+    }
+    let query = if let Some(inside) = rest.strip_prefix('"') {
+        if inside.contains('"') {
+            return None;
+        }
+        inside.to_owned()
+    } else {
+        if rest.chars().any(|c| c.is_whitespace() || c == '@' || c == '"') {
+            return None;
+        }
+        rest
+    };
+    Some(crate::ui::composer::Trigger::Reference { start: at, query })
+}
+
 /// Safely replace `text[start..caret]` with `@<insert>` (plus optional trailing space) and return `(next, line, character)`.
 /// Returns `None` if `start`/`caret` are out of bounds, inverted, or not on UTF-8 character boundaries.
 pub(super) fn apply_reference_completion(text: &str, start: usize, caret: usize, insert: &str, continues: bool) -> Option<(String, u32, u32)> {
@@ -56,12 +147,12 @@ impl ChatPane {
     /// Work out what the text before the caret asks to complete, and fetch suggestions for it.
     pub(super) fn update_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.composer.read(cx);
-        let text = state.value().to_string();
-        let has_text = !text.trim().is_empty();
+        let rope = state.text();
+        let has_text = has_non_whitespace(rope.chunks());
         let readiness_changed = self.composer_has_text != has_text;
         self.composer_has_text = has_text;
-        let caret = state.cursor().min(text.len());
-        let trigger = text.is_char_boundary(caret).then(|| crate::ui::composer::find_trigger(&text[..caret])).flatten()
+        let caret = state.cursor().min(rope.len());
+        let trigger = find_trigger_in_chunks(rope.chunks(), caret)
             .filter(|trigger| !self.collab_visible || matches!(trigger, crate::ui::composer::Trigger::Reference { .. }));
         if trigger == self.trigger {
             if readiness_changed {
@@ -198,7 +289,7 @@ impl ChatPane {
             Suggestion::Completion { kind, insert, .. } => {
                 let Some(crate::ui::composer::Trigger::Reference { start, .. }) = self.trigger.clone() else { return };
                 let state = self.composer.read(cx);
-                let text = state.value().to_string();
+                let text = state.value();
                 let caret = state.cursor().min(text.len());
                 // A folder keeps the list open for its contents.
                 let continues = kind == "directory";
@@ -393,4 +484,58 @@ pub(super) fn antigravity_fallback(locale: Locale) -> Vec<rainy_protocol::Extern
         .into_iter()
         .map(|(name, key)| rainy_protocol::ExternalCommand { name: name.into(), description: Some(i18n::text(locale, key).to_owned()), hint: Some(i18n::text(locale, "chat.commandAgyHint").to_owned()) })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+
+    use super::*;
+    use crate::ui::composer::{Trigger, find_trigger};
+
+    #[test]
+    fn chunked_trigger_matches_contiguous_trigger_across_splits_and_utf8() {
+        let cases = [
+            "",
+            "   \n\t ",
+            "/compact",
+            "/swarm goal",
+            "hello @src/main.rs",
+            "中文 @\"path with space/文件.rs",
+            "email@example.com @real",
+            "prefix @a@b",
+            "plain text without trigger",
+        ];
+        for text in cases {
+            assert_eq!(has_non_whitespace([text]), !text.trim().is_empty());
+            for caret in 0..=text.len() {
+                let expected = text.is_char_boundary(caret).then(|| find_trigger(&text[..caret])).flatten();
+                assert_eq!(find_trigger_in_chunks([text], caret), expected, "single chunk text={text:?} caret={caret}");
+                // Split across every valid UTF-8 boundary to stress multi-chunk scanning.
+                for split in 1..text.len() {
+                    if text.is_char_boundary(split) {
+                        let chunks = [&text[..split], &text[split..]];
+                        assert_eq!(has_non_whitespace(chunks), !text.trim().is_empty());
+                        assert_eq!(
+                            find_trigger_in_chunks(chunks, caret),
+                            expected,
+                            "split={split} text={text:?} caret={caret}"
+                        );
+                    }
+                }
+            }
+        }
+        // Multi-chunk reference with a huge prefix only materializes the small trailing query.
+        let big = "a".repeat(20_000);
+        assert_eq!(
+            find_trigger_in_chunks([big.as_str(), " ", "@docs/arch"], big.len() + 1 + 10),
+            Some(Trigger::Reference { start: big.len() + 1, query: "docs/arch".into() })
+        );
+        // Leading/interleaved empty chunks match contiguous `find_trigger`.
+        assert_eq!(find_trigger_in_chunks(["", "/compact"], 8), Some(Trigger::Command { query: "compact".into() }));
+        assert_eq!(
+            find_trigger_in_chunks(["", "hello ", "", "@src/main.rs"], 18),
+            Some(Trigger::Reference { start: 6, query: "src/main.rs".into() })
+        );
+    }
 }

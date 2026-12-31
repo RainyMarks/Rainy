@@ -135,6 +135,8 @@ export interface ExternalAgentConfig {
   label?: string | null | undefined
   defaultModel?: string | null | undefined
   defaultThinking?: string | null | undefined
+  /** Whether the user explicitly authorized this agent in Rainy (required for Antigravity). */
+  authorized?: boolean | null | undefined
 }
 
 /** Detection and configuration snapshot of one external agent (`external.status` / `external.probe`). */
@@ -157,6 +159,12 @@ export interface ExternalAgentStatus {
   commands?: ExternalCommand[] | undefined
   /** The account's usage limits as the agent last reported them (`external.quota`). */
   quota?: ExternalQuota | null | undefined
+  /** Whether this agent requires explicit user authorization before Rainy contacts it. */
+  authRequired?: boolean | undefined
+  /** Whether the user has explicitly authorized this agent in Rainy. */
+  authorized?: boolean | undefined
+  /** Whether an explicit authorization flow is currently in progress. */
+  authorizing?: boolean | undefined
 }
 
 /** An external agent account's usage limits: Codex's five-hour and weekly windows, Antigravity's per model group. */
@@ -522,6 +530,8 @@ export interface HostMethods {
   'external.probe': [{ kind?: string | undefined; binary?: string | undefined; args?: string[] | undefined; cwd?: string | undefined }, ExternalStatusResponse]
   /** Update or remove one external CLI agent entry in `settings.json`. */
   'external.configure': [{ config: ExternalAgentConfig; remove?: boolean | undefined }, ExternalStatusResponse]
+  /** Explicitly start or revoke user authorization for an interactive external CLI agent (e.g. Antigravity). */
+  'external.authorize': [{ kind: string; cwd?: string | undefined; revoke?: boolean | undefined }, ExternalStatusResponse]
   /** Lightweight CPU, memory, cgroup, GPU and disk metrics snapshot. */
   'host.metrics': [{ watchPaths?: string[] | undefined; includeGpuProcesses?: boolean | undefined }, HostMetrics]
   /** TCP ports currently listening on the Host for one-click SSH forwarding. */

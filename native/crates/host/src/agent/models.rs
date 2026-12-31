@@ -31,6 +31,7 @@ fn preset(provider: &str, base_url: &str, model: &str, context_window: u64, max_
 }
 
 /// Official DeepSeek API with Rainy's context default; it takes images, which Settings can turn off.
+/// Its 393,216 output cap is preserved on requests while `resolve_budget` caps the input reservation at 32,768.
 pub fn deepseek_flash() -> ModelSetup {
     ModelSetup {
         images: Some(true),
@@ -636,5 +637,14 @@ mod tests {
         let old: ModelSetup = serde_json::from_value(json!({ "provider": "p", "baseURL": "https://h", "model": "m", "contextWindow": 1000, "local": false })).unwrap();
         assert_eq!(old.images, None);
         assert!(serde_json::to_value(&old).unwrap().get("images").is_none());
+    }
+
+    #[test]
+    fn deepseek_flash_preset_keeps_full_output_cap_and_700k_compaction_line() {
+        let setup = deepseek_flash();
+        let budget = resolve_budget(setup.context_window, setup.max_tokens).unwrap();
+        assert_eq!(budget.output_tokens, 393_216);
+        assert_eq!(budget.compact_at, 700_000);
+        assert!(budget.input_limit > 850_000);
     }
 }

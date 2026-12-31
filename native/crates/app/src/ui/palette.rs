@@ -16,8 +16,8 @@ use crate::store::Store;
 use crate::store::ide::Ide;
 use crate::ui::agent::{AgentMode, IdeMode, Mode, ToggleSidebar};
 use crate::ui::ide::{
-    AttachFolder, CheckUpdates, CompareWithSaved, ExportHtml, ExportPdf, FindReferences, FocusEditor, FormatDocument, GitRefresh, GoToLine, MarkdownFocus,
-    MarkdownSource, MarkdownTypewriter, RenameSymbol, SaveAll, SearchHistory, SendSelection, ShowOutline, ShowProblems, ToggleAgent, ToggleFiles,
+    AttachFolder, CheckUpdates, CompareWithSaved, ExportHtml, ExportPdf, FindInChat, FindReferences, FocusEditor, FormatDocument, GitRefresh, GoToLine, MarkdownFocus,
+    MarkdownSource, MarkdownTypewriter, RenameSymbol, SaveAll, SearchHistory, SendSelection, ShowOutline, ShowProblems, ToggleAgent, ToggleChatOutline, ToggleFiles,
 };
 use crate::ui::settings::Section;
 use crate::ui::ide::{
@@ -145,6 +145,7 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
     let any_dirty = ide.files.values().any(|file| file.dirty);
     let php = ide.run_target(ide.active.as_deref()).is_some_and(|(configuration, _)| configuration["language"] == "php");
     let prefs_now = Store::global(cx).read(cx).prefs.clone();
+    let has_chat = Store::global(cx).read(cx).selected.as_ref().is_some_and(|id| rainy_protocol::team_key(id).is_none());
     let locale = if crate::ui::locale(cx) == crate::i18n::Locale::Zh { "en" } else { "zh" };
     let mode = cx.try_global::<crate::ui::workbench::WorkbenchHandle>().and_then(|handle| handle.0.upgrade()).map(|workbench| workbench.read(cx).mode());
     let agent = mode == Some(Mode::Agent);
@@ -195,6 +196,8 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         entry("catRun", tr(cx, "ide.ideRunProfiles"), "", workspace, action(RunProfiles)),
         entry("catAi", tr(cx, "app.cmdNewChat"), "Ctrl+N", true, action(NewChat)),
         entry("catAi", tr(cx, "app.cmdHistory"), "Ctrl+Alt+K", true, action(SearchHistory)),
+        entry("catAi", tr(cx, "app.cmdFindInChat"), "Ctrl+F", has_chat, action(FindInChat)),
+        entry("catAi", tr(cx, "app.cmdChatOutline"), "", has_chat, action(ToggleChatOutline)),
         entry("catAi", tr(cx, "app.cmdAiEdit"), "Ctrl+K", code, action(AiEditSelection)),
         entry("catAi", tr(cx, "ide.ideSendSelection"), "", selection, action(SendSelection)),
         entry("catAi", tr(cx, "app.cmdToggleSuggest"), "", true, prefs(json!({ "inlineCompletion": !prefs_now.inline_completion }))),

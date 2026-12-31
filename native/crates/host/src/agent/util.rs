@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -126,6 +126,7 @@ pub struct JsonlTail {
 }
 
 /// Result of advancing a [`JsonlTail`].
+#[cfg(test)]
 pub struct TailUpdate {
     /// True when the file was rewritten or truncated and caller state must be reset before ingesting `added`.
     pub reset: bool,
@@ -135,8 +136,30 @@ pub struct TailUpdate {
     pub offset: u64,
 }
 
+/// Event emitted while streaming a [`JsonlTail`].
+pub enum TailEvent<'a> {
+    /// File was truncated, replaced, or rewritten in place; caller must clear state before ingesting following lines.
+    Reset,
+    /// One complete `\n`-terminated line (without trailing `\r`/`\n`) starting at byte `offset`.
+    Line { offset: u64, text: &'a str },
+}
+
+/// Result of streaming new complete lines from a [`JsonlTail`].
+pub struct TailScan {
+    /// True when the file was rewritten or truncated (`TailEvent::Reset` was emitted before streaming from byte 0).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub reset: bool,
+    /// New byte offset after the last complete line.
+    pub offset: u64,
+}
+
 impl JsonlTail {
-    pub fn update(&mut self, path: &Path) -> std::io::Result<TailUpdate> {
+    /// Stream complete `\n`-terminated lines added since the last offset using a bounded [`BufReader`],
+    /// avoiding full-file `Vec<u8>` + `String` double-buffering on large chat files.
+    pub fn scan<F>(&mut self, path: &Path, mut on_event: F) -> std::io::Result<TailScan>
+    where
+        F: FnMut(TailEvent<'_>),
+    {
         let mut file = std::fs::File::open(path)?;
         let metadata = file.metadata()?;
         let length = metadata.len();
@@ -146,7 +169,7 @@ impl JsonlTail {
 
         // Fast path: exact same length, timestamps and file identity.
         if self.read > 0 && length == self.read && modified == self.modified && created == self.created && id == self.file_id {
-            return Ok(TailUpdate { reset: false, added: String::new(), offset: self.read });
+            return Ok(TailScan { reset: false, offset: self.read });
         }
 
         let mut head = vec![0u8; length.min(64) as usize];
@@ -178,31 +201,69 @@ impl JsonlTail {
         self.modified = modified;
         self.file_id = id;
 
+        if reset {
+            on_event(TailEvent::Reset);
+        }
         if length == self.read {
-            return Ok(TailUpdate { reset, added: String::new(), offset: self.read });
+            return Ok(TailScan { reset, offset: self.read });
         }
 
         file.seek(SeekFrom::Start(self.read))?;
-        let mut added = Vec::new();
-        (&mut file).take(length - self.read).read_to_end(&mut added)?;
-        // A partial line still being written is deferred until its trailing `\n` lands.
-        let Some(end) = added.iter().rposition(|byte| *byte == b'\n') else {
-            return Ok(TailUpdate { reset, added: String::new(), offset: self.read });
-        };
-        let consumed = end + 1;
-        let new_offset = self.read + consumed as u64;
-        if consumed >= 64 {
-            self.tail_guard = added[consumed - 64..consumed].to_vec();
-        } else {
-            let start = new_offset.saturating_sub(64);
-            let mut guard = vec![0u8; (new_offset - start) as usize];
-            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut guard).is_ok() {
-                self.tail_guard = guard;
+        let mut reader = BufReader::with_capacity(64 * 1024, (&mut file).take(length - self.read));
+        let mut line_buf = Vec::new();
+        let mut tail_buf = self.tail_guard.clone();
+        let mut new_offset = self.read;
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
             }
+            // A partial line still being written is deferred until its trailing `\n` lands.
+            if line_buf.last() != Some(&b'\n') {
+                break;
+            }
+            if line_buf.len() >= 64 {
+                tail_buf.clear();
+                tail_buf.extend_from_slice(&line_buf[line_buf.len() - 64..]);
+            } else {
+                tail_buf.extend_from_slice(&line_buf);
+                if tail_buf.len() > 64 {
+                    let excess = tail_buf.len() - 64;
+                    tail_buf.drain(..excess);
+                }
+            }
+            let line_offset = new_offset;
+            new_offset += n as u64;
+            let trimmed_end = if line_buf.len() >= 2 && line_buf[line_buf.len() - 2] == b'\r' {
+                line_buf.len() - 2
+            } else {
+                line_buf.len() - 1
+            };
+            let text = String::from_utf8_lossy(&line_buf[..trimmed_end]);
+            on_event(TailEvent::Line { offset: line_offset, text: &text });
         }
-        self.read = new_offset;
-        let text = String::from_utf8_lossy(&added[..end]).into_owned();
-        Ok(TailUpdate { reset, added: text, offset: self.read })
+        if new_offset > self.read {
+            self.tail_guard = tail_buf;
+            self.read = new_offset;
+        }
+        Ok(TailScan { reset, offset: self.read })
+    }
+
+    #[cfg(test)]
+    pub fn update(&mut self, path: &Path) -> std::io::Result<TailUpdate> {
+        let mut added = String::new();
+        let mut first = true;
+        let scan = self.scan(path, |event| {
+            if let TailEvent::Line { text, .. } = event {
+                if !first {
+                    added.push('\n');
+                }
+                first = false;
+                added.push_str(text);
+            }
+        })?;
+        Ok(TailUpdate { reset: scan.reset, added, offset: scan.offset })
     }
 }
 
@@ -245,6 +306,39 @@ mod tests {
         let third = tail.update(&file).unwrap();
         assert!(third.reset);
         assert!(third.added.contains("{\"a\":9}") && third.added.contains("{\"c\":3}"));
+    }
+
+    #[test]
+    fn jsonl_tail_scan_streams_offsets_and_defers_partial_trailing_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stream.jsonl");
+        std::fs::write(&file, "line-one\nline-two\npartial").unwrap();
+        let mut tail = JsonlTail::default();
+        let mut seen = Vec::new();
+        let scan = tail
+            .scan(&file, |event| match event {
+                TailEvent::Reset => seen.clear(),
+                TailEvent::Line { offset, text } => seen.push((offset, text.to_owned())),
+            })
+            .unwrap();
+        assert!(!scan.reset);
+        assert_eq!(seen, vec![(0, "line-one".into()), (9, "line-two".into())]);
+        assert_eq!(scan.offset, 18);
+
+        // Finishing the partial line yields only that line at byte offset 18.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut f, b"-done\n").unwrap();
+        drop(f);
+        let mut more = Vec::new();
+        let scan2 = tail
+            .scan(&file, |event| match event {
+                TailEvent::Reset => more.clear(),
+                TailEvent::Line { offset, text } => more.push((offset, text.to_owned())),
+            })
+            .unwrap();
+        assert!(!scan2.reset);
+        assert_eq!(more, vec![(18, "partial-done".into())]);
+        assert_eq!(scan2.offset, 31);
     }
 
     #[test]

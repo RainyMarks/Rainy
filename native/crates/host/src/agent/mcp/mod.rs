@@ -17,11 +17,18 @@ use super::llm::ToolSpec;
 use super::tools::{Tool, ToolOutput, Updates};
 use crate::locale::l;
 use crate::network::Network;
-use crate::settings::McpServerConfig;
+use crate::settings::{DEFAULT_MCP_CALL_TIMEOUT_SEC, MAX_MCP_CALL_TIMEOUT_SEC, MIN_MCP_CALL_TIMEOUT_SEC, McpServerConfig};
 
-/// Per-call timeout; a tool that reports progress keeps running past it, up to the total.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Fallback total timeout for a single MCP call that keeps reporting progress.
 const CALL_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn call_timeout_for(config: &McpServerConfig) -> Duration {
+    let secs = config
+        .call_timeout_sec
+        .map(|secs| secs.clamp(MIN_MCP_CALL_TIMEOUT_SEC, MAX_MCP_CALL_TIMEOUT_SEC))
+        .unwrap_or(DEFAULT_MCP_CALL_TIMEOUT_SEC);
+    Duration::from_secs(secs)
+}
 /// Wait for an HTTP server to connect and list its tools, both transports together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// A local server started through uvx or npx can spend its first start downloading packages and an interpreter.
@@ -257,6 +264,7 @@ impl McpManager {
             let held = connection.lock().unwrap();
             let Some(client) = held.client.clone().filter(|_| held.state == "ready") else { continue };
             let server = held.config.name.clone();
+            let call_timeout = call_timeout_for(&held.config);
             for tool in &held.tools {
                 let name = tool_name(&server, &tool.name);
                 if !held.config.allows(&tool.name, &name) || !seen.insert(name.clone()) {
@@ -267,6 +275,8 @@ impl McpManager {
                     client: client.clone(),
                     server: server.clone(),
                     tool: tool.name.clone(),
+                    read_only: tool.read_only,
+                    call_timeout,
                     spec: ToolSpec { name, description, parameters: tool.input_schema.clone(), freeform: None },
                     limiter: limiter.clone(),
                 }));
@@ -571,6 +581,8 @@ struct McpTool {
     client: Arc<Client>,
     server: String,
     tool: String,
+    read_only: bool,
+    call_timeout: Duration,
     spec: ToolSpec,
     limiter: Option<OutputLimiter>,
 }
@@ -580,11 +592,16 @@ impl Tool for McpTool {
         &self.spec
     }
 
+    fn sequential(&self) -> bool {
+        !self.read_only
+    }
+
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
         Box::pin(async move {
+            let total = CALL_TOTAL_TIMEOUT.max(self.call_timeout);
             let result = self
                 .client
-                .request("tools/call", json!({ "name": self.tool, "arguments": args }), CALL_TIMEOUT, CALL_TOTAL_TIMEOUT, &cancel)
+                .request("tools/call", json!({ "name": self.tool, "arguments": args }), self.call_timeout, total, &cancel)
                 .await
                 .map_err(|failure| match failure {
                     Failure::Cancelled => "tool call aborted".to_owned(),
@@ -645,5 +662,32 @@ mod tests {
         assert_eq!(stdio_backoff_delay(1), Duration::from_secs(4));
         assert_eq!(stdio_backoff_delay(2), Duration::from_secs(8));
         assert_eq!(stdio_backoff_delay(4), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn resolves_per_server_call_timeout_and_parses_read_only_hint() {
+        let base = McpServerConfig {
+            name: "s".into(),
+            enabled: true,
+            transport: "stdio".into(),
+            command: Some("cmd".into()),
+            args: None,
+            env: None,
+            url: None,
+            headers: None,
+            tools: Vec::new(),
+            disabled_tools: Vec::new(),
+            call_timeout_sec: None,
+        };
+        assert_eq!(call_timeout_for(&base), Duration::from_secs(DEFAULT_MCP_CALL_TIMEOUT_SEC));
+        assert_eq!(call_timeout_for(&McpServerConfig { call_timeout_sec: Some(300), ..base.clone() }), Duration::from_secs(300));
+        assert_eq!(call_timeout_for(&McpServerConfig { call_timeout_sec: Some(1), ..base.clone() }), Duration::from_secs(MIN_MCP_CALL_TIMEOUT_SEC));
+        assert_eq!(call_timeout_for(&McpServerConfig { call_timeout_sec: Some(9999), ..base }), Duration::from_secs(MAX_MCP_CALL_TIMEOUT_SEC));
+        let parsed = parse_tools(&[
+            json!({ "name": "ro", "annotations": { "readOnlyHint": true } }),
+            json!({ "name": "rw", "annotations": { "readOnlyHint": false } }),
+        ]);
+        assert!(parsed[0].read_only);
+        assert!(!parsed[1].read_only);
     }
 }

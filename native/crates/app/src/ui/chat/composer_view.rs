@@ -13,7 +13,7 @@ use gpui_kit::*;
 use rainy_protocol::{ContextBreakdown, RpcError};
 use serde_json::json;
 
-use super::ChatPane;
+use super::{BreakdownKey, ChatPane};
 use super::drafts::report_failure;
 use super::model_card::{model_control, model_state};
 use crate::i18n::{self, Locale};
@@ -57,6 +57,7 @@ impl ChatPane {
             .filter(|title| !title.is_empty())
             .map(SharedString::from)
             .unwrap_or_else(|| tr(cx, "chat.newChat"));
+        let has_chat = self.chat.is_some();
         let border = cx.theme().border;
         h_flex()
             .h(px(40.))
@@ -67,6 +68,24 @@ impl ChatPane {
             .border_b_1()
             .border_color(border)
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().font_semibold().text_sm().child(title))
+            .when(has_chat, |this| {
+                this.child(
+                    Button::new("chat-header-search")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Search)
+                        .tooltip_with_action(tr(cx, "chat.searchInChat"), &crate::ui::ide::FindInChat, None)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+                )
+                .child(
+                    Button::new("chat-header-outline")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(gpui_kit::assets::IconName::ListTree))
+                        .tooltip(tr(cx, "chat.outline"))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_outline(window, cx))),
+                )
+            })
             .child(
                 Button::new("new-chat")
                     .ghost()
@@ -82,8 +101,10 @@ impl ChatPane {
     /// The model and reasoning control under the composer ([`model_control`]).
     fn model_picker(&self, _locale: Locale, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // A chat with Codex or Antigravity shows how much of the account is left: showing it reads that again
-        // (the Host keeps a reading under a minute old), so the button can warn before a turn fails.
-        if let Some(backend) = model_state(&self.store, self.chat.as_ref(), cx).and_then(|state| state.external) {
+        // (the Host keeps a reading under a minute old) only once the agent is authorized, so startup never triggers login.
+        if let Some(backend) = model_state(&self.store, self.chat.as_ref(), cx).and_then(|state| state.external)
+            && crate::ui::quota::can_refresh(self.store.read(cx), &backend.kind)
+        {
             let key = format!("{}:{}", self.session_id(cx).unwrap_or_default(), backend.kind);
             if self.quota_asked.borrow().as_deref() != Some(key.as_str()) {
                 *self.quota_asked.borrow_mut() = Some(key);
@@ -331,26 +352,26 @@ impl ChatPane {
             .children(inside)
     }
 
-    /// Fetch the context breakdown for `(session_id, revision)` if not already cached or in flight.
-    fn request_breakdown(&mut self, session_id: String, revision: u64, cx: &mut Context<Self>) {
-        if self.breakdown.as_ref().is_some_and(|(id, rev, _)| *id == session_id && *rev == revision)
-            || self.breakdown_loading.as_ref().is_some_and(|(id, rev)| *id == session_id && *rev == revision)
+    /// Fetch the context breakdown for `key` (`(session_id, entry_count, context_tokens)`) if not already cached or in flight.
+    fn request_breakdown(&mut self, key: BreakdownKey, cx: &mut Context<Self>) {
+        if self.breakdown.as_ref().is_some_and(|(cached, _)| *cached == key)
+            || self.breakdown_loading.as_ref().is_some_and(|loading| *loading == key)
         {
             return;
         }
-        self.breakdown_loading = Some((session_id.clone(), revision));
-        let call = self.store.read(cx).call("session.contextBreakdown", json!({ "sessionId": session_id }));
+        self.breakdown_loading = Some(key.clone());
+        let call = self.store.read(cx).call("session.contextBreakdown", json!({ "sessionId": key.session_id }));
         let locale = self.store.read(cx).locale();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = call.await.and_then(|value| {
                 serde_json::from_value::<ContextBreakdown>(value).map_err(|error| RpcError { code: "invalid".into(), message: error.to_string(), data: None })
             });
             let _ = this.update(cx, |this, cx| {
-                if this.breakdown_loading.as_ref().is_some_and(|(id, rev)| *id == session_id && *rev == revision) {
+                if this.breakdown_loading.as_ref().is_some_and(|loading| *loading == key) {
                     this.breakdown_loading = None;
                 }
                 let mapped = result.map_err(|error| SharedString::from(i18n::error_text(locale, &error)));
-                this.breakdown = Some((session_id, revision, mapped));
+                this.breakdown = Some((key, mapped));
                 cx.notify();
             });
         })
@@ -371,7 +392,9 @@ impl ChatPane {
                 self.chat.as_ref().and_then(|chat| {
                     let model = chat.read(cx);
                     let view = model.view.as_ref()?;
-                    Some((model.id.clone(), view.revision, view.snapshot.context.clone()?))
+                    let context = view.snapshot.context.clone()?;
+                    let key = BreakdownKey::of(model.id.clone(), view.snapshot.entries.len(), context.tokens);
+                    Some((key, context))
                 })
             })
             .flatten();
@@ -380,7 +403,7 @@ impl ChatPane {
         // On the left, as in the Codex app: where the chat runs.
         let where_picker = self.where_picker(locale, cx);
         let pane_entity = cx.entity();
-        let ring = chat_meta.map(|(session_id, revision, context)| {
+        let ring = chat_meta.map(|(key, context)| {
             let fraction = if context.input_limit > 0.0 { (context.tokens / context.input_limit) as f32 } else { 0. };
             let tip = trf(cx, "agent.contextUsage", &[
                 ("percent", &(fraction * 100.).round()),
@@ -415,12 +438,12 @@ impl ChatPane {
                     crate::web::mark_popover_open(cx);
                     let open_token = window.use_state(cx, |_, _| ()).entity_id();
                     let pane_req = pane_for_content.clone();
-                    let sid = session_id.clone();
+                    let req_key = key.clone();
                     cx.defer(move |cx| {
-                        pane_req.update(cx, |pane, cx| pane.request_breakdown(sid, revision, cx));
+                        pane_req.update(cx, |pane, cx| pane.request_breakdown(req_key, cx));
                     });
                     let snapshot = pane_for_content.read(cx).breakdown.clone();
-                    render_context_breakdown_card(&session_id, revision, snapshot.as_ref(), locale, open_token, cx)
+                    render_context_breakdown_card(&key, snapshot.as_ref(), locale, open_token, cx)
                 })
         });
         bar.children(where_picker)
@@ -433,9 +456,8 @@ impl ChatPane {
 
 /// Lightweight stacked bar + legend card rendered when clicking `usage_ring`.
 fn render_context_breakdown_card(
-    session_id: &str,
-    revision: u64,
-    cached: Option<&(String, u64, Result<ContextBreakdown, SharedString>)>,
+    key: &BreakdownKey,
+    cached: Option<&(BreakdownKey, Result<ContextBreakdown, SharedString>)>,
     locale: Locale,
     open_token: EntityId,
     cx: &App,
@@ -444,8 +466,8 @@ fn render_context_breakdown_card(
         let theme = cx.theme();
         (theme.muted_foreground, theme.danger, theme.muted, theme.border, theme.mono_font_family.clone())
     };
-    let fresh = cached.filter(|(id, rev, _)| id == session_id && *rev == revision);
-    let Some((_, _, result)) = fresh.or_else(|| cached.filter(|(id, _, _)| id == session_id)) else {
+    let fresh = cached.filter(|(k, _)| k == key);
+    let Some((_, result)) = fresh.or_else(|| cached.filter(|(k, _)| k.session_id == key.session_id)) else {
         return h_flex()
             .gap_2()
             .items_center()

@@ -16,7 +16,7 @@ use crate::store::ide::Ide;
 use crate::ui::motion::OnBounds as _;
 use crate::ui::{tr, trf};
 
-use super::builder::{ResultPreview, prepare_preview};
+use super::builder::{PreviewCache, PreviewKey, compute_preview, extract_preview_job, fast_precomputed_preview};
 use super::model::{Exit, LineKind, Refusal, SubagentView, Toggle, ToolRow, ToolState, TurnStyle, live_click};
 use super::{animated_chevron, apply_reveal, limited_spinner, readable, reveal_progress};
 
@@ -41,11 +41,14 @@ fn state_mark(call_id: &SharedString, state: ToolState, cx: &App) -> Option<AnyE
     match state {
         ToolState::Running => Some(limited_spinner(ElementId::Name(format!("tool-spin-{call_id}").into()), theme.muted_foreground, cx)),
         ToolState::Waiting => {
-            let dot = div().size(px(6.)).flex_shrink_0().rounded_full().bg(theme.warning);
+            let color = theme.warning;
+            let dot = div().size(px(6.)).flex_shrink_0().rounded_full().bg(color);
             if cx.reduce_motion() {
                 Some(dot.into_any_element())
             } else {
-                Some(crate::ui::motion::pulse(ElementId::Name(format!("tool-wait-{call_id}").into()), dot))
+                Some(crate::ui::motion::pulse_with(ElementId::Name(format!("tool-wait-{call_id}").into()), move |_, _| {
+                    div().size(px(6.)).flex_shrink_0().rounded_full().bg(color).into_any_element()
+                }))
             }
         }
         ToolState::Failed => Some(div().size(px(6.)).flex_shrink_0().rounded_full().bg(theme.danger).into_any_element()),
@@ -234,19 +237,47 @@ pub(super) fn render_tool(
     let title = tool.command.clone().filter(|command| !command.is_empty() && tool.title == *command).unwrap_or(tool.title.clone());
     let result = tool.result.as_deref();
     let refused = result.and_then(|result| result.refused);
-    // The list also lays out overdraw rows, and a single turn may span multiple screens.
-    // Keep a preview only while GPUI retains this card, dropping the body on collapse.
-    let cache = tool.result.as_ref().and_then(|result| {
-        if !result.has_diff && !(open && (result.has_images || result.text.is_none())) {
-            return None;
+    // Precomputed Host counts render immediately without any cache/background work when collapsed.
+    // Legacy diffs, expanded diffs, base64 images, and large outputs use the bounded global LRU `PreviewCache`
+    // and compute heavy work off the UI thread via `cx.background_spawn`.
+    let needs_diff_body = open && result.is_some_and(|r| r.has_diff);
+    let needs_legacy_counts = !open && result.is_some_and(|r| r.has_diff && r.precomputed_counts.is_none());
+    let needs_images = open && result.is_some_and(|r| r.has_images);
+    let needs_output = open && result.is_some_and(|r| r.text.is_none() && !r.has_precomputed_diff && r.plan.is_none() && r.refused.is_none());
+    let needs_preview = needs_diff_body || needs_legacy_counts || needs_images || needs_output;
+
+    let mut preview = None;
+    let mut pending = None;
+    if needs_preview
+        && let (Some(result_arc), Some(session)) = (tool.result.as_ref(), style.session.as_ref())
+    {
+        let cache_key = PreviewKey::new(session.clone(), result_arc.entry.clone(), open, locale);
+        preview = cx.default_global::<PreviewCache>().get(&cache_key);
+        // Fast path: expanded precomputed `previewLines` without images/large-text clip parses in microseconds
+        // with zero Myers diffing and zero blank-frame flash.
+        if preview.is_none() && needs_diff_body && result_arc.has_precomputed_diff && !needs_images && !needs_output {
+            let parsed = {
+                let store = Store::global(cx);
+                store
+                    .read(cx)
+                    .chats
+                    .get(session.as_ref())
+                    .and_then(|chat| chat.read(cx).view.as_ref())
+                    .and_then(|view| fast_precomputed_preview(view, result_arc, locale))
+            };
+            if let Some(fast) = parsed {
+                let rc = Rc::new(fast);
+                cx.default_global::<PreviewCache>().insert(cache_key.clone(), Rc::clone(&rc));
+                preview = Some(rc);
+            }
         }
-        let session = style.session.clone()?;
-        let id = ElementId::Name(format!("tool-preview-{session}-{}-{open}-{locale:?}", result.entry).into());
-        let state = window.use_keyed_state(id, cx, |_, _| None::<Rc<ResultPreview>>);
-        Some((state, session, result.clone()))
-    });
-    let preview = cache.as_ref().and_then(|(state, _, _)| state.read(cx).clone());
-    let pending = cache.filter(|_| preview.is_none());
+        if preview.is_none() {
+            let wake_id = ElementId::Name(format!("tool-preview-wake-{session}-{}-{open}-{locale:?}", result_arc.entry).into());
+            let wake = window.use_keyed_state(wake_id, cx, |_, _| 0u64);
+            pending = Some((wake, cache_key, result_arc.clone()));
+        }
+    }
+    let counts = result.and_then(|r| r.precomputed_counts).or_else(|| preview.as_ref().and_then(|p| p.counts));
     let output = tool.clipped_output.as_ref().or_else(|| preview.as_ref()?.output.as_ref());
     let exit = result.and_then(|result| result.exit.as_ref()).map(|exit| exit_label(exit, locale));
     let badge = |text: SharedString, color: Hsla| div().flex_shrink_0().text_xs().text_color(color).child(text);
@@ -347,6 +378,8 @@ pub(super) fn render_tool(
             })));
             if diff.hidden > 0 {
                 body = body.child(div().text_color(muted).child(trf(cx, "chat.linesHidden", &[("count", &diff.hidden)])));
+            } else if diff.truncated {
+                body = body.child(div().text_color(muted).child(tr(cx, "chat.diffTruncated")));
             }
         } else {
             let (output, hidden) = match output {
@@ -376,23 +409,47 @@ pub(super) fn render_tool(
     v_flex()
         .w_full()
         .gap_1()
-        .when_some(pending, |this, (state, session, result)| {
+        .when_some(pending, |this, (wake, cache_key, result)| {
             this.relative().on_bounds(move |bounds, window, cx| {
                 if !window.is_visible() || !window.content_mask().bounds.intersects(&bounds) {
                     return;
                 }
+                let wake = wake.clone();
+                let cache_key = cache_key.clone();
+                let result = result.clone();
                 cx.defer(move |cx| {
-                    if state.read(cx).is_some() {
+                    {
+                        let cache = cx.default_global::<PreviewCache>();
+                        if cache.contains(&cache_key) || !cache.begin_flight(&cache_key) {
+                            return;
+                        }
+                    }
+                    let job = {
+                        let store = Store::global(cx);
+                        store
+                            .read(cx)
+                            .chats
+                            .get(cache_key.session.as_ref())
+                            .and_then(|chat| chat.read(cx).view.as_ref())
+                            .and_then(|view| extract_preview_job(view, &result, open, locale))
+                    };
+                    let Some(job) = job else {
+                        cx.default_global::<PreviewCache>().end_flight(&cache_key);
                         return;
-                    }
-                    let store = Store::global(cx);
-                    let Some(view) = store.read(cx).chats.get(session.as_ref()).and_then(|chat| chat.read(cx).view.as_ref()) else { return };
-                    if let Some(preview) = prepare_preview(view, row, &result, open, locale) {
-                        state.update(cx, |state, cx| {
-                            *state = Some(Rc::new(preview));
-                            cx.notify();
+                    };
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let computed = cx.background_spawn(async move { compute_preview(job) }).await;
+                        cx.update(|cx| {
+                            let cache = cx.default_global::<PreviewCache>();
+                            cache.end_flight(&cache_key);
+                            cache.insert(cache_key, Rc::new(computed));
+                            wake.update(cx, |rev, cx| {
+                                *rev = rev.wrapping_add(1);
+                                cx.notify();
+                            });
                         });
-                    }
+                    })
+                    .detach();
                 });
             })
         })
@@ -426,7 +483,7 @@ pub(super) fn render_tool(
                 .when(tool.state == ToolState::Waiting, |this| this.child(badge(tr(cx, "chat.approvalWaiting"), crate::theme::warning_text(cx))))
                 .when(refused.is_some(), |this| this.child(badge(tr(cx, "chat.toolDenied"), muted)))
                 .when(tool.reverted, |this| this.child(badge(tr(cx, "chat.undone"), muted)))
-                .when_some(preview.as_ref().and_then(|preview| preview.counts), |this, (added, removed)| {
+                .when_some(counts, |this, (added, removed)| {
                     this.child(
                         h_flex()
                             .flex_shrink_0()

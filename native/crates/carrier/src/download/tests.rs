@@ -109,6 +109,104 @@ fn refuses_hard_linked_files() {
     assert!(matches!(check_path(&file.join("below")), Err(DownloadError::Link(_))));
 }
 
+#[test]
+fn check_path_under_allows_trusted_ancestors_but_rejects_links_inside_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("user-data");
+    let fonts = root.join("fonts");
+    fs::create_dir_all(&fonts).unwrap();
+    let file = fonts.join("Inter.ttf");
+    fs::write(&file, b"font").unwrap();
+    assert_eq!(check_path_under(&file, Some(&root)), Ok(()));
+
+    // Hard-linked file inside trusted_root is still refused.
+    fs::hard_link(&file, fonts.join("Inter-copy.ttf")).unwrap();
+    assert!(matches!(check_path_under(&file, Some(&root)), Err(DownloadError::Link(_))));
+
+    // Path traversal escaping trusted_root falls back to full validation and is refused on links.
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"x").unwrap();
+    fs::hard_link(&outside, dir.path().join("outside-link")).unwrap();
+    assert!(matches!(check_path_under(&root.join("..").join("outside"), Some(&root)), Err(DownloadError::Link(_))));
+
+    // On Windows, a junction above trusted_root (like a redirected %APPDATA%) is permitted by `check_path_under`,
+    // while full `check_path` still rejects it and a junction inside trusted_root is always rejected.
+    #[cfg(windows)]
+    {
+        let real_profile = dir.path().join("real-profile");
+        let linked_profile = dir.path().join("linked-profile");
+        fs::create_dir_all(real_profile.join("RainyAgent").join("fonts")).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_profile)
+            .arg(&real_profile)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let trusted = linked_profile.join("RainyAgent");
+        let target = trusted.join("fonts").join("Geist.ttf");
+        fs::write(&target, b"ok").unwrap();
+        assert!(matches!(check_path(&target), Err(DownloadError::Link(_))));
+        assert_eq!(check_path_under(&target, Some(&trusted)), Ok(()));
+
+        // Different drive/directory casing and `\\?\` verbatim prefixes still match `trusted_root` on Windows.
+        let lower_trusted = PathBuf::from(trusted.to_string_lossy().to_lowercase());
+        let upper_trusted = PathBuf::from(trusted.to_string_lossy().to_uppercase());
+        assert_eq!(check_path_under(&target, Some(&lower_trusted)), Ok(()));
+        assert_eq!(check_path_under(&target, Some(&upper_trusted)), Ok(()));
+        let verbatim_trusted = PathBuf::from(format!(r"\\?\{}", trusted.display()));
+        let verbatim_target = PathBuf::from(format!(r"\\?\{}", target.display()));
+        assert_eq!(check_path_under(&target, Some(&verbatim_trusted)), Ok(()));
+        assert_eq!(check_path_under(&verbatim_target, Some(&trusted)), Ok(()));
+
+        // Raw `..` in `path` (even if it collapses back inside `trusted_root`) falls back to full check and rejects the ancestor junction.
+        let dotted = trusted.join("fonts").join("..").join("fonts").join("Geist.ttf");
+        assert!(matches!(check_path_under(&dotted, Some(&trusted)), Err(DownloadError::Link(_))));
+
+        // A complete `.partial` file under a junctioned ancestor is verified and promoted via `trusted_root` without failing on the ancestor junction.
+        let promoted = trusted.join("fonts").join("Inter.ttf");
+        let payload = b"font-payload";
+        fs::write(partial_path(&promoted), payload).unwrap();
+        let mut opts = options();
+        opts.trusted_root = Some(trusted.clone());
+        let last_progress = std::cell::Cell::new((0, 0));
+        download(
+            "https://example.invalid/Inter.ttf",
+            &promoted,
+            &Expected { bytes: payload.len() as u64, digest: sha256(payload) },
+            &opts,
+            &|done, total| last_progress.set((done, total)),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&promoted).unwrap(), payload);
+        assert!(!partial_path(&promoted).exists());
+        assert_eq!(last_progress.get(), (payload.len() as u64, payload.len() as u64));
+
+        // A junction placed inside `trusted_root` (`fonts-link`) must still be rejected.
+        let inner_link = trusted.join("fonts-link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&inner_link)
+            .arg(trusted.join("fonts"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "inner mklink /J failed");
+        assert!(matches!(check_path_under(&inner_link.join("Geist.ttf"), Some(&trusted)), Err(DownloadError::Link(_))));
+    }
+}
+
+#[test]
+fn debug_formatting_redacts_proxy_passwords() {
+    let opts = Options {
+        proxy: Proxy::Manual("http://alice:super-secret@127.0.0.1:7890".into()),
+        ..Options::new(Arc::new(AtomicBool::new(false)))
+    };
+    let rendered = format!("{opts:?}");
+    assert!(rendered.contains("http://alice:***@127.0.0.1:7890"), "unexpected debug output: {rendered}");
+    assert!(!rendered.contains("super-secret"), "password leaked in Options Debug: {rendered}");
+}
+
 #[cfg(windows)]
 mod network {
     use ::core::prelude::v1::test;
@@ -518,5 +616,47 @@ mod network {
         assert_eq!(fetch(&server.url("/nothing"), 1024, &options()), Err(DownloadError::Status(404)));
         let strict = Options::new(Arc::new(AtomicBool::new(false)));
         assert!(matches!(fetch(&server.url("/latest.yml"), 1024, &strict), Err(DownloadError::Insecure(_))));
+    }
+
+    #[test]
+    fn honors_manual_proxy_override_and_rejects_invalid_proxy() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let bad = Options {
+            proxy: Proxy::Manual("socks5://127.0.0.1:1080".into()),
+            ..Options::new(Arc::new(AtomicBool::new(false)))
+        };
+        assert!(matches!(fetch("https://example.com/font.ttf", 1024, &bad), Err(DownloadError::Network(_))));
+
+        // A valid manual proxy receives a CONNECT request for an HTTPS download with Basic proxy auth.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(String::new()));
+        let seen = received.clone();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 2048];
+                if let Ok(read) = stream.read(&mut buf) {
+                    *seen.lock().unwrap() = String::from_utf8_lossy(&buf[..read]).into_owned();
+                }
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let manual = Options {
+            proxy: Proxy::Manual(format!("http://user:pass@127.0.0.1:{port}")),
+            stall_timeout: Duration::from_secs(5),
+            ..Options::new(Arc::new(AtomicBool::new(false)))
+        };
+        let result = fetch("https://example.com/font.ttf", 1024, &manual);
+        let _ = handle.join();
+        assert!(result.is_err());
+        let request = received.lock().unwrap().clone();
+        assert!(request.starts_with("CONNECT example.com:443 HTTP/1.1"), "unexpected proxy request: {request:?}");
+        assert!(
+            request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "missing preemptive Basic proxy auth header: {request:?}"
+        );
     }
 }

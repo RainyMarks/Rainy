@@ -202,6 +202,16 @@ pub struct ProcessJob {
 #[cfg(windows)]
 impl ProcessJob {
     pub fn new() -> Option<Self> {
+        Self::create(true)
+    }
+
+    /// Job object without `KILL_ON_JOB_CLOSE`: explicit `terminate()` kills the entire process tree, while closing
+    /// the handle after a clean exit leaves detached descendants (such as a browser opened for OAuth) untouched.
+    pub fn new_manual() -> Option<Self> {
+        Self::create(false)
+    }
+
+    fn create(kill_on_close: bool) -> Option<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -212,12 +222,14 @@ impl ProcessJob {
             if job.is_null() {
                 return None;
             }
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-            if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) == 0 {
-                CloseHandle(job);
-                return None;
+            if kill_on_close {
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+                if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
             }
             job
         };
@@ -286,6 +298,10 @@ pub struct ProcessJob;
 #[cfg(not(windows))]
 impl ProcessJob {
     pub fn new() -> Option<Self> {
+        None
+    }
+
+    pub fn new_manual() -> Option<Self> {
         None
     }
 
@@ -432,7 +448,9 @@ struct ChildCleanup {
 
 impl ChildCleanup {
     fn new(child: &Child) -> Self {
-        let job = ProcessJob::new();
+        // Use a manual-terminate job so `disarm()` on a clean exit never kills surviving detached descendants
+        // (e.g. a browser opened by interactive CLI sign-in), while timeout/cancel/drop still terminate the tree.
+        let job = ProcessJob::new_manual();
         if let Some(job) = job.as_ref() {
             let _ = job.assign_child(child);
         }
@@ -463,30 +481,95 @@ impl Drop for ChildCleanup {
 
 /// Run a program to completion; output past `limit` bytes per stream is dropped.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[impl AsRef<std::ffi::OsStr>], cwd: &Path, env: &BTreeMap<OsString, OsString>, limit: usize, timeout: Option<Duration>) -> std::io::Result<Output> {
+    let captured = run_captured(program, args, cwd, env, limit, timeout, None).await?;
+    if captured.timed_out {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "The program did not finish in time."));
+    }
+    Ok(Output { code: captured.code, success: captured.success, stdout: captured.stdout, stderr: captured.stderr })
+}
+
+/// Run a program with optional timeout and cancellation, preserving any stdout/stderr captured before a timeout or
+/// cancellation so callers can distinguish auth prompts from silent hangs.
+pub async fn run_captured(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    cwd: &Path,
+    env: &BTreeMap<OsString, OsString>,
+    limit: usize,
+    timeout: Option<Duration>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> std::io::Result<CapturedOutput> {
     let mut child = spawn(program, args, cwd, env, false)?;
     let mut cleanup = ChildCleanup::new(&child);
     let (stdout, stderr) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let work = async {
-        let (out, err, status) = tokio::join!(read_limited(stdout, limit), read_limited(stderr, limit), child.wait());
-        (out, err, status)
+        let ((), (), status) = tokio::join!(
+            read_limited_into(stdout, limit, out_buf.clone()),
+            read_limited_into(stderr, limit, err_buf.clone()),
+            child.wait(),
+        );
+        status
     };
-    let (out, err, status) = match timeout {
-        Some(limit) => match tokio::time::timeout(limit, work).await {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(job) = cleanup.job.as_ref() {
-                    job.terminate();
-                }
-                kill_tree(&mut child, Duration::from_millis(500)).await;
-                cleanup.disarm();
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "The program did not finish in time."));
-            }
+    enum Outcome {
+        Done(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = match (timeout, cancel) {
+        (Some(limit), Some(token)) => tokio::select! {
+            biased;
+            () = token.cancelled() => Outcome::Cancelled,
+            status = work => Outcome::Done(status),
+            () = tokio::time::sleep(limit) => Outcome::TimedOut,
         },
-        None => work.await,
+        (Some(limit), None) => tokio::select! {
+            status = work => Outcome::Done(status),
+            () = tokio::time::sleep(limit) => Outcome::TimedOut,
+        },
+        (None, Some(token)) => tokio::select! {
+            biased;
+            () = token.cancelled() => Outcome::Cancelled,
+            status = work => Outcome::Done(status),
+        },
+        (None, None) => Outcome::Done(work.await),
     };
-    cleanup.disarm();
-    let status = status?;
-    Ok(Output { code: status.code(), success: status.success(), stdout: out, stderr: err })
+    let take = |buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+    match outcome {
+        Outcome::Done(status) => {
+            cleanup.disarm();
+            let status = status?;
+            Ok(CapturedOutput { code: status.code(), success: status.success(), timed_out: false, cancelled: false, stdout: take(&out_buf), stderr: take(&err_buf) })
+        }
+        Outcome::TimedOut | Outcome::Cancelled => {
+            if let Some(job) = cleanup.job.as_ref() {
+                job.terminate();
+            }
+            kill_tree(&mut child, Duration::from_millis(500)).await;
+            cleanup.disarm();
+            let timed_out = matches!(outcome, Outcome::TimedOut);
+            Ok(CapturedOutput { code: None, success: false, timed_out, cancelled: !timed_out, stdout: take(&out_buf), stderr: take(&err_buf) })
+        }
+    }
+}
+
+async fn read_limited_into(mut stream: impl tokio::io::AsyncRead + Unpin, limit: usize, out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut buffer = [0u8; 16384];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if let Ok(mut kept) = out.lock() {
+                    let room = limit.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&buffer[..read.min(room)]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Everything a stream yields, keeping the first `limit` bytes.
@@ -508,6 +591,15 @@ pub async fn read_limited(mut stream: impl tokio::io::AsyncRead + Unpin, limit: 
 pub struct Output {
     pub code: Option<i32>,
     pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub struct CapturedOutput {
+    pub code: Option<i32>,
+    pub success: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -564,6 +656,30 @@ mod tests {
         assert!(job.assign_child(&child));
         job.terminate();
         let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await.expect("job killed child promptly").unwrap();
+        assert!(!status.success());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn manual_process_job_survives_drop_when_disarmed_and_kills_on_terminate() {
+        let env = scrubbed_env();
+        let mut child = command("cmd.exe", &["/c", "ping -n 30 127.0.0.1 >NUL"], &std::env::temp_dir(), &env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            let mut cleanup = ChildCleanup::new(&child);
+            cleanup.disarm();
+        }
+        // Closing a disarmed manual job must leave the child alive.
+        assert!(child.try_wait().unwrap().is_none(), "disarmed manual job must not kill surviving process");
+        // An armed manual job must kill the process on explicit terminate.
+        let job = ProcessJob::new_manual().expect("manual job");
+        assert!(job.assign_child(&child));
+        job.terminate();
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await.expect("terminate killed child").unwrap();
         assert!(!status.success());
     }
 }

@@ -201,7 +201,9 @@ pub fn diff_paths(unified_diff: &str) -> Vec<String> {
     paths
 }
 
-fn git_cmd(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>) -> Option<std::process::Output> {
+const MAX_GIT_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+fn spawn_git(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>, piped_stdin: bool) -> Option<std::process::Child> {
     let owned_env;
     let env = match env {
         Some(env) => env,
@@ -216,7 +218,7 @@ fn git_cmd(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>
         .current_dir(cwd)
         .env_clear()
         .envs(env)
-        .stdin(std::process::Stdio::null())
+        .stdin(if piped_stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -225,18 +227,14 @@ fn git_cmd(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        let _ = stdout.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf);
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let status = loop {
+    cmd.spawn().ok()
+}
+
+fn wait_git_with_timeout(child: &mut std::process::Child, timeout: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Some(status),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
@@ -246,9 +244,193 @@ fn git_cmd(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>
                 return None;
             }
         }
+    }
+}
+
+fn git_cmd(cwd: &Path, args: &[&str], env: Option<&BTreeMap<OsString, OsString>>) -> Option<std::process::Output> {
+    let mut child = spawn_git(cwd, args, env, false)?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_GIT_BLOB_BYTES as u64 + 1).read_to_end(&mut buf);
+        buf
+    });
+    let Some(status) = wait_git_with_timeout(&mut child, std::time::Duration::from_secs(3)) else {
+        let _ = reader.join();
+        return None;
     };
     let out = reader.join().ok()?;
     status.success().then_some(std::process::Output { status, stdout: out, stderr: Vec::new() })
+}
+
+/// Resolve the Git repository top-level directory once so callers can reuse it across status and `cat-file` calls.
+pub fn git_toplevel(cwd: &Path, env: Option<&BTreeMap<OsString, OsString>>) -> Option<PathBuf> {
+    let out = git_cmd(cwd, &["rev-parse", "--show-toplevel"], env)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// Resolve the current `HEAD` commit object id (for cache invalidation on external Git repositories).
+pub fn git_head_oid(top: &Path, env: Option<&BTreeMap<OsString, OsString>>) -> Option<String> {
+    let out = git_cmd(top, &["rev-parse", "--verify", "HEAD"], env)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Parse a `git cat-file --batch` / `--batch-check` object header (`<hex-oid> <type> <size>`).
+/// Missing/ambiguous lines begin with the spec (`HEAD:...`) rather than a 40+ hex-char object id.
+fn parse_cat_file_header(line: &str) -> Option<(&str, usize)> {
+    let mut parts = line.split(' ');
+    let oid = parts.next()?;
+    let kind = parts.next()?;
+    let size = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let size = size.parse::<usize>().ok()?;
+    Some((kind, size))
+}
+
+/// Check which repo-relative paths exist as blobs in `HEAD` using a single `git cat-file --batch-check` process.
+/// Keys in the returned set use forward slashes (`/`).
+pub fn git_head_exists_batch(top: &Path, rel_paths: &[String], env: Option<&BTreeMap<OsString, OsString>>) -> HashSet<String> {
+    let mut unique: Vec<String> = Vec::with_capacity(rel_paths.len());
+    let mut seen = HashSet::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let norm = rel.replace('\\', "/");
+        if !norm.is_empty() && !norm.contains(['\n', '\r']) && seen.insert(norm.clone()) {
+            unique.push(norm);
+        }
+    }
+    if unique.is_empty() {
+        return HashSet::new();
+    }
+    let Some(mut child) = spawn_git(top, &["cat-file", "--batch-check"], env, true) else {
+        return HashSet::new();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashSet::new();
+    };
+    let input_specs: Vec<String> = unique.iter().map(|rel| format!("HEAD:{rel}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        for spec in input_specs {
+            if stdin.write_all(spec.as_bytes()).is_err() {
+                break;
+            }
+        }
+        // Drop `stdin` so git sees EOF and finishes cleanly.
+    });
+    let expected = unique;
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut reader = BufReader::new(stdout);
+        let mut present = HashSet::new();
+        let mut line = String::new();
+        for rel in expected {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if let Some((kind, _)) = parse_cat_file_header(trimmed)
+                        && kind == "blob"
+                    {
+                        present.insert(rel);
+                    }
+                }
+            }
+        }
+        present
+    });
+    let timeout = std::time::Duration::from_secs(3 + (seen.len() as u64 / 50).min(7));
+    let ok = wait_git_with_timeout(&mut child, timeout).is_some_and(|status| status.success());
+    let _ = writer.join();
+    let present = reader.join().unwrap_or_default();
+    if ok { present } else { HashSet::new() }
+}
+
+/// Read `HEAD:<rel>` blob contents for multiple repo-relative paths using a single `git cat-file --batch` process.
+/// Keys in the returned map use forward slashes (`/`). Blobs larger than 4 MiB are skipped without losing alignment.
+pub fn git_head_batch(top: &Path, rel_paths: &[String], env: Option<&BTreeMap<OsString, OsString>>) -> HashMap<String, Vec<u8>> {
+    let mut unique: Vec<String> = Vec::with_capacity(rel_paths.len());
+    let mut seen = HashSet::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let norm = rel.replace('\\', "/");
+        if !norm.is_empty() && !norm.contains(['\n', '\r']) && seen.insert(norm.clone()) {
+            unique.push(norm);
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    let Some(mut child) = spawn_git(top, &["cat-file", "--batch"], env, true) else {
+        return HashMap::new();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return HashMap::new();
+    };
+    let input_specs: Vec<String> = unique.iter().map(|rel| format!("HEAD:{rel}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        for spec in input_specs {
+            if stdin.write_all(spec.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    let expected = unique;
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        let mut reader = BufReader::new(stdout);
+        let mut blobs = HashMap::new();
+        let mut header = String::new();
+        for rel in expected {
+            header.clear();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = header.trim_end_matches(['\r', '\n']);
+                    let Some((kind, size)) = parse_cat_file_header(trimmed) else {
+                        continue;
+                    };
+                    if kind == "blob" && size <= MAX_GIT_BLOB_BYTES {
+                        let mut buf = vec![0u8; size];
+                        if reader.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        let mut nl = [0u8; 1];
+                        if reader.read_exact(&mut nl).is_err() {
+                            break;
+                        }
+                        blobs.insert(rel, buf);
+                    } else {
+                        // Drain oversized or non-blob payload + trailing LF to stay aligned for remaining paths.
+                        let to_skip = (size as u64).saturating_add(1);
+                        if std::io::copy(&mut reader.by_ref().take(to_skip), &mut std::io::sink()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        blobs
+    });
+    let timeout = std::time::Duration::from_secs(3 + (seen.len() as u64 / 25).min(12));
+    let ok = wait_git_with_timeout(&mut child, timeout).is_some_and(|status| status.success());
+    let _ = writer.join();
+    let blobs = reader.join().unwrap_or_default();
+    if ok { blobs } else { HashMap::new() }
 }
 
 /// Read `HEAD:<rel>` bytes of a file in a Git repository for external-agent side-by-side Diff review.
@@ -259,27 +441,30 @@ pub fn git_head_content(cwd: &Path, path: &Path) -> Option<Vec<u8>> {
 
 /// Read `HEAD:<rel>` bytes using an explicit child environment (e.g. `Runtime::resolve` with bundled MinGit).
 pub fn git_head_content_with_env(cwd: &Path, path: &Path, env: Option<&BTreeMap<OsString, OsString>>) -> Option<Vec<u8>> {
-    let top_out = git_cmd(cwd, &["rev-parse", "--show-toplevel"], env)?;
-    let top = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let top = git_toplevel(cwd, env)?;
     let rel = crate::paths::relative_to(&top, path)?;
     let spec = format!("HEAD:{}", rel.replace('\\', "/"));
     let out = git_cmd(&top, &["show", &spec], env)?;
-    (out.stdout.len() <= 4 * 1024 * 1024).then_some(out.stdout)
+    (out.stdout.len() <= MAX_GIT_BLOB_BYTES).then_some(out.stdout)
 }
 
-/// Merge dirty Git files and unified-diff paths into an external chat's pending review groups (`undoable: false`).
-pub fn pending_external(
+/// Merge dirty Git files and unified-diff paths into an external chat's pending review groups (`undoable: false`),
+/// returning the resolved Git repository root so callers can reuse it without spawning `rev-parse` again.
+pub fn pending_external_with_top(
     mut groups: Vec<Group>,
     kept: &HashSet<String>,
     cwd: &str,
     external_diff: Option<&str>,
     env: Option<&BTreeMap<OsString, OsString>>,
-) -> Vec<Group> {
+) -> (Vec<Group>, Option<PathBuf>) {
     let mut seen: HashSet<String> = groups.iter().map(|g| path_key(&g.path)).collect();
     let cwd_path = Path::new(cwd);
+    let top = git_toplevel(cwd_path, env);
 
-    // 1) Paths explicitly reported in the backend's unified diff.
+    // 1) Paths explicitly reported in the backend's unified diff, checked in one batched `git cat-file --batch-check`.
     if let Some(diff) = external_diff {
+        let mut pending: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut rels_to_check: Vec<String> = Vec::new();
         for rel in diff_paths(diff) {
             let abs = if Path::new(&rel).is_absolute() { PathBuf::from(&rel) } else { crate::paths::normalize(&cwd_path.join(&rel)) };
             let abs_str = abs.to_string_lossy().into_owned();
@@ -287,16 +472,26 @@ pub fn pending_external(
             if kept.contains(&id) || !seen.insert(path_key(&abs_str)) {
                 continue;
             }
-            let created = git_head_content_with_env(cwd_path, &abs, env).is_none();
+            let repo_rel = top.as_deref().and_then(|root| crate::paths::relative_to(root, &abs)).map(|r| r.replace('\\', "/"));
+            if let Some(r) = &repo_rel {
+                rels_to_check.push(r.clone());
+            }
+            pending.push((abs_str, id, repo_rel));
+        }
+        let existing = match (&top, rels_to_check.is_empty()) {
+            (Some(root), false) => git_head_exists_batch(root, &rels_to_check, env),
+            _ => HashSet::new(),
+        };
+        for (abs_str, id, repo_rel) in pending {
+            let created = repo_rel.as_deref().is_none_or(|r| !existing.contains(r));
             groups.push(Group { path: abs_str, calls: vec![Call { id, created, undoable: false }] });
         }
     }
 
     // 2) Git workspace dirty files (catches edits made via shell commands or ACP tools without fileChange events).
-    if let Some(out) = git_cmd(cwd_path, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--", "."], env)
-        && let Some(top_out) = git_cmd(cwd_path, &["rev-parse", "--show-toplevel"], env)
+    if let Some(ref top) = top
+        && let Some(out) = git_cmd(cwd_path, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--", "."], env)
     {
-        let top = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
         let text = String::from_utf8_lossy(&out.stdout);
         let fields: Vec<&str> = text.split('\0').collect();
         let mut idx = 0;
@@ -332,7 +527,18 @@ pub fn pending_external(
         }
     }
 
-    groups
+    (groups, top)
+}
+
+/// Merge dirty Git files and unified-diff paths into an external chat's pending review groups (`undoable: false`).
+pub fn pending_external(
+    groups: Vec<Group>,
+    kept: &HashSet<String>,
+    cwd: &str,
+    external_diff: Option<&str>,
+    env: Option<&BTreeMap<OsString, OsString>>,
+) -> Vec<Group> {
+    pending_external_with_top(groups, kept, cwd, external_diff, env).0
 }
 
 #[cfg(test)]
@@ -407,5 +613,48 @@ mod tests {
     fn extracts_paths_from_unified_diff() {
         let diff = "--- /dev/null\n+++ b/src/new.rs\t2026-11-23\n@@ -0,0 +1 @@\n+fn a() {}\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n--- a/removed.txt\n+++ /dev/null\n";
         assert_eq!(diff_paths(diff), vec!["src/new.rs", "README.md"]);
+    }
+
+    #[test]
+    fn batched_git_helpers_read_blobs_and_detect_created_files() {
+        let dir = tempfile::tempdir().unwrap();
+        if git_cmd(dir.path(), &["init"], None).is_none() {
+            return;
+        }
+        assert!(git_cmd(dir.path(), &["config", "user.name", "Rainy Test"], None).is_some());
+        assert!(git_cmd(dir.path(), &["config", "user.email", "test@example.com"], None).is_some());
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(dir.path().join("sub/b file.txt"), "line1\nline2\n").unwrap();
+        assert!(git_cmd(dir.path(), &["add", "."], None).is_some());
+        assert!(git_cmd(dir.path(), &["commit", "-m", "init"], None).is_some());
+
+        let top = git_toplevel(dir.path(), None).unwrap();
+        let oid = git_head_oid(&top, None).unwrap();
+        assert!(oid.len() >= 40);
+
+        let query = vec!["a.txt".into(), "sub/b file.txt".into(), "missing.txt".into(), "a.txt".into()];
+        let exists = git_head_exists_batch(&top, &query, None);
+        assert!(exists.contains("a.txt"));
+        assert!(exists.contains("sub/b file.txt"));
+        assert!(!exists.contains("missing.txt"));
+
+        let blobs = git_head_batch(&top, &query, None);
+        assert_eq!(blobs.get("a.txt").map(Vec::as_slice), Some(&b"hello\nworld\n"[..]));
+        assert_eq!(blobs.get("sub/b file.txt").map(Vec::as_slice), Some(&b"line1\nline2\n"[..]));
+        assert!(!blobs.contains_key("missing.txt"));
+
+        // Modify a tracked file and add an untracked file; verify `pending_external_with_top` batches diff & status.
+        std::fs::write(dir.path().join("a.txt"), "hello\nchanged\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "brand new\n").unwrap();
+        let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n hello\n-world\n+changed\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+brand new\n";
+        let (groups, resolved_top) = pending_external_with_top(Vec::new(), &HashSet::new(), &dir.path().to_string_lossy(), Some(diff), None);
+        assert!(resolved_top.is_some());
+        let by_name: HashMap<String, bool> = groups
+            .iter()
+            .map(|g| (Path::new(&g.path).file_name().unwrap().to_string_lossy().into_owned(), g.calls[0].created))
+            .collect();
+        assert_eq!(by_name.get("a.txt"), Some(&false));
+        assert_eq!(by_name.get("new.txt"), Some(&true));
     }
 }

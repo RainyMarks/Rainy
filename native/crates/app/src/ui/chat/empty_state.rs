@@ -251,6 +251,9 @@ mod tests {
             error: None,
             commands: Vec::new(),
             quota: None,
+            auth_required: false,
+            authorized: true,
+            authorizing: false,
         };
         let sel = external_default_selection(&status, None);
         assert_eq!(sel.provider, "external:codex");

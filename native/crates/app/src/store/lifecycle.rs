@@ -469,10 +469,8 @@ impl Store {
                     let status = event.status.clone();
                     let awaiting = !event.approvals.is_empty();
                     self.deliver_chat_event(&id, PendingChatEvent::State(event), cx);
-                    if let Some(summary) = std::rc::Rc::make_mut(&mut self.summaries).iter_mut().find(|s| s.id == id) {
+                    if apply_state_to_summaries(&mut self.summaries, &id, &status, awaiting) {
                         self.history.take();
-                        summary.status = status;
-                        summary.awaiting_approval = awaiting.then_some(true);
                         if let Some(edits) = &mut self.pending_summary_edits {
                             edits.insert(id);
                         }
@@ -556,5 +554,70 @@ impl Store {
             .detach();
         }
         cx.emit(StoreEvent::PrefsChanged);
+    }
+}
+
+/// Update a chat's cached summary status/approval badge only when either field actually changed, avoiding
+/// spurious `Rc::make_mut` clones and `StoreEvent::SummariesChanged` fan-outs on high-frequency `session.state` ticks.
+pub(super) fn apply_state_to_summaries(
+    summaries: &mut std::rc::Rc<Vec<SessionSummary>>,
+    id: &str,
+    status: &str,
+    awaiting: bool,
+) -> bool {
+    let next_awaiting = awaiting.then_some(true);
+    let Some(idx) = summaries.iter().position(|s| s.id == id) else {
+        return false;
+    };
+    if summaries[idx].status == status && summaries[idx].awaiting_approval == next_awaiting {
+        return false;
+    }
+    let summary = &mut std::rc::Rc::make_mut(summaries)[idx];
+    summary.status = status.to_owned();
+    summary.awaiting_approval = next_awaiting;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+    use std::rc::Rc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn summary(id: &str, status: &str, awaiting: Option<bool>) -> SessionSummary {
+        serde_json::from_value(json!({
+            "id": id, "workspaceId": null, "cwd": "/p", "title": id, "createdAt": 1, "updatedAt": 2,
+            "archived": false, "pinned": false, "status": status, "awaitingApproval": awaiting
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn state_update_guards_spurious_summary_mutations() {
+        let mut summaries = Rc::new(vec![summary("s1", "running", None), summary("s2", "idle", None)]);
+        let shared = Rc::clone(&summaries);
+
+        // Identical status and approval state must not clone `Rc` or report a change.
+        assert!(!apply_state_to_summaries(&mut summaries, "s1", "running", false));
+        assert!(Rc::ptr_eq(&summaries, &shared));
+
+        // Unknown session id is a no-op.
+        assert!(!apply_state_to_summaries(&mut summaries, "missing", "running", true));
+        assert!(Rc::ptr_eq(&summaries, &shared));
+
+        // Approval flag change mutates and reports true.
+        assert!(apply_state_to_summaries(&mut summaries, "s1", "running", true));
+        assert_eq!(summaries[0].awaiting_approval, Some(true));
+        let after_approval = Rc::clone(&summaries);
+        assert!(!apply_state_to_summaries(&mut summaries, "s1", "running", true));
+        assert!(Rc::ptr_eq(&summaries, &after_approval));
+
+        // Status transition mutates and clears approval when false.
+        assert!(apply_state_to_summaries(&mut summaries, "s1", "idle", false));
+        assert_eq!(summaries[0].status, "idle");
+        assert_eq!(summaries[0].awaiting_approval, None);
     }
 }

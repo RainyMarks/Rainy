@@ -161,6 +161,28 @@ pub struct Expected {
     pub digest: Digest,
 }
 
+/// Which proxy a download uses.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Proxy {
+    /// Windows system proxy (automatic / PAC / IE settings), falling back to `HTTPS_PROXY`/`HTTP_PROXY` when direct.
+    #[default]
+    System,
+    /// Direct connection, bypassing system and environment proxies.
+    Direct,
+    /// Explicit HTTP(S) proxy (`host:port` or `http(s)://[user:pass@]host[:port]`).
+    Manual(String),
+}
+
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => f.write_str("System"),
+            Self::Direct => f.write_str("Direct"),
+            Self::Manual(raw) => f.debug_tuple("Manual").field(&crate::proxy::redact_proxy(raw)).finish(),
+        }
+    }
+}
+
 /// How downloads behave.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -176,6 +198,12 @@ pub struct Options {
     pub connections: u64,
     /// Files of at least this many bytes are received over several connections.
     pub parallel_from: u64,
+    /// Network proxy policy; defaults to Windows system proxy with env fallback.
+    pub proxy: Proxy,
+    /// Optional trusted ancestor directory (such as `<user_data>`): when set, reparse-point checks apply only to
+    /// components strictly below this root so OS-managed junctions on `Users`/`AppData` do not block downloads, while
+    /// links or hard-linked files inside the destination root are still rejected. `None` checks from filesystem root.
+    pub trusted_root: Option<PathBuf>,
 }
 
 impl Options {
@@ -187,6 +215,8 @@ impl Options {
             cancel,
             connections: CONNECTIONS,
             parallel_from: PARALLEL_FROM,
+            proxy: Proxy::System,
+            trusted_root: None,
         }
     }
 
@@ -199,12 +229,13 @@ impl Options {
 /// is resumed or started, and renamed to `target` once its size and digest match. `progress` gets the bytes present
 /// so far, resumed ones included, and the total.
 pub fn download(url: &str, target: &Path, expected: &Expected, options: &Options, progress: &dyn Fn(u64, u64)) -> Result<(), DownloadError> {
-    if matches(target, expected, &options.cancel)? {
+    let trusted_root = options.trusted_root.as_deref();
+    if matches_under(target, expected, &options.cancel, trusted_root)? {
         progress(expected.bytes, expected.bytes);
         return Ok(());
     }
     let partial = partial_path(target);
-    check_path(&partial)?;
+    check_path_under(&partial, trusted_root)?;
     let contiguous = fs::symlink_metadata(&partial).is_ok();
     if contiguous {
         // A file being received over one connection, or one whose pieces were being joined: it goes on that way.
@@ -232,7 +263,7 @@ pub fn download(url: &str, target: &Path, expected: &Expected, options: &Options
         Err(error) => return Err(io_error(&partial, error)),
     };
     if offset == Some(expected.bytes) {
-        if matches(&partial, expected, &options.cancel)? {
+        if matches_under(&partial, expected, &options.cancel, trusted_root)? {
             rename(&partial, target).map_err(|error| io_error(target, error))?;
             progress(expected.bytes, expected.bytes);
             return Ok(());
@@ -281,7 +312,11 @@ pub fn fetch(url: &str, limit: usize, options: &Options) -> Result<Vec<u8>, Down
 
 /// Whether the file at `path` has the expected size and digest (`releaseFileMatches`); links are refused.
 pub fn matches(path: &Path, expected: &Expected, cancel: &AtomicBool) -> Result<bool, DownloadError> {
-    check_path(path)?;
+    matches_under(path, expected, cancel, None)
+}
+
+fn matches_under(path: &Path, expected: &Expected, cancel: &AtomicBool, trusted_root: Option<&Path>) -> Result<bool, DownloadError> {
+    check_path_under(path, trusted_root)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && metadata.len() == expected.bytes => Ok(file_digest(path, &expected.digest, cancel)? == expected.digest),
         Ok(_) => Ok(false),
@@ -343,9 +378,73 @@ pub(crate) fn strip_partial_suffix(name: &str) -> Option<&str> {
 /// Refuse links, junctions and hard-linked files on every existing part of `path`, and parts that are neither files nor
 /// folders (`assertToolPackPath`). The parts after the first missing one are not looked at.
 pub fn check_path(path: &Path) -> Result<(), DownloadError> {
-    let absolute = std::path::absolute(path).map_err(|error| io_error(path, error))?;
-    let parts: Vec<Component> = absolute.components().collect();
+    check_path_under(path, None)
+}
+
+#[cfg(windows)]
+fn components_match(left: &Component<'_>, right: &Component<'_>) -> bool {
+    use std::path::Prefix;
+
+    match (left, right) {
+        (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+            (Prefix::Disk(x) | Prefix::VerbatimDisk(x), Prefix::Disk(y) | Prefix::VerbatimDisk(y)) => {
+                x.eq_ignore_ascii_case(&y)
+            }
+            (Prefix::UNC(s1, sh1) | Prefix::VerbatimUNC(s1, sh1), Prefix::UNC(s2, sh2) | Prefix::VerbatimUNC(s2, sh2)) => {
+                s1.to_string_lossy().to_lowercase() == s2.to_string_lossy().to_lowercase()
+                    && sh1.to_string_lossy().to_lowercase() == sh2.to_string_lossy().to_lowercase()
+            }
+            _ => a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase(),
+        },
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::Normal(a), Component::Normal(b)) => {
+            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        }
+        _ => left == right,
+    }
+}
+
+#[cfg(not(windows))]
+fn components_match(left: &Component<'_>, right: &Component<'_>) -> bool {
+    left == right
+}
+
+fn strip_trusted_root<'a>(raw: &Path, absolute: &'a Path, root: &Path) -> Result<Option<(PathBuf, Vec<Component<'a>>)>, DownloadError> {
+    // Never trust a path with `..`: `std::path::absolute` collapses parent segments before prefix matching.
+    if raw.components().any(|component| matches!(component, Component::ParentDir))
+        || root.components().any(|component| matches!(component, Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    let absolute_root = std::path::absolute(root).map_err(|error| io_error(root, error))?;
+    let abs_parts: Vec<Component<'a>> = absolute.components().filter(|component| !matches!(component, Component::CurDir)).collect();
+    let root_parts: Vec<Component<'_>> = absolute_root.components().filter(|component| !matches!(component, Component::CurDir)).collect();
+    if abs_parts.len() <= root_parts.len() || !abs_parts.iter().zip(&root_parts).all(|(a, b)| components_match(a, b)) {
+        return Ok(None);
+    }
+    let tail = abs_parts[root_parts.len()..].to_vec();
+    if !tail.iter().all(|component| matches!(component, Component::Normal(_))) {
+        return Ok(None);
+    }
     let mut cursor = PathBuf::new();
+    for component in &abs_parts[..root_parts.len()] {
+        cursor.push(component);
+    }
+    Ok(Some((cursor, tail)))
+}
+
+/// Like [`check_path`], but when `trusted_root` is an ancestor of `path` (with no `..` traversal), skips OS-managed
+/// components at or above `trusted_root` while still rejecting links, reparse points, hard links, or non-regular files
+/// on every component strictly below `trusted_root`.
+pub fn check_path_under(path: &Path, trusted_root: Option<&Path>) -> Result<(), DownloadError> {
+    let absolute = std::path::absolute(path).map_err(|error| io_error(path, error))?;
+    let (mut cursor, parts): (PathBuf, Vec<Component<'_>>) = match trusted_root {
+        Some(root) => match strip_trusted_root(path, &absolute, root)? {
+            Some(stripped) => stripped,
+            None => (PathBuf::new(), absolute.components().collect()),
+        },
+        None => (PathBuf::new(), absolute.components().collect()),
+    };
     for (index, part) in parts.iter().enumerate() {
         cursor.push(part);
         if !matches!(part, Component::Normal(_)) {

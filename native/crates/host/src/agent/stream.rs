@@ -170,22 +170,22 @@ pub fn baseline(message: &AssistantMessage) -> Baseline {
     }
 }
 
-/// What changed since `before`: the patch (empty when nothing did, `None` when only the whole message describes the
-/// change), and the baseline of `message`, which the page holds once it applied either.
-/// Pure text/thinking appends run in O(delta) with zero JSON serialization of unchanged history.
-pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, Baseline) {
-    if !before.header.matches(message) || message.content.len() < before.blocks.len() {
-        return (None, baseline(message));
+/// Update `state` in place and compute the minimal patch for `message`, avoiding cloning unchanged headers,
+/// signatures, or `ToolCall.arguments` maps on every streaming tick. Returns `None` when the whole message must be sent.
+pub fn patch_in_place(state: &mut Baseline, message: &AssistantMessage) -> Option<Value> {
+    if !state.header.matches(message) || message.content.len() < state.blocks.len() {
+        *state = baseline(message);
+        return None;
     }
     let (mut append, mut blocks) = (Vec::new(), Vec::new());
-    let mut next_blocks = Vec::with_capacity(message.content.len());
 
     for (index, block) in message.content.iter().enumerate() {
-        let Some(previous) = before.blocks.get(index) else {
+        if index >= state.blocks.len() {
             blocks.push(json!({ "index": index, "block": block }));
-            next_blocks.push(block_baseline(block));
+            state.blocks.push(block_baseline(block));
             continue;
-        };
+        }
+        let previous = &mut state.blocks[index];
         match (previous, block) {
             (
                 BlockBaseline::Text { byte_len, utf16_len: prev_u16, tail, text_signature: prev_sig, rest: prev_rest },
@@ -193,22 +193,15 @@ pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, B
             ) => {
                 if prev_sig == text_signature && prev_rest == rest && is_append(text, *byte_len, tail) {
                     let delta = &text[*byte_len..];
-                    let new_u16 = if delta.is_empty() {
-                        *prev_u16
-                    } else {
+                    if !delta.is_empty() {
                         append.push(json!({ "index": index, "at": *prev_u16, "text": delta }));
-                        prev_u16 + utf16_len(delta)
-                    };
-                    next_blocks.push(BlockBaseline::Text {
-                        byte_len: text.len(),
-                        utf16_len: new_u16,
-                        tail: if delta.is_empty() { tail.clone() } else { tail_slice(text) },
-                        text_signature: text_signature.clone(),
-                        rest: rest.clone(),
-                    });
+                        *prev_u16 += utf16_len(delta);
+                        *byte_len = text.len();
+                        *tail = tail_slice(text);
+                    }
                 } else {
                     blocks.push(json!({ "index": index, "block": block }));
-                    next_blocks.push(block_baseline(block));
+                    state.blocks[index] = block_baseline(block);
                 }
             }
             (
@@ -217,23 +210,15 @@ pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, B
             ) => {
                 if prev_sig == thinking_signature && prev_redacted == redacted && prev_rest == rest && is_append(thinking, *byte_len, tail) {
                     let delta = &thinking[*byte_len..];
-                    let new_u16 = if delta.is_empty() {
-                        *prev_u16
-                    } else {
+                    if !delta.is_empty() {
                         append.push(json!({ "index": index, "at": *prev_u16, "text": delta }));
-                        prev_u16 + utf16_len(delta)
-                    };
-                    next_blocks.push(BlockBaseline::Thinking {
-                        byte_len: thinking.len(),
-                        utf16_len: new_u16,
-                        tail: if delta.is_empty() { tail.clone() } else { tail_slice(thinking) },
-                        thinking_signature: thinking_signature.clone(),
-                        redacted: *redacted,
-                        rest: rest.clone(),
-                    });
+                        *prev_u16 += utf16_len(delta);
+                        *byte_len = thinking.len();
+                        *tail = tail_slice(thinking);
+                    }
                 } else {
                     blocks.push(json!({ "index": index, "block": block }));
-                    next_blocks.push(block_baseline(block));
+                    state.blocks[index] = block_baseline(block);
                 }
             }
             (
@@ -242,11 +227,17 @@ pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, B
             ) => {
                 if prev_id != id || prev_name != name || prev_args != arguments || prev_rest != rest {
                     blocks.push(json!({ "index": index, "block": block }));
+                    *prev_id = id.clone();
+                    *prev_name = name.clone();
+                    *prev_args = arguments.clone();
+                    *prev_rest = rest.clone();
                 }
-                next_blocks.push(block_baseline(block));
             }
             // Block kind changed at this index: resend the whole message.
-            _ => return (None, baseline(message)),
+            _ => {
+                *state = baseline(message);
+                return None;
+            }
         }
     }
 
@@ -257,7 +248,16 @@ pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, B
     if !blocks.is_empty() {
         patch.insert("blocks".into(), Value::Array(blocks));
     }
-    (Some(Value::Object(patch)), Baseline { header: before.header.clone(), blocks: next_blocks })
+    Some(Value::Object(patch))
+}
+
+/// What changed since `before`: the patch (empty when nothing did, `None` when only the whole message describes the
+/// change), and the baseline of `message`, which the page holds once it applied either.
+#[cfg(test)]
+pub fn patch(before: &Baseline, message: &AssistantMessage) -> (Option<Value>, Baseline) {
+    let mut next = before.clone();
+    let value = patch_in_place(&mut next, message);
+    (value, next)
 }
 
 #[cfg(test)]
@@ -351,5 +351,19 @@ mod tests {
         assert_eq!(page.content, grown2.content);
         let (rewritten, _) = patch(&base, &message("Hello"));
         assert!(rewritten.unwrap()["blocks"].is_array());
+
+        // `patch_in_place` mutates the baseline directly without re-emitting unchanged ToolCall blocks.
+        let mut with_tool = message("step");
+        with_tool.content.push(serde_json::from_value(json!({"type": "toolCall", "id": "t1", "name": "read", "arguments": {"path": "a.rs"}})).unwrap());
+        let mut state = baseline(&with_tool);
+        if let AssistantBlock::Text { text, .. } = &mut with_tool.content[0] {
+            text.push_str(" 2");
+        }
+        let in_place = patch_in_place(&mut state, &with_tool).unwrap();
+        assert_eq!(in_place["append"][0]["text"], " 2");
+        assert!(in_place.get("blocks").is_none());
+        // No further changes yield an empty patch object.
+        let empty = patch_in_place(&mut state, &with_tool).unwrap();
+        assert!(empty.as_object().unwrap().is_empty());
     }
 }
