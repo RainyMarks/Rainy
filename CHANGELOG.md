@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.1.4 · 2026-12-30
+
+- **Explicit click-to-authorize for Antigravity.** Unauthorized Antigravity no longer runs background login commands during startup, model catalog refreshes, quota checks or project collaboration, eliminating repeated login popups. Authorize on demand under Settings → Models → External Agents with single-flight login, cancel and revoke.
+- **Cross-machine font sizing and downloads.** Aligned font-size bounds (11–20 px UI, 10–24 px code) with integer RPC handling so adjustments work cleanly across machines. Open-source font downloads now follow proxy settings with junction/reparse safety checks and refined localized font fallbacks.
+- **Faster ultra-long conversations with search and outline.** Added in-chat Ctrl+F search across unloaded history and a Turn Timeline outline with Jump to latest. Improved context budgeting, compaction and LLM streaming reliability alongside transcript chunk virtualization, background diff/decode caching, compact tool diffs, configurable MCP call timeouts and parallel read-only tool batches.
+
 ## 5.1.3 · 2026-12-18
 
 - **One sidebar entry per team conversation.** Open a member tab to inspect tools, approvals and changes. Use Back to team chat to return. Ctrl+N starts a separate conversation with the same roster.
