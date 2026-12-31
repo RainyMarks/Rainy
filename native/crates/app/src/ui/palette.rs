@@ -157,7 +157,7 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         run,
     };
     let mut list = vec![
-        entry("catFile", tr(cx, "ide.ideOpenFolder"), "Ctrl+Alt+O", true, action(OpenFolder)),
+        entry("catFile", tr(cx, "agent.openPicker"), "Ctrl+O", true, action(OpenFolder)),
         entry("catFile", tr(cx, "ide.ideAddFolder"), "", workspace, action(AttachFolder)),
         entry("catFile", tr(cx, "ide.ideQuickOpen"), "Ctrl+P", workspace, action(QuickOpen)),
         entry("catFile", tr(cx, "ide.ideSave"), "Ctrl+S", editing, action(SaveFile)),
@@ -195,6 +195,7 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         entry("catRun", tr(cx, "ide.ideToggleBreakpoint"), "F9", editing, action(ToggleBreakpoint)),
         entry("catRun", tr(cx, "ide.ideRunProfiles"), "", workspace, action(RunProfiles)),
         entry("catAi", tr(cx, "app.cmdNewChat"), "Ctrl+N", true, action(NewChat)),
+        entry("catAi", tr(cx, "agent.newChatInProject"), "Ctrl+Shift+N", true, action(crate::ui::ide::NewProjectChat)),
         entry("catAi", tr(cx, "app.cmdHistory"), "Ctrl+Alt+K", true, action(SearchHistory)),
         entry("catAi", tr(cx, "app.cmdFindInChat"), "Ctrl+F", has_chat, action(FindInChat)),
         entry("catAi", tr(cx, "app.cmdChatOutline"), "", has_chat, action(ToggleChatOutline)),

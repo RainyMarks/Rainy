@@ -19,7 +19,7 @@ use crate::ui::{tr, trf};
 
 impl ChatPane {
     pub(super) fn open_collab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Ide::global(cx).read(cx).workspace.is_none() {
+        if !crate::ui::navigation::has_project(cx) {
             use gpui_kit::component::{WindowExt as _, notification::Notification};
             window.push_notification(Notification::error(tr(cx, "collab.noProject")), cx);
             return;
@@ -28,6 +28,7 @@ impl ChatPane {
     }
 
     fn set_mode(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, _| store.draft_team = Some(enabled));
         Ide::global(cx).update(cx, |ide, cx| ide.set_layout(PaneLayout { collaboration: Some(enabled), ..Default::default() }, cx));
         if let Some(id) = self.store.read(cx).selected.clone() {
             self.store.update(cx, |store, cx| {
@@ -47,20 +48,18 @@ impl ChatPane {
         let key = selected.as_deref().and_then(team_key);
         self.collab_visible = match key {
             Some((id, _)) => ide.workspace.as_ref().is_some_and(|w| w.workspace_id == id),
-            None => selected.is_none() && ide.collaborating(),
+            None => selected.is_none() && self.store.read(cx).draft_team.unwrap_or_else(|| ide.collaborating()) && crate::ui::navigation::has_project(cx),
         };
         if self.collab_visible && let Some(project) = ide.workspace.clone() {
             let topic = key.map_or(0, |(_, n)| n);
-            let draft = team_id(&project.workspace_id, topic);
             if self.collaboration.as_ref().is_none_or(|room| room.read(cx).id != project.workspace_id || room.read(cx).topic != topic) {
                 let owner = cx.weak_entity();
                 let store = self.store.clone();
                 self.collaboration = Some(cx.new(|cx| Collaboration::new(store, owner, project.workspace_id, project.title, topic, window, cx)));
             }
-            self.swap_draft(Some(draft), window, cx);
-        } else {
-            self.swap_draft(selected, window, cx);
         }
+        let draft = self.store.read(cx).draft_key(self.collab_visible);
+        self.swap_draft(Some(draft), window, cx);
         self.update_placeholder(window, cx);
         cx.notify();
     }
@@ -72,7 +71,7 @@ impl ChatPane {
 
     pub(super) fn project_mode(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = h_flex().gap_0p5();
-        if self.workspace_sig.is_none() { return bar; }
+        if self.workspace_sig.is_none() || !crate::ui::navigation::has_project(cx) { return bar; }
         for (enabled, key) in [(false, "collab.solo"), (true, "collab.short")] {
             let selected = self.collab_visible == enabled;
             bar = bar.child(Button::new(key).ghost().xsmall().selected(selected)

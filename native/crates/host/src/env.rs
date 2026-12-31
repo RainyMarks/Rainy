@@ -58,7 +58,40 @@ pub fn home_dir() -> PathBuf {
     home.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Persistent user files for standalone chats live beside the Host's private data.
+pub fn standalone_root(home: &Path) -> Option<PathBuf> {
+    let mut name = home.file_name()?.to_os_string();
+    name.push("-standalone");
+    Some(home.with_file_name(name))
+}
+
 impl HostEnv {
+    /// A fresh working directory, never registered as a project or reclaimed as a temporary file.
+    pub fn create_standalone_dir(&self) -> crate::error::HostResult<String> {
+        use crate::error::HostError;
+        use crate::locale::l;
+        use crate::paths::{contains, realpath, same_path};
+
+        let unavailable = || HostError::new("workspace-unavailable", l("无法创建独立对话的工作目录。", "Cannot create a working directory for this standalone chat."));
+        let root = standalone_root(&self.home).ok_or_else(unavailable)?;
+        let expected = realpath(root.parent().ok_or_else(unavailable)?)?.join(root.file_name().ok_or_else(unavailable)?);
+        crate::store::create_private_dir(&root)?;
+        let resolved = realpath(&root)?;
+        if !same_path(&resolved, &expected) || contains(&realpath(&self.home)?, &resolved) {
+            return Err(unavailable());
+        }
+        let dir = root.join(uuid::Uuid::new_v4().to_string());
+        let path = dir.to_str().ok_or_else(unavailable)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir)?;
+        Ok(path.to_owned())
+    }
+
     pub fn read() -> Result<Self> {
         let app_root = app_root()?;
         let home = var("RAINY_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".rainy-agent"));

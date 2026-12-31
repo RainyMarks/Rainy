@@ -13,7 +13,7 @@
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.1.4-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.2.0-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -77,7 +77,7 @@ Claude 用 Anthropic 的提示建议和 Claude Code 的工具，GPT 像在 Codex
 
 **能动手，也守规矩**
 
-新对话默认使用「完全自动」。AI 可以直接运行命令、调用工具和改动项目外的文件。想逐次确认，可在「设置 → 安全」里改为「询问」。
+未另设权限时，项目新对话默认使用「完全自动」，AI 可以直接运行命令、调用工具和改动项目外的文件。无项目新对话默认使用「询问」，已设为「只读」时仍为只读。可在输入框旁更改权限。
 
 </td>
 </tr>
@@ -112,9 +112,11 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 <a id="agent-mode"></a>
 ### Agent 模式：对话居中，需要时再看代码
 
-- 打开就是 **Agent 模式**：和 AI 的对话在窗口正中，输入框是一条细长的条，模型、权限和上下文占用排在它右下方；新对话在窗口中间问候你，并标出新对话所在的项目。
+- 打开就是 **Agent 模式**：和 AI 的对话在窗口正中，输入框是一条细长的条，模型、权限和上下文占用排在它右下方；输入框旁显示工作位置。发送第一条消息前，可以选择项目或「无项目」。
 - 对话里，读文件、跑命令这些步骤和“已思考”一样是一行浅色文字，不抢正文；点一下才展开命令输出和改动。
-- 左侧是对话列表：**新对话**（Ctrl+N）和**搜索**（Ctrl+Alt+K，支持搜标题、目录和消息全文），下方是置顶对话和按项目分组、可折叠的对话（悬停项目行可直接在该项目新建对话或打开项目菜单）；已归档对话可从侧边栏底部单独打开窗口查看。正在运行的对话旁边转圈，等你批准或有未读回复的对话亮起圆点，后台完成的对话会弹出 Windows 通知。**Ctrl+B** 显示或隐藏侧边栏。
+- 点侧栏的**项目名**进入首页，查看目录、输入框和最多五条对话，置顶对话排在前面。点项目旁的「＋」在该项目新建独立对话。**Ctrl+Shift+N** 在编辑器当前打开的项目里新建对话。
+- 有操作等待批准时，侧栏会显示「待处理」。「已置顶」和「最近对话」汇集不同项目的会话，点标题即可继续。**Ctrl+Alt+K** 搜索项目名、路径和对话标题，输入至少两个字符还可搜索消息正文。**Ctrl+B** 显示或隐藏侧栏。
+- 切换对话后，可从「草稿」找回未发送的文字和图片。后台最多保留 24 份草稿，只存在内存中。关闭 Rainy 或安装更新前，请另存重要内容。
 - 标题栏右侧的按钮打开**文件**（文件树和编辑器）、**终端**和本对话的**变更**，面板默认在对话左边，和 IDE 模式一样是“文件树、编辑器、对话”的顺序；面板标题上的按钮可以把它换到右边，Rainy 会记住。点工具卡片里的文件或审查一处改动，文件面板会自己打开。窗口变窄时侧边栏和面板先让位，对话始终保持能读的宽度。
 - 标题栏左边的两个按钮随时在 Agent 模式和 **IDE 模式**（文件、编辑器和 AI 面板并排的经典布局）之间切换，也可以按 **Ctrl+Shift+A**。切换不打断任何事：选中的对话、草稿、正在运行的任务、打开的文件和终端都原样保留；这台电脑会记住你的选择。
 - 在原生窗口用 **Ctrl++** 或 **Ctrl+=** 放大，**Ctrl+-** 缩小，**Ctrl+0** 恢复原始比例。每台电脑单独记住比例，文档预览保留自己的快捷键。
@@ -122,17 +124,17 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 ### AI 智能体：放手让它做，结果你说了算
 
 - **真正干活**：读写和搜索项目文件、直接读取 LSP 诊断与符号结构（`lsp_diagnostics`、`symbol_outline`、`module_deps`）、执行命令，用 DeepSeek 联网搜索和读网页，跨对话记住项目要点。
-- **权限、安全规则与钩子**：每个对话可选只读、询问或完全自动（默认）。**设置 → 安全**管理每个项目的 Allow/Deny 通配规则（Deny 始终优先）、信任工作区以及 `.rainy/hooks.json` 生命周期钩子（`PreToolUse`、`PostToolUse`、`PostEdit`、`Stop`）。
+- **权限、安全规则与钩子**：每个对话可选只读、询问或完全自动。**设置 → 安全**管理每个项目的 Allow/Deny 通配规则（Deny 始终优先）、信任工作区以及 `.rainy/hooks.json` 生命周期钩子（`PreToolUse`、`PostToolUse`、`PostEdit`、`Stop`）。
 - **逐处审查**：AI 改过的文件列在输入框上方，可在编辑器里按块（hunk）或并排对比差异，一处一处保留或撤销；GBK、UTF-16 文件改完仍是原编码。
 - **会自查**：开发服务器放在后台一直跑；改完网页后，AI 在本机预览窗口里打开成果，看页面、控制台报错和失败的请求，再告诉你结果。
 - **能分工且过程可见**：费时的查找交给子 Agent，实时步骤卡片在工作时逐条展示进展、完成后收起为一份报告，不占主对话上下文。
-- **Git 独立工作区**：新建对话时可选在**独立工作区（worktree）**里干活，并行任务互不干扰（自动带入未提交改动与 `.worktreeinclude` 文件），做完可建分支或三路合并交回原项目。
+- **Git 独立工作区。** 选择「原目录」直接修改项目。主目录位于已有提交的 Git 仓库时，可选「独立工作区」在单独的副本中工作，自动带入未提交改动和 `.worktreeinclude` 文件。完成后可以建分支或通过三路合并交回原项目。
 - **外部 CLI Agent 与团队面板**：在 **设置 → 模型**启用 **Codex**（`codex app-server`）、**Antigravity**（`agy acp`）或任意 ACP Agent；实时查看剩余使用额度、斜杠命令，并在 **Swarm** 面板中查看其活跃团队与子 Agent。Antigravity 通过官方命令行的 `agy acp` 接口接入，是 [Antigravity 条款](https://antigravity.google/terms/)第 6 条明确允许的用法（见[常见问题](#faq-antigravity)）。
 - **供其他 Agent 调用**：在 **设置 → 模型 → 供其他 Agent 调用**一键把 Rainy 作为 MCP 服务加到 **Claude Code**、**Codex** 或 **Antigravity**，它们就能用 Rainy 的联网搜索、网页读取，以及运行在你所配模型上的只读子代理（`web_search`、`web_fetch`、`list_models`、`subagent`）。调用时不需要打开 Rainy，也可以复制命令手动添加，例如 `claude mcp add --scope user rainy -- "<Rainy 安装目录>\RainyAgent.exe" --rainy-mcp`。
 - **编排模式**：在模型菜单里选“A 规划 · B 执行”。当前模型先读代码、写出计划，再交给另一个更快或更便宜的模型改文件、跑测试；执行模型连续出错或发现计划不对时，会把这一轮交回规划模型修订计划。两个模型共用同一段对话。
 - **项目协作**。打开文件夹，在普通输入框下方切换「单人 / 协作」，首次选择 2～8 个模型。右下角可以调整成员，Rainy 按项目记住选择。输入 `/collab` 也可以切换。用 `@` 引用项目文件，例如「请一起看 @experiment-log.md，互查数据划分和指标，讨论哪个方向值得继续，先别启动新实验」。
   一条消息会发给全组。成员并行工作，需要确认或交接时在公开答复开头写 `@名字` 联系对方。Codex 可以在运行中接收同伴消息，暂时无法插话的成员完成当前调用后再处理。你可以补充或停止，点「会话」查看工具、审批和改动。切回单人模式不会停止正在运行的工作。
-  成员各有独立会话，新会话继承默认权限。公开消息会发给参与的服务并消耗各自额度。每次运行最多自动转交 16 次，重复交接不会继续触发调用。调整成员或按 Ctrl+N 后，下一条任务会新建会话。旧讨论保留在侧栏，点开可以继续。选中顶部的成员可查看详情，点击「返回主会话」回到全组讨论。
+  成员各有独立会话，新会话继承默认权限。公开消息会发给参与的服务并消耗各自额度。每次运行最多自动转交 16 次，重复交接不会继续触发调用。要另开讨论，点项目名旁的「＋」并选择「协作」。调整成员后，下一条任务也会新建成员会话。旧讨论保留在侧栏，点开可以继续。选中顶部的成员可查看详情，点击「返回主会话」回到全组讨论。
 - **Swarm**：在输入框写 `/swarm 任务`，协调者会把任务拆给几位有名字的成员（`@parser`、`@tests`……）。成员各开一个对话并行工作，需要时可以各用一份独立工作区。大家在看板上用 @ 互相发消息，成员做完一轮会自动向协调者回报。协调者自己不改文件，只负责拆分、验收和汇报。对话里的看板更新折叠在“蜂群协作”一行，点击可查看原文。侧栏的成员列表默认收起，点击协调者旁的箭头可展开。**Swarm** 面板显示看板和成员状态，点成员跳到它的对话，“全部停止”一键停下所有成员。
 - **长对话不丢细节**：点开上下文占比可查看**上下文构成**（系统提示、指令文件、MCP、工具、历史消息、召回）；上下文快满时，先把较早的工具输出移出上下文，再把较早的对话收成一份索引，模型用 `recall` 原样查回之前的任何消息、命令输出或粘贴的文档。
 - **自定义提示词与扩展**：**设置 → 提示词**支持按模型家族微调内置提示词、全局提示词以及 `AGENTS.md`/`CLAUDE.md` 规则文件；`.rainy/skills` 放技能，设置里添加 MCP 服务，或一键接入开源的 [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 操作电脑上的窗口和应用。
@@ -201,10 +203,10 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 ## 快速开始
 
 1. 下载并安装[最新版 Windows x64 安装包](https://github.com/RainyMarks/Rainy/releases/latest)，无需激活码。
-2. 打开 Rainy，在左侧边栏的项目分组处打开文件夹（IDE 模式下在标题栏的项目菜单里），然后在该项目下发起对话。
+2. 想直接提问，按 **Ctrl+N** 新建无项目对话。想处理文件，按 **Ctrl+O** 选择已有项目或「打开文件夹」。
 3. 在 **设置 → 模型** 连接一个模型（见[连接模型](#connect-a-model)），然后在窗口中间的输入框里提问（IDE 模式下是右侧的 AI 面板）。
 
-连接 Linux 服务器：先确认终端里能用 `ssh` 登录，再到 **设置 → 运行环境 → SSH 远程开发** 选择主机并点击 **切换到此主机**，最后用项目菜单里的 **浏览当前执行环境文件夹** 打开服务器上的项目。详见[桌面指南](docs/desktop.zh.md#ssh-remote-development)。
+连接 Linux 服务器：先确认终端里能用 `ssh` 登录，再到 **设置 → 运行环境 → SSH 远程开发** 选择主机并点击 **切换到此主机**，最后按 **Ctrl+O**，选择「打开文件夹」浏览服务器目录。详见[桌面指南](docs/desktop.zh.md#ssh-remote-development)。
 
 Rainy 会在后台下载稳定版更新，下载完成后可选择 **稍后** 或 **重启安装**。
 
@@ -263,11 +265,11 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.1.4 新变化
+## 5.2.0 新变化
 
-- **协作主会话常驻侧栏。** 每段协作只占一行。点顶部成员头像查看工具、审批和改动，点「返回主会话」回到讨论。Ctrl+N 开始独立的新对话，保留成员选择。
-- **归档项目或删除记录。** 归档会收起整个项目，恢复后保留原来的置顶和单独归档状态。确认删除会清除该项目在 Rainy 中的全部对话和协作记录，保留项目文件和 Git 工作区。
-- **修复完全自动模式反复弹窗。** 未设置默认权限时，新对话和协作成员默认使用「完全自动」。Rainy 按次处理 Codex 和 Antigravity 发来的权限请求，保留已选的「询问」「只读」及项目拒绝规则。
+- **打开项目，继续对话。** 按 **Ctrl+O** 打开项目，在首页输入新任务或选择历史对话。原有项目和会话沿用原来的 ID 和目录。
+- **选择工作位置。** 按 **Ctrl+N** 新建无项目对话，每次使用独立目录。独立目录不提供工具沙盒隔离。按 **Ctrl+Shift+N** 在编辑器当前项目里新建，点「＋」则在指定项目里新建。
+- **草稿分开保存。** 切换项目时，未发送的内容留在原处。要把正在编辑的文字和图片带到另一个项目，请在发送前用输入框旁的位置选择器切换。
 
 [观看 5.1.0 发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -350,10 +352,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.4/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.2.0/environment-components
 ```
 
-只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.1.4` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
+只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.2.0` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
 
 日常开发时，`pnpm run build` 将文档预览页构建到 `dist/renderer`；原生界面和 Host 在 `native/` 里，用 `cd native && cargo build -p rainy -p rainy-host` 一并构建（把 `rainy-host.exe` 拷入 `tmp/dev-resources/windows-host/`），再用 `bash native/scripts/run-ui.sh` 以临时数据目录 `tmp/ui-data` 启动窗口。开发者可从[架构](docs/architecture.md)和 [AGENTS.md](AGENTS.md) 开始。
 

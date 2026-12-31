@@ -55,10 +55,13 @@ impl Ide {
     /// Write the editor state now (`state.save`), keeping every field this interface does not use.
     pub(super) fn flush_state(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.state_request(cx) else { return };
+        let generation = self.workspace_generation;
         cx.spawn(async move |this: WeakEntity<Ide>, cx: &mut AsyncApp| {
             let result = request.await;
             let _ = this.update(cx, |this, _| {
-                let _ = this.state_saved(result);
+                if this.workspace_generation == generation {
+                    let _ = this.state_saved(result);
+                }
             });
         })
         .detach();
@@ -68,15 +71,22 @@ impl Ide {
     /// into an update (3.x `rainy:flush-workbench`). A save that lost to another window's is written again on top of it.
     pub fn flush_now(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.save_task = None;
+        let generation = self.workspace_generation;
         let locale = self.locale(cx);
         let closed = move |_| crate::i18n::text(locale, "ide.ideClosed").to_owned();
         cx.spawn(async move |this: WeakEntity<Ide>, cx: &mut AsyncApp| {
             let mut attempts = 0;
             loop {
-                let request = this.update(cx, |this, cx| this.state_request(cx)).map_err(closed)?;
+                let request = this.update(cx, |this, cx| {
+                    if this.workspace_generation != generation { return None; }
+                    this.state_request(cx)
+                }).map_err(closed)?;
                 let Some(request) = request else { return Ok(()) };
                 let result = request.await;
-                let saved = this.update(cx, |this, _| this.state_saved(result)).map_err(closed)?;
+                let saved = this.update(cx, |this, _| {
+                    if this.workspace_generation != generation { return result.map(|_| ()).map_err(|e| (Box::new(e), false)); }
+                    this.state_saved(result)
+                }).map_err(closed)?;
                 attempts += 1;
                 match saved {
                     Ok(()) => return Ok(()),
@@ -113,6 +123,7 @@ impl Ide {
 
     /// The `state.save` request for what differs from the saved state, if anything does.
     fn state_request(&mut self, cx: &mut Context<Self>) -> Option<impl Future<Output = Result<IdeWorkspaceState, RpcError>> + use<>> {
+        if self.loading { return None; }
         let (Some(id), Some(state)) = (self.workspace_id(), self.state.clone()) else { return None };
         let mut data = if state.data.is_object() { state.data.clone() } else { json!({}) };
         let previous: HashMap<String, Value> = data["tabs"]

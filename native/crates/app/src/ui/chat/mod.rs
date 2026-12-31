@@ -30,6 +30,7 @@ use rainy_protocol::{AssistantBlock, ContextBreakdown, TranscriptEntry};
 use serde_json::{Value, json};
 
 use drafts::{Attachment, Draft, report_failure};
+use crate::store::navigation::DraftKey;
 #[allow(unused_imports)]
 pub use model_card::model_control;
 use model_card::waiting_for;
@@ -252,13 +253,13 @@ struct OlderRow {
 pub struct ChatPane {
     /// Images the next message carries.
     attachments: Vec<Attachment>,
-    /// The composer's text and images of the chats not shown, by chat; `None` is the next new chat.
-    drafts: HashMap<Option<String>, Draft>,
+    /// Background drafts are scoped to the Host, session or unsent task, and collaboration mode.
+    drafts: HashMap<Option<DraftKey>, Draft>,
     /// LRU recency order for bounded draft eviction (releasing image attachment bytes of stale drafts).
-    draft_order: VecDeque<Option<String>>,
+    draft_order: VecDeque<Option<DraftKey>>,
     /// The chat the composer's text and images belong to: always the chat shown, so a draft is never sent to
     /// another one.
-    draft_key: Option<String>,
+    draft_key: Option<DraftKey>,
     /// A new chat is being created for a message; the new-chat composer sends nothing more until it exists.
     creating: bool,
     /// The mode new chats start in, from Settings (`security.status`).
@@ -424,7 +425,7 @@ impl ChatPane {
                     this.rebuild(cx);
                 }
                 StoreEvent::SummariesChanged => {
-                    if this.chat.is_some() || this.collab_visible || this.creating {
+                    if this.chat.is_some() || this.collab_visible || this.creating || crate::ui::navigation::project_home(cx) {
                         cx.notify();
                     }
                 }
@@ -441,6 +442,7 @@ impl ChatPane {
                     this.breakdown = None;
                     this.breakdown_loading = None;
                     this.follow_selected(window, cx);
+                    this.restore_mode(window, cx);
                     this.read_default_permission(cx);
                     cx.notify();
                 }
@@ -593,7 +595,7 @@ impl ChatPane {
         if crate::PERF_START.get().is_some() {
             self.selection_started = selected.as_ref().map(|_| Instant::now());
         }
-        self.swap_draft(selected.clone(), window, cx);
+        // restore_mode chooses the final (individual or collaboration) draft once per selection.
         self.reset_search_and_outline(window, cx);
         let chat = selected.map(|id| self.store.update(cx, |store, cx| store.chat(&id, cx)));
         self.chat_subscription = chat.as_ref().map(|chat| cx.observe(chat, |this, _, cx| this.rebuild(cx)));
@@ -881,7 +883,7 @@ impl ChatPane {
 
     /// The new-chat composer is waiting for the chat its message creates.
     pub(super) fn creating_here(&self) -> bool {
-        self.creating && self.draft_key.is_none()
+        self.creating && self.store_draft_is_new()
     }
 
     pub(super) fn call(&self, method: &'static str, params: Value, window: &mut Window, cx: &mut Context<Self>) {

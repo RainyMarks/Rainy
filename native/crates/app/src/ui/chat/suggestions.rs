@@ -200,7 +200,7 @@ impl ChatPane {
                 if let Some(session) = self.session_id(cx) {
                     params["sessionId"] = json!(session);
                 }
-                params["workspaceId"] = json!(crate::store::ide::Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone()));
+                params["workspaceId"] = json!(self.store.read(cx).draft.workspace);
                 let store = self.store.clone();
                 // True debounce: wait 80 ms before firing the Host RPC so rapid typing only issues one completion request.
                 self.completion_task = Some(cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
@@ -334,7 +334,7 @@ impl ChatPane {
                 }
             }
             "collab" => self.open_collab(window, cx),
-            _ => self.store.update(cx, |store, cx| store.select(None, cx)),
+            _ => self.store.update(cx, |s, cx| s.fresh_draft(s.draft.workspace.clone(), false, cx)),
         }
         cx.notify();
     }

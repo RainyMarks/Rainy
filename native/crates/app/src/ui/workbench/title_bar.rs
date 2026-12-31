@@ -190,8 +190,10 @@ impl Workbench {
             }
             None => {
                 let ide = self.ide.read(cx);
-                let title = match &ide.workspace {
-                    Some(project) if ide.collaborating() => format!("{} · {}", project.title, tr(cx, "collab.short")).into(),
+                let title = match crate::ui::navigation::draft_workspace(cx) {
+                    Some(project) if store.draft.home() => project.title.into(),
+                    Some(project) if store.draft_team.unwrap_or_else(|| ide.collaborating()) => format!("{} · {}", project.title, tr(cx, "collab.short")).into(),
+                    Some(project) => format!("{} · {}", project.title, tr(cx, "chat.newChat")).into(),
                     _ => tr(cx, "chat.newChat"),
                 };
                 div().min_w_0().px_2().truncate().text_sm().child(title).into_any_element()

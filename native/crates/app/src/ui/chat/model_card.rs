@@ -262,7 +262,7 @@ pub(super) fn model_state(store: &Entity<Store>, chat: Option<&Entity<ChatModel>
 
     let models = data.models.as_ref()?;
     let chat_model = chat.and_then(|chat| chat.read(cx).view.as_ref().and_then(|view| view.snapshot.model.clone()));
-    let current = chat_model.or_else(|| models.selected.clone())?;
+    let current = chat_model.or_else(|| chat.is_none().then(|| data.draft_model.clone()).flatten()).or_else(|| models.selected.clone())?;
     let profile = models.model(&current.provider).filter(|profile| profile.model == current.model);
     let reasoning = profile.map_or(Reasoning::NONE, ModelSetup::reasoning);
     // The level the Host resolves for this selection (`effective_thinking`).
@@ -1043,7 +1043,7 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
                         if in_external_session {
                             store.update(cx, |store, cx| {
                                 store.clear_pending_external(cx);
-                                store.select(None, cx);
+                                store.fresh_draft(store.draft.workspace.clone(), false, cx);
                             });
                             set_model(&store, None, choice.clone(), window, cx);
                             popover.update(cx, |popover, cx| popover.dismiss(window, cx));
@@ -1284,7 +1284,7 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
                                 store.pending_external_model = Some(selection.clone());
                                 store.pending_orchestrate = None;
                                 if starts_new {
-                                    store.select(None, cx);
+                                    store.fresh_draft(store.draft.workspace.clone(), false, cx);
                                 }
                                 store.notify_composer(cx);
                                 cx.notify();
@@ -1347,7 +1347,11 @@ fn set_model(store: &Entity<Store>, session: Option<String>, choice: ModelSelect
         return;
     }
     if session.is_none() {
-        store.update(cx, |store, cx| store.clear_pending_external(cx));
+        store.update(cx, |store, cx| {
+            store.draft_model = Some(choice.clone());
+            store.clear_pending_external(cx);
+            store.notify_composer(cx);
+        });
     }
     let request = match session {
         Some(session) => {

@@ -67,6 +67,13 @@ impl Store {
             self.chat_used.clear();
             self.reading.clear();
             self.selected = None;
+            self.draft = Default::default();
+            self.carry_draft = false;
+            self.draft_team = None;
+            self.draft_model = None;
+            self.pending_permission = None;
+            self.pending_worktree = false;
+            self.pending_orchestrate = None;
             self.selections += 1;
             self.models = None;
             self.external_agents.clear();

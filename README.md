@@ -13,7 +13,7 @@ with an editor, Office previews and SSH remote development, in one ~16.4 MB Wind
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.1.4-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.2.0-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -77,7 +77,7 @@ Claude gets Anthropic's prompting guidance and Claude Code's tools, GPT edits wi
 
 **Hands-on, and on a leash**
 
-New chats default to Full auto. The agent can run commands, call tools and change files outside the project without prompting. Choose Ask in Settings → Security to review requests.
+New project chats default to Full auto unless you choose another mode. This allows commands, tool calls and changes outside the project without prompting. New chats with no project start in Ask or keep your Read-only default. Change permissions beside the message box.
 
 </td>
 </tr>
@@ -112,9 +112,11 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 <a id="agent-mode"></a>
 ### Agent mode: the conversation first, the code when you need it
 
-- Rainy opens in **Agent mode**: the conversation with the AI fills the middle of the window, the message box is one slim bar below it, and the model, the permission mode and the context use sit under its right end. A new chat greets you in the middle of the window and names the project it starts in.
+- Rainy opens in **Agent mode**: the conversation with the AI fills the middle of the window, the message box is one slim bar below it, and the model, the permission mode and the context use sit under its right end. The message box shows where the chat will run. Choose a project or **No project** before sending the first message.
 - In the conversation, steps such as reading a file or running a command are one muted line, like "Thought", so they never crowd the answer; a click opens the output and the change.
-- The chats are on the left: **New chat** (Ctrl+N) and **Search** (Ctrl+Alt+K, searching titles, folders and message content), followed by pinned chats and each project as a foldable group (hover a project to start a chat there or open its menu); archived chats open in their own window from the bottom of the sidebar. A spinner marks a chat at work, a dot marks one waiting for your approval or with an unread reply, and background chats notify you through Windows notifications. **Ctrl+B** shows or hides the sidebar.
+- Click a **project name** in the sidebar to see its folder, message box and up to five chats, pins first. Click **+** beside a project to start a separate chat there. **Ctrl+Shift+N** starts one in the project open in the editor.
+- **Needs approval** appears when a chat needs your attention. **Pinned** and **Recent chats** bring conversations across projects together. Click a title to resume it. **Ctrl+Alt+K** searches project names, paths and chat titles. Enter at least two characters to search message text. **Ctrl+B** toggles the sidebar.
+- Open **Drafts** to recover unsent text and images after switching chats. Rainy keeps up to 24 background drafts in memory. Save important material elsewhere before closing Rainy or installing an update.
 - The buttons at the right of the title bar open the **Files** (the file tree and the editor), the **Terminal** and the chat's **Changes** in a panel, on the left of the conversation by default so the order is the same as in IDE mode: file tree, editor, chat. A button on the panel's header moves it to the right, and Rainy remembers. A file you open from a tool card or a change you review opens the files panel by itself. In a narrow window the sidebar and the panel make room first, so the conversation stays readable.
 - The two buttons at the left of the title bar switch between Agent mode and **IDE mode** (the classic layout with the files, the editor and the AI pane side by side) at any time, as does **Ctrl+Shift+A**. Nothing is interrupted: the selected chat, its draft, running work, open files and terminals stay as they are, and this computer remembers your choice.
 - Use **Ctrl++** or **Ctrl+=** to zoom in, **Ctrl+-** to zoom out and **Ctrl+0** to restore the original scale. Rainy remembers the setting on this computer. Document previews keep their own shortcuts.
@@ -122,17 +124,17 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 ### An AI agent: let it work, keep the final say
 
 - **Real work**: reads, searches and edits project files, inspects LSP diagnostics (`lsp_diagnostics`, `symbol_outline`, `module_deps`), runs commands, searches the web and reads pages through DeepSeek, and remembers the project across chats.
-- **Permissions, security rules and hooks**: each chat can use Read-only, Ask or Full auto (the default). **Settings → Security** manages per-project Allow/Deny wildcard rules (Deny always wins), trusted workspaces and `.rainy/hooks.json` lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`).
+- **Permissions, security rules and hooks**: each chat can use Read-only, Ask or Full auto. **Settings → Security** manages per-project Allow/Deny wildcard rules (Deny always wins), trusted workspaces and `.rainy/hooks.json` lifecycle hooks (`PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`).
 - **Review every change**: the files it changed are listed above the message box; review changes hunk by hunk or side by side, and keep or undo each change in the editor. GBK and UTF-16 files keep their encoding.
 - **Checks its own work**: development servers keep running in the background; after changing a web app, the agent opens it in a local preview, reads the page, console errors and failed requests, and tells you what it saw.
 - **Delegates with live steps**: a long search goes to a sub-agent whose live card shows each step as it works and folds into its report when done, keeping the main conversation focused.
-- **Git worktrees**: start a chat in its **Own worktree** so parallel tasks work on isolated copies (with your uncommitted changes and `.worktreeinclude` files), then create a branch or hand changes back to the project via three-way merge.
+- **Git worktrees.** Choose **Original folder** to edit the project directly. When the primary folder belongs to a Git repository with a commit, you can choose **Worktree** for a separate copy with your uncommitted changes and `.worktreeinclude` files. Create a branch or hand the changes back with a three-way merge.
 - **External CLI agents & teams**: enable **Codex** (`codex app-server`), **Antigravity** (`agy acp`) or any ACP agent in **Settings → Models**; view their remaining usage quotas, slash commands and active teams/sub-agents live in the **Swarm** panel. Antigravity runs through the official CLI's `agy acp` interface, a use that section 6 of the [Antigravity terms](https://antigravity.google/terms/) expressly permits (see the [FAQ](#faq-antigravity)).
 - **Use Rainy from other agents**: in **Settings → Models → Use from other agents**, add Rainy as an MCP server to **Claude Code**, **Codex** or **Antigravity** with one click, and they can use Rainy's web search, page reading and read-only sub-agents on your own models (`web_search`, `web_fetch`, `list_models`, `subagent`). Rainy does not need to be open. You can also copy the command, such as `claude mcp add --scope user rainy -- "<Rainy folder>\RainyAgent.exe" --rainy-mcp`.
 - **Orchestrator**: pick "A plans · B executes" in the model menu. The current model reads the code and writes a plan, then hands it to a faster or cheaper model that edits files and runs the tests; when the executor keeps failing or finds the plan wrong, it hands the turn back for a revised plan. Both share the same conversation.
 - **Project collaboration**. Open a folder and choose **Solo** or **Collaborate** below the composer. Pick 2–8 models on first use. The member picker at the bottom right edits the team. Rainy remembers the mode and team per project. You can also type `/collab`. Use `@` to reference project files, for example “Check the data split and metrics in @experiment-log.md together. Discuss which idea to pursue before starting any new experiments.”
   Your message goes to the whole team. Members work concurrently and can start a public reply with `@name` to ask a question or hand off work. Codex can receive peer updates while working. Members without live steering pick them up after their current turn. Add an update, stop the team or open a member chat to review tools, approvals and changes. Switching to Solo leaves ongoing work running.
-  Members have separate chats starting with your default permissions. Public posts go to participating services and use their quotas. A run allows up to 16 automatic handoffs and ignores duplicate requests. Changing the team or pressing Ctrl+N starts fresh member chats with the next message. Reopen earlier discussions from the sidebar and use the tabs above a conversation to switch between the team and its members.
+  Members have separate chats starting with your default permissions. Public posts go to participating services and use their quotas. A run allows up to 16 automatic handoffs and ignores duplicate requests. To start a separate discussion, click **+** beside the project and select team mode. Changing the team also starts fresh member chats with the next message. Reopen earlier discussions from the sidebar and use the tabs above a conversation to switch between the team and its members.
 - **Swarm**: type `/swarm <task>` and the chat becomes a coordinator. It splits a large task among named workers (`@parser`, `@tests`, …), each working in a separate chat, optionally in its own worktree. Everyone talks over one board with @mentions. Workers automatically report to the coordinator at the end of each turn. The coordinator splits, checks and reports without editing files itself. Expand the **Swarm** row in the chat to read board updates or the arrow beside the coordinator in the sidebar to see its workers. The **Swarm** panel shows the board and member status. Click a member to open its chat, or **Stop all** to stop every member at once.
 - **Long chats keep every detail**: click the context meter for a per-segment **context breakdown** (system, instructions, MCP, tools, history, recall); when the context fills up, older tool outputs leave it first, then an earlier span is folded into an index that `recall` reads back verbatim.
 - **Customizable prompts & extensions**: **Settings → Prompts** customizes the built-in prompts per model family, global prompt and `AGENTS.md`/`CLAUDE.md` files; add skills in `.rainy/skills`, MCP servers in Settings, or one-click computer use via [Windows-MCP](https://github.com/CursorTouch/Windows-MCP).
@@ -201,10 +203,10 @@ Word, Excel, PowerPoint, PDF, Markdown, images and media open in place, so paper
 ## Quick start
 
 1. Download and install [the latest Windows x64 installer](https://github.com/RainyMarks/Rainy/releases/latest). No activation code is required.
-2. Open Rainy, open a folder from the sidebar's project header (or the project menu in the title bar in IDE mode), then start a chat in that project.
+2. Press **Ctrl+N** to ask a question without a project. To work on files, press **Ctrl+O** and choose an existing project or **Open folder**.
 3. Connect a model in **Settings → Models** (see [Connect a model](#connect-a-model)), then ask in the message box in the middle of the window (the AI pane on the right in IDE mode).
 
-To work on a Linux server, make sure `ssh` logs in from a terminal, pick the host under **Settings → Runtime → SSH remote development**, select **Switch to this host**, then open a project with **Browse folders on current host** in the project menu. See the [desktop guide](docs/desktop.md#ssh-remote-development).
+To work on a Linux server, make sure `ssh` logs in from a terminal, pick the host under **Settings → Runtime → SSH remote development**, select **Switch to this host**, then press **Ctrl+O** and choose **Open folder** to browse the server. See the [desktop guide](docs/desktop.md#ssh-remote-development).
 
 Rainy downloads stable updates in the background and then offers **Later** or **Restart and install**.
 
@@ -263,11 +265,11 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.1.4
+## What's new in 5.2.0
 
-- **One sidebar entry per team conversation.** Open a member tab to inspect tools, approvals and changes. Use Back to team chat to return. Ctrl+N starts a separate conversation with the same roster.
-- **Archive a project or delete its history.** Restoring a project preserves pins and individually archived chats. Confirming deletion clears all Rainy chats and discussions for that project. Project files and Git worktrees stay on disk.
-- **Full auto handles repeated approval requests.** New chats and team members default to Full auto unless you chose another mode. Rainy handles requests from Codex and Antigravity one at a time and honors saved Ask and Read-only modes and project deny rules.
+- **Open a project or resume a chat.** Press **Ctrl+O** to open a project. Its home page lets you start a task or pick up a previous conversation. Your existing projects and chats keep their original IDs and folders.
+- **Choose where to work.** Use **Ctrl+N** for a chat with its own folder outside your projects. This folder does not sandbox tools. Use **Ctrl+Shift+N** for the project open in the editor, or **+** beside a specific project.
+- **Keep drafts separate.** Switching projects leaves each draft in place. To take the text and images you are composing to another project, change the location beside the message box before sending.
 
 [Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -350,10 +352,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.1.4/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.2.0/environment-components
 ```
 
-Replace `Ubuntu` only when your WSL build distribution has another name, and `5.1.4` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
+Replace `Ubuntu` only when your WSL build distribution has another name, and `5.2.0` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
 
 For development, `pnpm run build` builds the viewer pages into `dist/renderer`; the native interface and Host live in `native/`: `cd native && cargo build -p rainy -p rainy-host` builds both (copy `rainy-host.exe` into `tmp/dev-resources/windows-host/`), and `bash native/scripts/run-ui.sh` starts the window with the scratch data folder `tmp/ui-data`. Developers can start with the [architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md).
 

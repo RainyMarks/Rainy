@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_protocol::{ContextBreakdown, RpcError};
@@ -17,11 +17,30 @@ use super::{BreakdownKey, ChatPane};
 use super::drafts::report_failure;
 use super::model_card::{model_control, model_state};
 use crate::i18n::{self, Locale};
-use crate::ui::{tr, trf};
+use crate::ui::{navigation, tr, trf};
 
 const PERMISSIONS: [(&str, &str); 3] = [("read-only", "chat.permissionReadOnly"), ("ask", "chat.permissionAsk"), ("auto", "chat.permissionAuto")];
 /// Height of one line of Agent mode's composer bar: its text and its buttons are centred in it.
 const COMPOSER_LINE: f32 = 32.;
+
+fn repository_ready(status: &serde_json::Value, primary: &str) -> bool {
+    status["available"] == true && status["repositories"].as_array().is_some_and(|repositories| {
+        repositories.iter().any(|repo| repo["rootId"] == primary && repo["head"].as_str().is_some_and(|head| !head.is_empty()))
+    })
+}
+
+#[::core::prelude::v1::test]
+fn worktree_requires_a_commit_in_the_primary_root() {
+    let mut status = json!({ "available": true, "repositories": [
+        { "rootId": "secondary", "head": "a36aa61" },
+        { "rootId": "primary", "head": null }
+    ]});
+    assert!(!repository_ready(&status, "primary"));
+    status["repositories"][1]["head"] = json!("be2cad1");
+    assert!(repository_ready(&status, "primary"));
+    status["available"] = json!(false);
+    assert!(!repository_ready(&status, "primary"));
+}
 
 impl ChatPane {
     pub(super) fn render_attachments(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -92,9 +111,7 @@ impl ChatPane {
                     .small()
                     .icon(Icon::new(gpui_kit::assets::IconName::CirclePlus))
                     .tooltip(tr(cx, "chat.newChat"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.select(None, cx));
-                    })),
+                    .on_click(|_, window, cx| navigation::new_here(window, cx)),
             )
     }
 
@@ -123,7 +140,13 @@ impl ChatPane {
             .as_ref()
             .and_then(|chat| chat.read(cx).view.as_ref().map(|view| view.snapshot.permission.clone()))
             .or_else(|| session.is_none().then(|| self.store.read(cx).pending_permission.clone()).flatten())
-            .unwrap_or_else(|| self.default_permission.clone());
+            .unwrap_or_else(|| {
+                if session.is_none() && navigation::draft_workspace(cx).is_none() {
+                    rainy_protocol::standalone_permission(&self.default_permission).to_owned()
+                } else {
+                    self.default_permission.clone()
+                }
+            });
         let label = PERMISSIONS.iter().find(|(id, _)| *id == current).map_or("chat.permissionAsk", |(_, key)| key);
         let store = self.store.clone();
         Button::new("permission-picker")
@@ -147,61 +170,120 @@ impl ChatPane {
             })
     }
 
-    /// Where a new chat of a project runs: in the project's checkout, or in its own Git worktree (the Codex app's Local
-    /// and Worktree). A chat that runs in a worktree says so; its menu in the sidebar makes a branch or hands it off.
-    fn where_picker(&self, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let worktree = self.session_id(cx).and_then(|id| self.store.read(cx).summaries.iter().find(|summary| summary.id == id).map(|summary| summary.worktree.clone()));
-        match worktree {
-            Some(Some(worktree)) => {
-                let label = worktree.branch.unwrap_or_else(|| i18n::text(locale, "agent.worktree").to_string());
-                Some(
-                    h_flex()
-                        .flex_none()
-                        .gap_1()
-                        .px_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(gpui_kit::assets::IconName::GitBranch).xsmall())
-                        .child(label)
-                        .into_any_element(),
-                )
+    /// A sent chat belongs to its own workspace, even while the IDE is still switching folders.
+    fn scope_controls(&self, cx: &mut Context<Self>) -> Div {
+        let store = self.store.read(cx);
+        let selected = store.selected.as_deref();
+        let summary = selected.and_then(|id| store.summaries.iter().find(|s| s.id == id));
+        let project = if selected.is_none() {
+            navigation::draft_workspace(cx)
+        } else {
+            let ide = crate::store::ide::Ide::global(cx).read(cx);
+            summary.and_then(|s| s.workspace_id.as_deref())
+                .and_then(|id| ide.workspaces.iter().chain(&store.archived_projects).find(|w| w.workspace_id == id)).cloned()
+        };
+        let target = navigation::location(cx);
+        let title = match &project {
+            Some(project) => project.title.clone(),
+            None => summary.filter(|s| s.workspace_id.is_some()).map(|s| s.cwd.clone()).unwrap_or_else(|| tr(cx, "agent.standalone").to_string()),
+        };
+        let name = format!("{target} · {title}");
+        let path = summary.map(|s| &s.cwd).filter(|path| !path.is_empty()).or_else(|| project.as_ref().map(|p| &p.path));
+        let hint = path.map_or_else(|| name.clone(), |path| format!("{name}\n{path}"));
+        let icon = Icon::new(if project.is_some() { IconName::FolderOpen } else { IconName::Folder }).xsmall().flex_none();
+        let label = div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name);
+        let mut bar = h_flex().min_w_0().gap_1().items_center().flex_wrap();
+        if selected.is_none() && !self.creating_here() {
+            bar = bar.child(
+                Button::new("chat-scope")
+                    .ghost().xsmall().min_w_0().flex_shrink(1.)
+                    .icon(icon).child(label).dropdown_caret(true).tooltip(hint)
+                    .on_click(|_, window, cx| navigation::choose_scope(window, cx)),
+            );
+            if let Some(workspace) = &project && !self.collab_visible {
+                bar = bar.child(self.where_picker(workspace, cx));
             }
-            Some(None) => None,
-            None => {
-                // A new chat: only a project can have a worktree.
-                crate::store::ide::Ide::global(cx).read(cx).workspace.as_ref()?;
-                let worktree = self.store.read(cx).pending_worktree;
-                let store = self.store.clone();
-                Some(
-                    Button::new("where-picker")
-                        .ghost()
-                        .small()
-                        .when(worktree, |button| button.icon(Icon::new(gpui_kit::assets::IconName::GitBranch)))
-                        .label(i18n::text(locale, if worktree { "agent.worktree" } else { "agent.whereLocal" }))
-                        .tooltip(i18n::text(locale, "agent.whereWorktreeHint"))
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |menu, _, _| {
-                            let (local, own) = (store.clone(), store.clone());
-                            menu.item(PopupMenuItem::new(i18n::text(locale, "agent.whereLocal")).checked(!worktree).on_click(move |_, _, cx| {
-                                local.update(cx, |store, cx| {
-                                    store.pending_worktree = false;
-                                    store.notify_composer(cx);
-                                    cx.notify();
-                                })
-                            }))
-                            .item(PopupMenuItem::new(i18n::text(locale, "agent.whereWorktree")).checked(worktree).on_click(move |_, _, cx| {
-                                own.update(cx, |store, cx| {
-                                    store.pending_worktree = true;
-                                    store.notify_composer(cx);
-                                    cx.notify();
-                                })
-                            }))
-                        })
-                        .into_any_element(),
-                )
+        } else {
+            let location = h_flex()
+                .id("chat-location")
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(icon)
+                .child(label)
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx));
+            bar = bar.child(location);
+            if let Some(worktree) = summary.and_then(|s| s.worktree.as_ref()) {
+                let branch = worktree.branch.clone().unwrap_or_else(|| tr(cx, "agent.worktree").to_string());
+                bar = bar.child(Icon::new(gpui_kit::assets::IconName::GitBranch).xsmall().flex_none())
+                    .child(div().min_w_0().text_xs().overflow_hidden().text_ellipsis().whitespace_nowrap().child(branch));
             }
         }
+        if project.is_some() { bar = bar.child(self.project_mode(cx)); }
+        bar
+    }
+
+    /// Only check Git when the user opens this menu. A repository attached as a secondary root
+    /// cannot provide a worktree for a conversation that starts in the primary folder.
+    fn where_picker(&self, project: &rainy_protocol::IdeWorkspace, cx: &App) -> AnyElement {
+        let store = self.store.clone();
+        let worktree = store.read(cx).pending_worktree;
+        let workspace = project.workspace_id.clone();
+        let primary = project.roots.as_ref().and_then(|roots| roots.iter().find(|r| r.primary))
+            .map(|root| root.root_id.clone()).unwrap_or_else(|| "primary".to_owned());
+        let trigger = Button::new("where-picker").ghost().xsmall().flex_none()
+            .when(worktree, |button| button.icon(Icon::new(gpui_kit::assets::IconName::GitBranch)))
+            .label(tr(cx, if worktree { "agent.worktree" } else { "agent.sourceFolder" }))
+            .tooltip(tr(cx, "agent.whereWorktreeHint")).dropdown_caret(true);
+        Popover::new("worktree-options")
+            .anchor(Anchor::BottomLeft)
+            .w(px(288.))
+            .p_2()
+            .trigger(trigger)
+            .content(move |_, window, cx| {
+                crate::web::mark_popover_open(cx);
+                let popover = cx.entity();
+                let key = ElementId::Name(format!("worktree-git-{workspace}").into());
+                let eligible = window.use_keyed_state(key, cx, |_, cx: &mut Context<Option<Result<bool, RpcError>>>| {
+                    let request = store.read(cx).call("git.status", json!({ "workspaceId": workspace }));
+                    let primary = primary.clone();
+                    cx.spawn(async move |state, cx| {
+                        let ready = request.await.map(|status| repository_ready(&status, &primary));
+                        let _ = state.update(cx, |value, cx| {
+                            *value = Some(ready);
+                            cx.notify();
+                        });
+                    }).detach();
+                    None
+                });
+                let ready = eligible.read(cx).as_ref();
+                let mut list = v_flex().gap_1();
+                for (own, key) in [(false, "agent.sourceFolder"), (true, "agent.whereWorktree")] {
+                    let (store, popover, workspace) = (store.clone(), popover.clone(), workspace.clone());
+                    list = list.child(Button::new(key).ghost().small().w_full().justify_start()
+                        .label(tr(cx, key)).selected(own == worktree).loading(own && ready.is_none())
+                        .disabled(own && !matches!(ready, Some(Ok(true))))
+                        .on_click(move |_, window, cx| {
+                            if store.read(cx).selected.is_none() && navigation::draft_workspace(cx).is_some_and(|w| w.workspace_id == workspace) {
+                                store.update(cx, |store, cx| {
+                                    store.pending_worktree = own;
+                                    store.notify_composer(cx);
+                                    cx.notify();
+                                });
+                            }
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                        }));
+                }
+                let hint = match ready {
+                    Some(Err(error)) => crate::ui::error_text(cx, error),
+                    Some(Ok(false)) => tr(cx, "agent.worktreeUnavailable"),
+                    _ => tr(cx, "agent.whereWorktreeHint"),
+                };
+                list.child(div().p_1().text_xs().text_color(cx.theme().muted_foreground).child(hint)).into_any_element()
+            })
+            .into_any_element()
     }
 
     /// Send or Stop action button with smooth 140 ms state transition and 110 ms ready-opacity feedback (0 fps at rest).
@@ -256,7 +338,7 @@ impl ChatPane {
             .flatten();
         let model_picker = self.model_picker(locale, cx);
         let permission_picker = self.permission_picker(locale, cx);
-        let where_picker = self.where_picker(locale, cx);
+        let scope = self.scope_controls(cx);
         let session = self.session_id(cx);
         let attachments = (!self.attachments.is_empty()).then(|| self.render_attachments(cx));
         let action = self.render_action_button(busy, creating, session, locale, window, cx);
@@ -279,6 +361,7 @@ impl ChatPane {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.attach_paths(paths.paths().to_vec(), window, cx)))
             .children(attachments)
             .child(Textarea::new(&self.composer).appearance(false))
+            .child(scope)
             .child(
                 h_flex()
                     .gap_1()
@@ -291,9 +374,8 @@ impl ChatPane {
                             .tooltip(tr(cx, "chat.attachImage"))
                             .on_click(cx.listener(|this, _, window, cx| this.choose_images(window, cx))),
                     )
-                    .child(self.project_mode(cx))
                     // The pickers give way in a narrow panel; the context share and the send button never leave it.
-                    .child(h_flex().flex_1().min_w_0().overflow_hidden().gap_1().child(model_picker).child(permission_picker).children(where_picker))
+                    .child(h_flex().flex_1().min_w_0().overflow_hidden().gap_1().child(model_picker).child(permission_picker))
                     .when_some(context, |this, context| {
                         let percent = if context.input_limit > 0.0 { (context.tokens / context.input_limit * 100.0).round() } else { 0.0 };
                         this.child(
@@ -382,9 +464,9 @@ impl ChatPane {
     /// full the context is. The model gives way in a narrow window; the mode and the ring never leave it.
     pub(super) fn render_composer_footer(&self, locale: Locale, inside: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let bar = h_flex().flex_shrink_0().when(!inside, |bar| bar.mx_3().mt_1().mb_2())
-            .gap_1().items_center().child(self.project_mode(cx));
+            .gap_1().flex_wrap().items_center().child(self.scope_controls(cx));
         if self.collab_visible {
-            return bar.child(div().flex_1()).child(div().min_w_0().overflow_hidden().child(self.member_picker(cx)));
+            return bar.child(div().ml_auto().min_w_0().overflow_hidden().child(self.member_picker(cx)));
         }
         let is_external = self.is_external_chat(cx);
         let chat_meta = (!is_external)
@@ -400,8 +482,6 @@ impl ChatPane {
             .flatten();
         let model_picker = self.model_picker(locale, cx);
         let permission_picker = self.permission_picker(locale, cx);
-        // On the left, as in the Codex app: where the chat runs.
-        let where_picker = self.where_picker(locale, cx);
         let pane_entity = cx.entity();
         let ring = chat_meta.map(|(key, context)| {
             let fraction = if context.input_limit > 0.0 { (context.tokens / context.input_limit) as f32 } else { 0. };
@@ -446,11 +526,10 @@ impl ChatPane {
                     render_context_breakdown_card(&key, snapshot.as_ref(), locale, open_token, cx)
                 })
         });
-        bar.children(where_picker)
-            .child(div().flex_1())
+        bar.child(h_flex().ml_auto().min_w_0().gap_1().items_center()
             .child(h_flex().min_w_0().overflow_hidden().gap_1().child(model_picker))
             .child(div().flex_shrink_0().child(permission_picker))
-            .children(ring)
+            .children(ring))
     }
 }
 

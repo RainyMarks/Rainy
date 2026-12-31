@@ -8,6 +8,25 @@ use crate::models::ModelSelection;
 /// Applies only when neither the chat nor the user has chosen a permission mode.
 pub const DEFAULT_PERMISSION_MODE: &str = "auto";
 
+/// Fresh standalone chats require an explicit choice to run in full auto.
+pub fn standalone_permission(default: &str) -> &'static str {
+    if default == "read-only" { "read-only" } else { "ask" }
+}
+
+/// Parameters for `sessions.create`. Existing clients omit `standalone` and retain their original cwd semantics.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionCreateRequest {
+    pub workspace_id: Option<String>,
+    pub cwd: Option<String>,
+    pub permission: Option<String>,
+    /// Use a new persistent directory without a workspace, explicit cwd or Git worktree.
+    pub standalone: bool,
+    pub worktree: bool,
+    pub external_backend: Option<ExternalBackendRef>,
+    pub model: Option<ModelSelection>,
+}
+
 /// One block of an assistant message (pi-ai `TextContent | ThinkingContent | ToolCall`).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type")]
@@ -1042,6 +1061,18 @@ pub struct RevertResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn standalone_creation_is_opt_in() {
+        let legacy: SessionCreateRequest = serde_json::from_value(json!({"workspaceId": null})).unwrap();
+        assert!(!legacy.standalone);
+        let standalone: SessionCreateRequest = serde_json::from_value(json!({"standalone": true})).unwrap();
+        assert!(standalone.standalone);
+        assert!(standalone.workspace_id.is_none() && standalone.cwd.is_none() && !standalone.worktree);
+        assert_eq!(standalone_permission("read-only"), "read-only");
+        assert_eq!(standalone_permission("ask"), "ask");
+        assert_eq!(standalone_permission("auto"), "ask");
+    }
 
     #[test]
     fn session_summary_stays_compatible_with_older_chats_and_external_backends() {

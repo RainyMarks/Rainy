@@ -3,11 +3,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rainy_protocol::chat::SessionSummary;
+use rainy_protocol::chat::{SessionCreateRequest, SessionSummary, standalone_permission};
 use serde_json::{Value, json};
 
 use super::params::{
-    ApproveParams, ArchiveParams, BranchParams, BulkParams, CallsParams, CompleteParams, CreateParams, ForkParams, GetParams, ItemParams, ListParams, ModeSessionParams,
+    ApproveParams, ArchiveParams, BranchParams, BulkParams, CallsParams, CompleteParams, ForkParams, GetParams, ItemParams, ListParams, ModeSessionParams,
     OrchestrateParams, PathParams, PinParams, RenameParams, SearchParams, SendParams, SessionRef, SetModelParams, TeamMemberParams, TeamParams,
 };
 use super::{Agent, no_worktree, not_found_chat, permission_mode};
@@ -136,22 +136,22 @@ impl Agent {
                 .collect::<Vec<_>>();
             Ok(list)
         });
-        self.on("sessions.create", |agent, params: CreateParams| async move {
+        self.on("sessions.create", |agent, params: SessionCreateRequest| async move {
             let _opening = agent.opening.lock().await;
+            if params.standalone && (params.workspace_id.is_some() || params.cwd.is_some() || params.worktree) {
+                return Err(HostError::invalid(l(
+                    "独立对话不能同时指定项目、工作目录或 Git 工作树。",
+                    "A standalone chat cannot specify a project, working directory or Git worktree.",
+                )));
+            }
             if params.workspace_id.as_ref().is_some_and(|id| agent.services.projects.get(id).is_none_or(|p| p.archived())) {
                 return Err(crate::projects::missing());
             }
-            let cwd = agent.cwd_for(params.workspace_id.as_deref()).or(params.cwd).unwrap_or_else(|| agent.services.env.home.to_string_lossy().into_owned());
             // Every chat records its mode, so a later change of the default in Settings does not reach it.
             let permission = match params.permission {
                 Some(mode) => permission_mode(&mode)?,
+                None if params.standalone => standalone_permission(&agent.services.settings.default_permission()).to_owned(),
                 None => agent.services.settings.default_permission(),
-            };
-            let (cwd, worktree) = if params.worktree {
-                let (worktree, inside) = agent.git.worktree_add(Path::new(&cwd), &agent.services.env.home.join("worktrees")).await?;
-                (inside, Some(worktree))
-            } else {
-                (cwd, None)
             };
             let external_backend = match params.external_backend {
                 Some(backend) => Some(check_backend_ref(&backend)?),
@@ -166,7 +166,25 @@ impl Agent {
                 (Some(_), None) => None,
                 (None, sel) => sel,
             };
-            let chat = agent.services.store.create(NewChat { workspace_id: params.workspace_id, cwd, parent: None, entries: Vec::new(), title: String::new(), model, permission: Some(permission), worktree, swarm: None, external_backend })?;
+            let env = &agent.services.env;
+            let cwd = if params.standalone {
+                env.create_standalone_dir()?
+            } else {
+                agent.cwd_for(params.workspace_id.as_deref()).or(params.cwd).unwrap_or_else(|| env.home.to_string_lossy().into_owned())
+            };
+            let (cwd, worktree) = if params.worktree {
+                let (worktree, inside) = agent.git.worktree_add(Path::new(&cwd), &env.home.join("worktrees")).await?;
+                (inside, Some(worktree))
+            } else {
+                (cwd, None)
+            };
+            let chat = agent.services.store.create(NewChat {
+                workspace_id: params.workspace_id, cwd: cwd.clone(), model, permission: Some(permission), worktree, external_backend, ..Default::default()
+            }).inspect_err(|_| {
+                if params.standalone {
+                    let _ = std::fs::remove_dir(&cwd);
+                }
+            })?;
             let created = summary_of(&chat, "idle", false);
             agent.services.rpc.emit("sessions.changed", &created);
             Ok(created)
@@ -536,6 +554,68 @@ mod tests {
     async fn rpc_call(host: &Host, method: &str, params: Value) -> HostResult<Value> {
         let raw = host.rpc.dispatch_json(method, params).await?;
         Ok(serde_json::from_str(&raw).unwrap())
+    }
+
+    #[test]
+    fn standalone_chats_have_fresh_directories_and_restore_alongside_legacy_chats() {
+        // ControlInput has a blocking stdin reader. Let shutdown_background detach it on Windows.
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, agent) = test_agent(dir.path()).await;
+            host.settings.set_default_permission("auto").unwrap();
+            let home = &host.env.home;
+            // Even if the Host's parent is a Git checkout, only global instructions apply in a fresh chat.
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "previous project").unwrap();
+            std::fs::write(home.join("AGENTS.md"), "global").unwrap();
+            let project = host.projects.open(dir.path().to_str().unwrap(), None).unwrap();
+            host.settings.set_workspace_trusted(&project.id, true).unwrap();
+            let bound = rpc_call(&host, "sessions.create", json!({"workspaceId": project.id})).await.unwrap();
+            let legacy = rpc_call(&host, "sessions.create", json!({"workspaceId": null})).await.unwrap();
+            assert_eq!(bound["cwd"], project.path);
+            assert_eq!(legacy["cwd"], json!(home));
+
+            for invalid in [
+                json!({"standalone": true, "workspaceId": project.id}),
+                json!({"standalone": true, "cwd": dir.path()}),
+                json!({"standalone": true, "worktree": true}),
+                json!({"standalone": true, "permission": "invalid"}),
+            ] {
+                assert_eq!(rpc_call(&host, "sessions.create", invalid).await.unwrap_err().code, "invalid-request");
+            }
+            assert!(!crate::env::standalone_root(home).unwrap().exists());
+            let first = rpc_call(&host, "sessions.create", json!({"standalone": true})).await.unwrap();
+            let cwd = Path::new(first["cwd"].as_str().unwrap());
+            assert!(first["workspaceId"].is_null());
+            assert!(!cwd.starts_with(home) && !cwd.starts_with(&host.env.tmp));
+            assert!(std::fs::read_dir(cwd).unwrap().next().is_none());
+            assert!(!host.settings.is_workspace_trusted(None, Some(cwd)));
+            let instructions = crate::agent::instructions::load_baseline(home, cwd).unwrap();
+            assert_eq!(instructions.len(), 1);
+            assert_eq!(instructions[0].content, "global");
+            std::fs::write(cwd.join("notes.txt"), "first chat").unwrap();
+            let explicit = rpc_call(&host, "sessions.create", json!({"standalone": true, "permission": "auto"})).await.unwrap();
+            let other = Path::new(explicit["cwd"].as_str().unwrap());
+            assert_ne!(cwd, other);
+            assert!(std::fs::read_dir(other).unwrap().next().is_none());
+            assert_eq!(host.projects.list().len(), 1);
+            host.settings.set_default_permission("read-only").unwrap();
+            let restricted = rpc_call(&host, "sessions.create", json!({"standalone": true})).await.unwrap();
+
+            agent.close().await;
+            let store = crate::agent::store::ChatStore::load(home.join("chats")).unwrap();
+            for (summary, expected_mode) in [(&bound, "auto"), (&legacy, "auto"), (&first, "ask"), (&explicit, "auto"), (&restricted, "read-only")] {
+                let id = summary["id"].as_str().unwrap();
+                let restored = store.read(id).await.unwrap().chat;
+                assert_eq!(restored.cwd, summary["cwd"].as_str().unwrap());
+                assert_eq!(restored.workspace_id.as_deref(), summary["workspaceId"].as_str());
+                assert_eq!(restored.permission.as_deref(), Some(expected_mode));
+                assert_eq!(store.get(id).unwrap().cwd, restored.cwd);
+            }
+            assert_eq!(std::fs::read_to_string(cwd.join("notes.txt")).unwrap(), "first chat");
+        });
+        rt.shutdown_background();
     }
 
     #[test]

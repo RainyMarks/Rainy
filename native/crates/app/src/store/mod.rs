@@ -6,6 +6,7 @@ pub mod execution;
 pub mod ide;
 pub mod language;
 pub mod modules;
+pub mod navigation;
 pub mod shell;
 pub mod update;
 
@@ -257,6 +258,11 @@ pub struct Store {
     pub(super) chat_used: HashMap<String, u64>,
     pub(super) chat_tick: u64,
     pub selected: Option<String>,
+    pub draft: navigation::DraftRoute,
+    pub carry_draft: bool,
+    pub draft_team: Option<bool>,
+    pub draft_model: Option<ModelSelection>,
+    pub saved_drafts: Vec<navigation::DraftEntry>,
     /// Counts the changes of `selected`, so work that finishes later (a chat created for a message) can tell whether
     /// the user moved on meanwhile.
     pub selections: u64,
@@ -295,7 +301,7 @@ pub struct Store {
     /// True after `install_connected_host` until the new RPC socket reports `Open` (cookie ready).
     pub(super) pending_reconnected: bool,
     /// Monotonic generation incremented on every Host start/swap to ignore stale exit callbacks.
-    pub(super) host_generation: u64,
+    pub(crate) host_generation: u64,
     /// Active startup task, replaced rather than pushed to `_tasks`.
     pub(super) startup_task: Option<Task<()>>,
     /// Active manual SSH reconnect or in-place target swap task, replaced rather than pushed to `_tasks`.
@@ -404,6 +410,11 @@ impl Store {
                 chat_used: HashMap::new(),
                 chat_tick: 0,
                 selected: None,
+                draft: Default::default(),
+                carry_draft: false,
+                draft_team: None,
+                draft_model: None,
+                saved_drafts: Vec::new(),
                 selections: 0,
                 pending_permission: None,
                 pending_worktree: false,

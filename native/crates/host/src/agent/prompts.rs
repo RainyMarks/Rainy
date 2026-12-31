@@ -95,7 +95,7 @@ struct Candidate {
 fn candidates(home: &Path, cwd: Option<&Path>) -> Vec<Candidate> {
     let mut list = vec![Candidate { path: home.join("AGENTS.md"), label: "$RAINY_HOME/AGENTS.md".into(), global: true }];
     let Some(cwd) = cwd else { return list };
-    let root = project_root(cwd);
+    let root = project_root(home, cwd);
     let directories = directories_between(&root, cwd);
     for (index, directory) in directories.iter().enumerate() {
         let own = index + 1 == directories.len();
@@ -132,7 +132,7 @@ pub fn instructions_status(home: &Path, cwd: Option<&Path>) -> Value {
             })
         })
         .collect();
-    json!({ "budgetBytes": BUDGET_BYTES, "root": cwd.map(|cwd| project_root(cwd).to_string_lossy().into_owned()), "files": files })
+    json!({ "budgetBytes": BUDGET_BYTES, "root": cwd.map(|cwd| project_root(home, cwd).to_string_lossy().into_owned()), "files": files })
 }
 
 /// Save one of the files [`instructions_status`] lists, unless it changed since the page read it.

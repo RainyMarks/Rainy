@@ -136,13 +136,14 @@ impl Session {
             }));
             (touched, loaded, PathBuf::from(&inner.chat.cwd))
         };
+        let home = self.services.env.home.clone();
         let extra = tokio::task::spawn_blocking(move || {
             let mut loaded = loaded;
             let mut seen = HashSet::new();
             let mut rendered = Vec::new();
             for path in touched {
                 if seen.insert(path.clone())
-                    && let Some(text) = render_additional(&cwd, &path, &mut loaded)
+                    && let Some(text) = render_additional(&home, &cwd, &path, &mut loaded)
                 {
                     rendered.push(text);
                 }

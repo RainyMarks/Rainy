@@ -196,6 +196,9 @@ impl Store {
         let leave = summary.archived && self.selected.as_ref().is_some_and(|id| id == &summary.id
             || summary.collaboration.as_ref().is_some_and(|links| links.iter().any(|s| &s.session_id == id)))
             && self.summaries.iter().any(|old| old.id == summary.id && !old.archived);
+        if self.selected.as_ref() == Some(&summary.id) {
+            self.draft.workspace.clone_from(&summary.workspace_id);
+        }
         if let Some(edits) = &mut self.pending_summary_edits {
             edits.insert(summary.id.clone());
         }
@@ -552,6 +555,13 @@ impl Store {
     }
 
     pub fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if let Some(selected) = id.as_ref() {
+            self.carry_draft = false;
+            self.draft_team = None;
+            self.draft = self.summaries.iter().find(|s| s.id == *selected).and_then(|s| s.workspace_id.clone())
+                .or_else(|| rainy_protocol::team_key(selected).map(|(workspace, _)| workspace.to_owned()))
+                .map(super::navigation::DraftRoute::project).unwrap_or_default();
+        }
         if let Some(id) = &id && rainy_protocol::team_key(id).is_none() {
             self.chat(id, cx);
             // An external agent's chat may run a team (a swarm, teamwork, sub-agents); a chat just made may not be
@@ -577,7 +587,12 @@ impl Store {
     /// once the chat exists); resolves with its id. The caller selects it, unless `selections` moved on meanwhile: a
     /// user who went to another chat stays there.
     pub fn create_chat(&mut self, workspace_id: Option<String>, cx: &mut Context<Self>) -> Task<Result<String, RpcError>> {
-        let mut params = json!({ "workspaceId": workspace_id });
+        let mut params = json!({ "workspaceId": workspace_id, "standalone": workspace_id.is_none() });
+        let generation = self.host_generation;
+        let since = self.selections;
+        if self.pending_external.is_none() && let Some(model) = &self.draft_model {
+            params["model"] = json!(model);
+        }
         if let Some(mode) = &self.pending_permission {
             params["permission"] = json!(mode);
         }
@@ -604,6 +619,9 @@ impl Store {
             let mut summary = serde_json::from_value::<SessionSummary>(request.await?)
                 .map_err(|error| RpcError { code: "invalid-response".into(), message: error.to_string(), data: None })?;
             let id = summary.id.clone();
+            if this.read_with(cx, |store, _| store.host_generation != generation).unwrap_or(true) {
+                return Err(RpcError { code: "disconnected".into(), message: String::new(), data: None });
+            }
             // Orchestration picked before the first message is set before that message goes out.
             if let Some(executor) = orchestrate
                 && let Ok(call) = this.update(cx, |store, _| store.call("chat.setOrchestrate", json!({ "sessionId": id, "executor": executor })))
@@ -612,11 +630,15 @@ impl Store {
                 summary.orchestrate = Some(executor);
             }
             let _ = this.update(cx, |store, cx| {
-                store.pending_permission = None;
-                store.pending_worktree = false;
-                store.pending_orchestrate = None;
-                store.pending_external = None;
-                store.pending_external_model = None;
+                if store.host_generation != generation { return; }
+                if store.selections == since {
+                    store.pending_permission = None;
+                    store.pending_worktree = false;
+                    store.pending_orchestrate = None;
+                    store.pending_external = None;
+                    store.pending_external_model = None;
+                    store.draft_model = None;
+                }
                 store.upsert_summary(summary, cx);
                 cx.notify();
             });

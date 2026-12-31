@@ -14,6 +14,7 @@ pub mod manage;
 pub mod markdown;
 pub mod metrics;
 pub mod motion;
+pub mod navigation;
 pub mod notify;
 pub mod optics;
 pub mod palette;
@@ -77,7 +78,7 @@ pub fn insert_into_composer(snippet: String, window: &mut Window, cx: &mut App) 
 pub fn ask_ai(text: String, window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(crate::ui::ide::ShowChat), cx);
     let store = Store::global(cx);
-    let workspace = crate::store::ide::Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
+    let workspace = store.read(cx).draft.workspace.clone();
     let (session, since) = (store.read(cx).selected.clone(), store.read(cx).selections);
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
@@ -129,7 +130,7 @@ pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
     let ide = crate::store::ide::Ide::global(cx);
     let key = {
         let ide = ide.read(cx);
-        if ide.workspace.is_none() {
+        if !navigation::has_project(cx) {
             return;
         }
         ide.key_from_absolute(path).or_else(|| (!path.starts_with('/') && !path.contains(':')).then(|| path.trim_start_matches("./").to_owned()))

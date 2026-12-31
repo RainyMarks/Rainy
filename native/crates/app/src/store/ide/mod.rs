@@ -133,8 +133,9 @@ pub struct Ide {
     pub(super) closing: BTreeSet<String>,
     /// The chat to show for the project just opened, until the chat list has loaded.
     pub(super) pending_session: Option<Option<String>>,
-    /// The project is being shown for a new chat: its last chat is not brought back when its state arrives.
-    pub(super) fresh: bool,
+    /// A delayed restore may only select a chat if navigation has not changed since it started.
+    selection_epoch: u64,
+    workspace_generation: u64,
     /// Lists the shown directories again a moment after the Host reports changed files.
     pub(super) relist: Option<Task<()>>,
     /// Checks open files and listings every few seconds; asking also keeps the Host watching their folders.
@@ -202,7 +203,8 @@ impl Ide {
                 window: None,
                 closing: BTreeSet::new(),
                 pending_session: None,
-                fresh: false,
+                selection_epoch: 0,
+                workspace_generation: 0,
                 reveals: HashMap::new(),
                 relist: None,
                 poll: None,
@@ -249,6 +251,9 @@ impl Ide {
 
     /// Clear every per-workspace field so switching, removing, or reconnecting never leaves stale tabs, reveals or locks.
     pub(super) fn clear_workspace_state(&mut self) {
+        self.workspace_generation = self.workspace_generation.wrapping_add(1);
+        self.state = None;
+        self.pending_session = None;
         self.save_task = None;
         self.relist = None;
         self.listings.clear();
@@ -293,6 +298,8 @@ impl Ide {
                 });
             }
         }));
+        let since = self.store.read(cx).selections;
+        let host = self.store.read(cx).host_generation;
         let list = self.request::<Vec<IdeWorkspace>>(json!({ "op": "workspaces.list", "includeArchived": true }), cx);
         let selection = self.request::<WorkspaceSelection>(json!({ "op": "state.selection.read" }), cx);
         let default_workspace = self
@@ -304,15 +311,17 @@ impl Ide {
         cx.spawn_in(window, async move |this, cx| {
             let (list, selection) = (list.await, selection.await);
             let shown = this.update_in(cx, |this, window, cx| {
+                if this.store.read(cx).host_generation != host { return (None, false); }
                 match list {
                     Ok(workspaces) => this.set_projects(workspaces, cx),
                     Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
                 }
+                if this.store.read(cx).selections != since { return (None, false); }
                 let selected = selection.ok().and_then(|selection| selection.workspace_id);
                 let shown = selected
                     .as_ref()
                     .and_then(|id| this.workspaces.iter().find(|w| w.workspace_id == *id).cloned())
-                    .map(|workspace| this.select_task(workspace, window, cx));
+                    .map(|workspace| this.select_task(workspace, true, window, cx));
                 cx.notify();
                 (shown, selected.is_none() && this.workspaces.is_empty())
             });
@@ -346,6 +355,9 @@ impl Ide {
         cx.notify();
 
         let Some(handle) = self.window else { return };
+        let since = self.store.read(cx).selections;
+        let host = self.store.read(cx).host_generation;
+        let keep = self.store.read(cx).selected.is_some() || self.store.read(cx).draft != Default::default();
         let list = rpc.request::<Vec<IdeWorkspace>>("ide", json!({ "op": "workspaces.list", "includeArchived": true }));
         let selection = rpc.request::<WorkspaceSelection>("ide", json!({ "op": "state.selection.read" }));
         let default_workspace = self
@@ -359,15 +371,17 @@ impl Ide {
             let Some(ide) = this.upgrade() else { return };
             let next = handle.update(cx, |_, window, cx| {
                 ide.update(cx, |this, cx| {
+                    if this.store.read(cx).host_generation != host { return (None, false); }
                     match list {
                         Ok(workspaces) => this.set_projects(workspaces, cx),
                         Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
                     }
-                    let selected = selection.ok().and_then(|selection| selection.workspace_id);
+                    if this.store.read(cx).selections != since { return (None, false); }
+                    let selected = this.store.read(cx).draft.workspace.clone().or_else(|| selection.ok().and_then(|selection| selection.workspace_id));
                     let chosen = selected.and_then(|id| this.workspaces.iter().find(|w| w.workspace_id == id).cloned());
-                    let shown = chosen.map(|workspace| this.select_task(workspace, window, cx));
+                    let shown = chosen.map(|workspace| this.select_task(workspace, !keep, window, cx));
                     cx.notify();
-                    (shown, this.workspace.is_none() && this.workspaces.is_empty())
+                    (shown, !keep && this.workspace.is_none() && this.workspaces.is_empty())
                 })
             });
             if let Ok((Some(shown), _)) = next {
@@ -400,20 +414,35 @@ impl Ide {
         self.open_folder_task(path, window, cx).detach();
     }
 
+    pub fn bind_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_as(path, true, window, cx).detach();
+    }
+
     /// `open_folder`, done once the project's saved tabs are shown; `false` when it could not be opened.
     fn open_folder_task(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.open_as(path, false, window, cx)
+    }
+
+    fn open_as(&mut self, path: String, carry: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let since = self.store.read(cx).selections;
+        let generation = self.store.read(cx).host_generation;
         let request = self.request::<IdeWorkspace>(json!({ "op": "workspaces.open", "path": path }), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let shown = this.update_in(cx, |this, window, cx| match result {
                 Ok(workspace) => {
+                    if this.store.read(cx).host_generation != generation { return None; }
                     this.workspaces.retain(|w| w.workspace_id != workspace.workspace_id);
                     this.store.update(cx, |store, cx| {
                         store.archived_projects.retain(|w| w.workspace_id != workspace.workspace_id);
                         store.projects_changed(cx);
                     });
                     this.workspaces.push(workspace.clone());
-                    Some(this.select_task(workspace, window, cx))
+                    if this.store.read(cx).selections != since { return None; }
+                    let id = workspace.workspace_id.clone();
+                    let task = this.select_task(workspace, false, window, cx);
+                    this.open_page(id, carry, cx);
+                    Some(task)
                 }
                 Err(error) => {
                     this.error = Some(ide_error(this.locale(cx), &error));
@@ -433,26 +462,40 @@ impl Ide {
 
     /// Show a project: its saved tabs and expanded folders (`selectWorkspace`).
     pub fn select(&mut self, workspace: IdeWorkspace, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_task(workspace, window, cx).detach();
+        let id = workspace.workspace_id.clone();
+        self.select_task(workspace, false, window, cx).detach();
+        self.open_page(id, false, cx);
+    }
+
+    fn open_page(&mut self, id: String, carry: bool, cx: &mut Context<Self>) {
+        self.pending_session = None;
+        self.store.update(cx, |store, cx| {
+            if carry {
+                store.fresh_draft(Some(id), true, cx);
+            } else {
+                store.start_draft(crate::store::navigation::DraftRoute::project(id), false, cx);
+            }
+        });
     }
 
     /// Show a project for a new chat in it (the sidebar's "+" of a project): its last chat stays where it is.
     pub fn select_for_new_chat(&mut self, workspace: IdeWorkspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.as_ref().is_some_and(|current| current.workspace_id == workspace.workspace_id) {
-            return;
-        }
-        self.fresh = true;
-        self.select_task(workspace, window, cx).detach();
+        self.pending_session = None;
+        self.select_task(workspace, false, window, cx).detach();
     }
 
     /// `select`, done once the project's saved tabs are shown and their files read.
-    fn select_task(&mut self, workspace: IdeWorkspace, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+    fn select_task(&mut self, workspace: IdeWorkspace, restore: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         if self.workspace.as_ref().is_some_and(|current| current.workspace_id == workspace.workspace_id) {
             return Task::ready(());
         }
         self.flush_state(cx);
         self.workspace = Some(workspace.clone());
+        self.pending_session = None;
+        self.selection_epoch = self.store.read(cx).selections;
+        let epoch = self.selection_epoch;
         self.clear_workspace_state();
+        let generation = self.workspace_generation;
         self.loading = true;
         self.error = None;
         cx.emit(IdeEvent::WorkspaceChanged);
@@ -464,7 +507,7 @@ impl Ide {
             let state = state.await;
             let _ = selection.await;
             let reads = this.update_in(cx, |this, window, cx| {
-                if this.workspace_id().as_deref() != Some(id.as_str()) {
+                if this.workspace_id().as_deref() != Some(id.as_str()) || this.workspace_generation != generation {
                     return Vec::new();
                 }
                 this.loading = false;
@@ -504,7 +547,7 @@ impl Ide {
                 this.active = active.filter(|key| tabs.contains(key)).or_else(|| tabs.first().cloned());
                 // A project in team mode opens the shared conversation, even after inspecting a member chat.
                 let last = this.state.as_ref().and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
-                let skip = std::mem::take(&mut this.fresh) | SKIP_LAST_CHAT.swap(false, Ordering::Relaxed);
+                let skip = (!restore || this.store.read(cx).selections != epoch) | SKIP_LAST_CHAT.swap(false, Ordering::Relaxed);
                 this.pending_session = if skip { None } else { Some(last) };
                 this.restore_session(cx);
                 cx.emit(IdeEvent::ActiveChanged);
@@ -534,7 +577,11 @@ impl Ide {
                     this.update_in(cx, |ide, window, cx| ide.open_task(key, true, window, cx)).ok()
                 } else if let Some((workspace, key)) = holding {
                     let id = workspace.workspace_id.clone();
-                    let Ok(shown) = this.update_in(cx, |ide, window, cx| ide.select_task(workspace, window, cx)) else { return };
+                    let Ok(shown) = this.update_in(cx, |ide, window, cx| {
+                        let task = ide.select_task(workspace, false, window, cx);
+                        ide.open_page(id.clone(), false, cx);
+                        task
+                    }) else { return };
                     shown.await;
                     this.update_in(cx, |ide, window, cx| (ide.workspace_id().as_deref() == Some(id.as_str())).then(|| ide.open_task(key, true, window, cx)))
                         .ok()
@@ -611,6 +658,10 @@ impl Ide {
     /// Show the project's last chat, unless the chat shown already belongs to the project.
     fn restore_session(&mut self, cx: &mut Context<Self>) {
         let (Some(workspace), Some(last)) = (self.workspace_id(), self.pending_session.clone()) else { return };
+        if self.store.read(cx).selections != self.selection_epoch {
+            self.pending_session = None;
+            return;
+        }
         let store = self.store.clone();
         if store.read(cx).summaries.is_empty() && last.is_some() {
             return;
@@ -621,7 +672,11 @@ impl Ide {
             if !store.selected.as_ref().is_some_and(belongs) {
                 let chosen = last.filter(belongs).map(|id| store.team_parent(&id).map_or(id, |team| team.id.clone()))
                     .filter(|id| store.summaries.iter().any(|s| s.id == *id && !s.archived));
-                store.select(chosen, cx);
+                if chosen.is_some() {
+                    store.select(chosen, cx);
+                } else {
+                    store.start_draft(crate::store::navigation::DraftRoute::project(workspace), false, cx);
+                }
             }
         });
     }
@@ -754,7 +809,9 @@ impl Ide {
                 store.update(cx, |store, cx| {
                     store.archived_projects.retain(|w| w.workspace_id != workspace_id);
                     if action == Archive { store.archived_projects.push(project); }
-                    if leaving { store.select(None, cx); }
+                    if leaving && store.draft.workspace.as_ref() == Some(&workspace_id) {
+                        store.fresh_draft(None, false, cx);
+                    }
                     store.projects_changed(cx);
                 });
                 cx.notify();

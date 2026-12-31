@@ -1,6 +1,6 @@
 //! RPC parameter DTOs deserialized by [`super::Agent`] method handlers.
 
-use rainy_protocol::chat::{ExternalAgentConfig, ExternalBackendRef, ImageContent};
+use rainy_protocol::chat::{ExternalAgentConfig, ImageContent};
 use serde::Deserialize;
 
 use crate::agent::hooks::HookRule;
@@ -51,21 +51,6 @@ impl ItemParams {
 pub(super) struct ListParams {
     pub(super) workspace_id: Option<String>,
     pub(super) archived: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct CreateParams {
-    pub(super) workspace_id: Option<String>,
-    pub(super) cwd: Option<String>,
-    pub(super) permission: Option<String>,
-    /// Work in a new Git worktree of the project instead of its checkout.
-    #[serde(default)]
-    pub(super) worktree: bool,
-    #[serde(default)]
-    pub(super) external_backend: Option<ExternalBackendRef>,
-    #[serde(default)]
-    pub(super) model: Option<ModelSelection>,
 }
 
 #[derive(Deserialize)]

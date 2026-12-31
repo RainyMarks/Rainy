@@ -4,6 +4,14 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.2.0 · 2026-12-31
+
+- **Open a project and choose what to do next.** Press Ctrl+O to pick a project or folder. Click a project name to see its home page, with a message box and up to five conversations, pins first. Click a chat title to resume it. Existing projects, transcripts and working directories need no migration.
+- **Start a separate task.** Click + beside a project to start there, or press Ctrl+Shift+N to work in the project open in the editor. Before the first message, check the location beside the message box. For Git projects you can choose Original folder or Worktree.
+- **Ask without a project.** Ctrl+N starts a chat with its own working directory. A Full auto default becomes Ask for this chat. Read-only stays Read-only. You can choose another mode. A separate directory provides no sandbox.
+- **Find conversations across projects on the current host.** Needs approval, Pinned and Recent chats show tasks in one sidebar. Ctrl+Alt+K finds projects, paths and titles, and searches message text from two characters.
+- **Keep unsent work separate.** Reopen text and images from Drafts. Up to 24 background drafts stay in memory until you exit. Switching projects leaves a draft in place. Choosing a new location in the message box moves it there.
+
 ## 5.1.4 · 2026-12-30
 
 - **Explicit click-to-authorize for Antigravity.** Unauthorized Antigravity no longer runs background login commands during startup, model catalog refreshes, quota checks or project collaboration, eliminating repeated login popups. Authorize on demand under Settings → Models → External Agents with single-flight login, cancel and revoke.

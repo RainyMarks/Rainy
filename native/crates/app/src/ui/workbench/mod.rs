@@ -43,7 +43,7 @@ use crate::ui::ide::{
     FormatDocument, GitRefresh, GoToLine, MarkdownFocus, MarkdownSource, MarkdownTypewriter, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings,
     QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer, ZoomIn, ZoomOut, ZoomReset,
     ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleChatOutline, ToggleFiles, ToggleTerminal,
-    choose_folder, editor_commands, quick_open, run_dialog,
+    editor_commands, quick_open, run_dialog,
 };
 use crate::ui::metrics::MetricsView;
 use crate::ui::settings::{CloseSettings, Section, SettingsView};
@@ -886,12 +886,13 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.agent_visible = true;
                 this.sidebar_peek = false;
-                this.store.update(cx, |store, cx| store.select(None, cx));
+                this.store.update(cx, |store, cx| store.fresh_draft(None, false, cx));
                 if this.agent() {
                     this.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
                 }
                 cx.notify();
             }))
+            .on_action(|_: &crate::ui::ide::NewProjectChat, window, cx| crate::ui::navigation::new_here(window, cx))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| {
                 this.ide_mode(window, cx);
                 this.show_side(Side::Search, window, cx);
@@ -984,7 +985,7 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
                 if matches!(this.store.read(cx).phase, Phase::Ready) {
-                    choose_folder(window, cx);
+                    crate::ui::navigation::open_picker(window, cx);
                 }
             }))
             .bg(theme.background)

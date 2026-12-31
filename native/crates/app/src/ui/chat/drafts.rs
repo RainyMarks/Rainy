@@ -7,7 +7,8 @@ use std::sync::Arc;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use rainy_protocol::{ImageContent, RpcError};
+use rainy_protocol::{ExternalBackendRef, ImageContent, ModelSelection, RpcError};
+use crate::store::navigation::{DraftEntry, DraftKey};
 use serde_json::{Value, json};
 
 use super::ChatPane;
@@ -29,6 +30,17 @@ pub(super) struct Attachment {
 pub(super) struct Draft {
     pub(super) text: String,
     pub(super) attachments: Vec<Attachment>,
+    options: DraftOptions,
+}
+
+#[derive(Default)]
+struct DraftOptions {
+    model: Option<ModelSelection>,
+    external: Option<ExternalBackendRef>,
+    external_model: Option<ModelSelection>,
+    orchestrate: Option<ModelSelection>,
+    permission: Option<String>,
+    worktree: bool,
 }
 
 /// An image being attached: pasted bytes, or a file read off the interface thread.
@@ -38,7 +50,7 @@ pub(super) enum NewImage {
 }
 
 /// Record recency for `key` and evict the oldest non-empty-session drafts beyond `cap`.
-pub(super) fn touch_and_evict_draft<T>(drafts: &mut HashMap<Option<String>, T>, order: &mut VecDeque<Option<String>>, key: Option<String>, cap: usize) {
+pub(super) fn touch_and_evict_draft<K: Eq + std::hash::Hash, T>(drafts: &mut HashMap<Option<K>, T>, order: &mut VecDeque<Option<K>>, key: Option<K>, cap: usize) {
     order.retain(|k| k != &key);
     order.push_back(key);
     while drafts.len() > cap {
@@ -53,29 +65,90 @@ pub(super) fn touch_and_evict_draft<T>(drafts: &mut HashMap<Option<String>, T>, 
 }
 
 impl ChatPane {
+    pub(super) fn store_draft_is_new(&self) -> bool {
+        self.draft_key.as_ref().is_none_or(|key| key.session.is_none())
+    }
+
+    fn publish_drafts(&self, cx: &mut Context<Self>) {
+        let saved = self.draft_order.iter().rev().filter_map(|key| {
+            let draft = self.drafts.get(key)?;
+            let preview = draft.text.trim().lines().next().unwrap_or_default().chars().take(58).collect();
+            Some(DraftEntry { key: key.clone()?, preview })
+        }).collect();
+        self.store.update(cx, |store, cx| store.set_saved_drafts(saved, cx));
+    }
+
     /// Keep the composer's text and images with the chat they were typed for, and bring back those of `next`.
-    pub(super) fn swap_draft(&mut self, next: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn swap_draft(&mut self, next: Option<DraftKey>, window: &mut Window, cx: &mut Context<Self>) {
+        let carry = self.store.update(cx, |s, _| std::mem::take(&mut s.carry_draft));
         if next == self.draft_key {
+            return;
+        }
+        if carry && self.store_draft_is_new() {
+            self.draft_key = next;
+            self.store.update(cx, |store, _| {
+                store.pending_worktree = false;
+                if store.pending_permission.as_deref() == Some("auto") {
+                    store.pending_permission = Some("ask".to_owned());
+                }
+            });
+            self.cancel_suggestions();
+            cx.notify();
             return;
         }
         let text = self.composer.read(cx).value().to_string();
         let attachments = std::mem::take(&mut self.attachments);
         let previous = std::mem::replace(&mut self.draft_key, next.clone());
+        // Take the destination before enforcing the cap, even when it was least recently used.
+        self.draft_order.retain(|k| k != &next);
+        let saved = self.drafts.remove(&next);
         if text.trim().is_empty() && attachments.is_empty() {
             self.draft_order.retain(|k| k != &previous);
             self.drafts.remove(&previous);
         } else {
-            self.drafts.insert(previous.clone(), Draft { text, attachments });
-            touch_and_evict_draft(&mut self.drafts, &mut self.draft_order, previous, MAX_DRAFTS);
+            let store = self.store.read(cx);
+            let options = DraftOptions {
+                model: store.draft_model.clone().or_else(|| store.models.as_ref()?.selected.clone()),
+                external: store.pending_external.clone(),
+                external_model: store.pending_external_model.clone(),
+                orchestrate: store.pending_orchestrate.clone(),
+                permission: store.pending_permission.clone(),
+                worktree: store.pending_worktree,
+            };
+            self.drafts.insert(previous.clone(), Draft { text, attachments, options });
+            touch_and_evict_draft(&mut self.drafts, &mut self.draft_order, previous.clone(), MAX_DRAFTS);
         }
-        self.draft_order.retain(|k| k != &next);
-        let draft = self.drafts.remove(&next).unwrap_or_default();
+        let restore = saved.is_some();
+        let draft = saved.unwrap_or_default();
+        if self.store_draft_is_new() {
+            self.store.update(cx, |s, _| {
+                let opts = draft.options;
+                s.draft_model = opts.model;
+                if restore || previous.as_ref().is_some_and(|k| k.session.is_none()) {
+                    s.pending_external = opts.external;
+                    s.pending_external_model = opts.external_model;
+                }
+                s.pending_orchestrate = opts.orchestrate;
+                s.pending_permission = opts.permission;
+                s.pending_worktree = opts.worktree;
+            });
+        } else {
+            self.store.update(cx, |s, _| {
+                s.draft_model = None;
+                s.pending_external = None;
+                s.pending_external_model = None;
+                s.pending_permission = None;
+                s.pending_worktree = false;
+                s.pending_orchestrate = None;
+            });
+        }
         self.attachments = draft.attachments;
         self.composer_has_text = !draft.text.trim().is_empty();
         self.suppress_typing_notify = true;
         self.composer.update(cx, |state, cx| state.set_value(draft.text, window, cx));
         self.suppress_typing_notify = false;
         self.cancel_suggestions();
+        self.publish_drafts(cx);
     }
 
     /// Send the composer's text; while the chat works it is queued or steered (`busyEnter`, Ctrl+Enter for the other).
@@ -104,7 +177,9 @@ impl ChatPane {
             return;
         }
         // The draft belongs to the chat shown (`swap_draft`), which is where it goes.
-        let session = self.draft_key.clone();
+        let Some(key) = self.draft_key.clone() else { return };
+        if self.store.read(cx).draft_key(false) != key { return; }
+        let session = key.session.clone();
         let images = std::mem::take(&mut self.attachments);
         self.cancel_suggestions();
         let mode = self.busy(cx).then(|| {
@@ -126,17 +201,20 @@ impl ChatPane {
         self.list.scroll_to_end();
         self.scrolled_up = false;
         let store = self.store.clone();
-        let workspace = crate::store::ide::Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
+        let workspace = key.route.workspace.clone();
+        let generation = store.read(cx).host_generation;
         if session.is_none() {
             self.creating = true;
         }
         let since = self.store.read(cx).selections;
         cx.notify();
+        let create = session.is_none().then(|| store.update(cx, |store, cx| store.create_chat(workspace, cx)));
         cx.spawn_in(window, async move |this, cx| {
             let session = match session {
                 Some(id) => id,
                 None => {
-                    let created = store.update(cx, |store, cx| store.create_chat(workspace, cx)).await;
+                    let Some(create) = create else { return };
+                    let created = create.await;
                     let _ = this.update(cx, |this, cx| {
                         this.creating = false;
                         cx.notify();
@@ -146,16 +224,14 @@ impl ChatPane {
                             && this.store.read(cx).selections == since
                         {
                             // The composer, still on the new chat, now belongs to the chat made for its message.
-                            if this.draft_key.is_none() {
-                                this.draft_key = Some(id.clone());
-                            }
                             this.store.update(cx, |store, cx| store.select(Some(id.clone()), cx));
+                            this.draft_key = Some(this.store.read(cx).draft_key(false));
                         }
                     });
                     match created {
                         Ok(id) => id,
                         Err(error) => {
-                            let _ = this.update_in(cx, |this, window, cx| this.send_failed(None, typed, images, &error, window, cx));
+                            let _ = this.update_in(cx, |this, window, cx| this.send_failed(Some(key), typed, images, &error, window, cx));
                             return;
                         }
                     }
@@ -168,16 +244,21 @@ impl ChatPane {
             if let Some(mode) = mode {
                 params["mode"] = json!(mode);
             }
-            let call = store.read_with(cx, |store, _| store.call("chat.send", params));
-            if let Err(error) = call.await {
-                let _ = this.update_in(cx, |this, window, cx| this.send_failed(Some(session), typed, images, &error, window, cx));
+            let call = store.read_with(cx, |store, _| (store.host_generation == generation).then(|| store.call("chat.send", params)));
+            let result = match call {
+                Some(call) => call.await,
+                None => Err(RpcError { code: "disconnected".into(), message: String::new(), data: None }),
+            };
+            if let Err(error) = result {
+                let sent = DraftKey { session: Some(session), route: Default::default(), ..key };
+                let _ = this.update_in(cx, |this, window, cx| this.send_failed(Some(sent), typed, images, &error, window, cx));
             }
         })
         .detach();
     }
 
     /// Say why a message did not go out, and put it back in front of what its draft holds now.
-    fn send_failed(&mut self, key: Option<String>, text: String, images: Vec<Attachment>, error: &RpcError, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_failed(&mut self, key: Option<DraftKey>, text: String, images: Vec<Attachment>, error: &RpcError, window: &mut Window, cx: &mut Context<Self>) {
         let message = trf(cx, "chat.sendFailed", &[("message", &crate::ui::error_text(cx, error))]);
         window.push_notification(Notification::error(message), cx);
         if key == self.draft_key {
@@ -191,6 +272,7 @@ impl ChatPane {
             draft.text = merge_text(text, std::mem::take(&mut draft.text));
             draft.attachments = merge_images(images, std::mem::take(&mut draft.attachments));
             touch_and_evict_draft(&mut self.drafts, &mut self.draft_order, key, MAX_DRAFTS);
+            self.publish_drafts(cx);
         }
         cx.notify();
     }
@@ -228,6 +310,7 @@ impl ChatPane {
                             attachments.push(attachment);
                             if !is_current {
                                 touch_and_evict_draft(&mut this.drafts, &mut this.draft_order, key, MAX_DRAFTS);
+                                this.publish_drafts(cx);
                             }
                             if let Some(added) = added {
                                 window.push_notification(Notification::success(added), cx);

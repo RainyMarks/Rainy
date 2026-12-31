@@ -96,6 +96,7 @@ fn key_bindings() -> Vec<KeyBinding> {
         // depth, the layout switch wins there too, where the keyboard usually is.
         KeyBinding::new("ctrl-shift-a", crate::ui::agent::ToggleMode, Some("Input")),
         KeyBinding::new("ctrl-n", NewChat, Some("Workbench && !Terminal")),
+        KeyBinding::new("ctrl-shift-n", NewProjectChat, Some("Workbench && !Terminal")),
         KeyBinding::new("ctrl-b", crate::ui::agent::ToggleSidebar, Some("Workbench && !Terminal")),
         // In-chat search (`Ctrl+F`) binds inside `ChatPane` (including its composer & search input) and on unfocused
         // workbench areas, leaving the code editor's `Input && mode == editor` and `Terminal` completely untouched.
@@ -105,43 +106,59 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+actions!(rainy, [NewProjectChat]);
+
 /// Choose a folder and open it as a project (3.x "open Windows folder"): Windows' own picker, its path mapped into WSL
 /// with `wslpath` on a WSL host; on an SSH server, whose folders the Windows picker cannot reach, the in-app browser.
 pub fn choose_folder(window: &mut Window, cx: &mut App) {
-    pick_folder(false, window, cx);
+    pick_folder(false, false, window, cx);
+}
+
+pub fn pick_project_folder(carry: bool, window: &mut Window, cx: &mut App) {
+    pick_folder(false, carry, window, cx);
+}
+
+pub fn browse_project_folder(carry: bool, window: &mut Window, cx: &mut App) {
+    folder_dialog::open(false, carry, window, cx);
 }
 
 /// Choose a folder and add it to the shown project (3.x "add folder to workspace").
 pub fn choose_folder_to_attach(window: &mut Window, cx: &mut App) {
-    pick_folder(true, window, cx);
+    pick_folder(true, false, window, cx);
 }
 
 /// Browse the execution host's own folders in the app (3.x "browse folders on current host").
 pub fn browse_folder(window: &mut Window, cx: &mut App) {
-    folder_dialog::open(false, window, cx);
+    folder_dialog::open(false, false, window, cx);
 }
 
-fn adopt(path: String, attach: bool, window: &mut Window, cx: &mut App) {
-    Ide::global(cx).update(cx, |ide, cx| if attach { ide.attach_root(path, window, cx) } else { ide.open_folder(path, window, cx) });
+fn adopt(path: String, attach: bool, carry: bool, window: &mut Window, cx: &mut App) {
+    Ide::global(cx).update(cx, |ide, cx| {
+        if attach { ide.attach_root(path, window, cx); }
+        else if carry { ide.bind_folder(path, window, cx); }
+        else { ide.open_folder(path, window, cx); }
+    });
 }
 
-fn pick_folder(attach: bool, window: &mut Window, cx: &mut App) {
+fn pick_folder(attach: bool, carry: bool, window: &mut Window, cx: &mut App) {
     // Debug builds under test take the folder from the environment instead of a picker over the tester's windows.
     if cfg!(debug_assertions)
         && let Some(path) = std::env::var_os("RAINY_QA_PICK_FOLDER")
     {
-        adopt(path.to_string_lossy().into_owned(), attach, window, cx);
+        adopt(path.to_string_lossy().into_owned(), attach, carry, window, cx);
         return;
     }
     let target = Store::global(cx).read(cx).target.clone();
     let distro = match &target {
         Some(ExecutionTarget::Ssh { .. }) => {
-            folder_dialog::open(attach, window, cx);
+            folder_dialog::open(attach, carry, window, cx);
             return;
         }
         Some(ExecutionTarget::Wsl { distro, .. }) => Some(distro.clone()),
         _ => None,
     };
+    let since = Store::global(cx).read(cx).selections;
+    let generation = Store::global(cx).read(cx).host_generation;
     let chosen = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
@@ -168,7 +185,12 @@ fn pick_folder(attach: bool, window: &mut Window, cx: &mut App) {
                 }
                 None => path.to_string_lossy().into_owned(),
             };
-            let _ = cx.update(|window, cx| adopt(path, attach, window, cx));
+            let _ = cx.update(|window, cx| {
+                let s = Store::global(cx).read(cx);
+                if s.selections == since && s.host_generation == generation {
+                    adopt(path, attach, carry, window, cx);
+                }
+            });
         })
         .detach();
 }
@@ -226,8 +248,10 @@ mod tests {
         let composer = ["Root", "Workbench", "Input mode=textarea"];
         let terminal = ["Root", "Workbench", "Terminal"];
         assert_eq!(resolve("ctrl-n", &composer), (vec!["rainy::NewChat"], false));
+        assert_eq!(resolve("ctrl-shift-n", &composer), (vec!["rainy::NewProjectChat"], false));
         assert_eq!(resolve("ctrl-b", &["Root", "Workbench", "Input mode=editor"]), (vec!["rainy::ToggleSidebar"], false));
         assert_eq!(resolve("ctrl-n", &terminal), (vec![], false));
+        assert_eq!(resolve("ctrl-shift-n", &terminal), (vec![], false));
         assert_eq!(resolve("ctrl-b", &terminal), (vec![], false));
         assert_eq!(resolve("ctrl-shift-a", &terminal), (vec!["rainy::ToggleMode"], false));
         assert_eq!(resolve("ctrl-shift-a", &composer).0.first(), Some(&"rainy::ToggleMode"));

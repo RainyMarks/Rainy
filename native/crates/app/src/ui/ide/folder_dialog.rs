@@ -13,7 +13,6 @@ use rainy_protocol::{DirectoryListing, RpcError};
 use serde_json::json;
 
 use crate::store::Store;
-use crate::store::ide::Ide;
 use crate::ui::{motion, tr};
 
 pub struct FolderBrowser {
@@ -229,7 +228,9 @@ impl Render for FolderBrowser {
 }
 
 /// Browse the Host's folders and open the chosen one as a project, or add it to the shown one.
-pub fn open(attach: bool, window: &mut Window, cx: &mut App) {
+pub fn open(attach: bool, carry: bool, window: &mut Window, cx: &mut App) {
+    let since = Store::global(cx).read(cx).selections;
+    let generation = Store::global(cx).read(cx).host_generation;
     let browser = cx.new(|cx| FolderBrowser::new(window, cx));
     window.open_dialog(cx, move |dialog, window, cx| {
         let chosen = browser.clone();
@@ -245,7 +246,10 @@ pub fn open(attach: bool, window: &mut Window, cx: &mut App) {
                     .child(Button::new("folder-open").primary().label(tr(cx, "app.browserOpen")).on_click(move |_, window, cx| {
                         let Some(path) = chosen.read(cx).current() else { return };
                         window.close_dialog(cx);
-                        Ide::global(cx).update(cx, |ide, cx| if attach { ide.attach_root(path, window, cx) } else { ide.open_folder(path, window, cx) });
+                        let s = Store::global(cx).read(cx);
+                        if s.selections == since && s.host_generation == generation {
+                            super::adopt(path, attach, carry, window, cx);
+                        }
                     })),
             )
     });

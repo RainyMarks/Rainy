@@ -22,8 +22,15 @@ pub struct File {
     pub content: String,
 }
 
-/// The project root of a working directory: the nearest ancestor holding `.git`, else the directory itself.
-pub fn project_root(cwd: &Path) -> PathBuf {
+/// A standalone chat starts its own instruction scope even when the user keeps their home in Git.
+/// Other chats use the nearest ancestor holding `.git`, else their own working directory.
+pub fn project_root(home: &Path, cwd: &Path) -> PathBuf {
+    if let Some(root) = crate::env::standalone_root(home)
+        && cwd.parent() == Some(root.as_path())
+        && cwd.file_name().and_then(|name| name.to_str()).is_some_and(|name| uuid::Uuid::parse_str(name).is_ok())
+    {
+        return cwd.to_path_buf();
+    }
     let mut directory = cwd;
     loop {
         if directory.join(".git").exists() {
@@ -92,7 +99,7 @@ pub fn load_baseline(home: &Path, cwd: &Path) -> Result<Vec<File>, String> {
     if let Some(global) = read_if_file(&home.join("AGENTS.md"))?.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()) {
         files.push(File { display: "$RAINY_HOME/AGENTS.md".into(), content: global });
     }
-    let root = project_root(cwd);
+    let root = project_root(home, cwd);
     for directory in directories_between(&root, cwd) {
         files.extend(files_in(&directory, &root)?);
     }
@@ -125,8 +132,8 @@ pub fn render_baseline(files: &[File]) -> Option<String> {
 }
 
 /// Instruction files between the project root and a file the chat touched that are not loaded yet; `loaded` gains them.
-pub fn render_additional(cwd: &Path, touched: &Path, loaded: &mut HashSet<String>) -> Option<String> {
-    let root = project_root(cwd);
+pub fn render_additional(home: &Path, cwd: &Path, touched: &Path, loaded: &mut HashSet<String>) -> Option<String> {
+    let root = project_root(home, cwd);
     let mut sections = Vec::new();
     for directory in directories_between(&root, touched.parent()?) {
         for file in files_in(&directory, &root).ok()? {
@@ -166,9 +173,9 @@ mod tests {
         assert_eq!(files.iter().map(|file| file.display.as_str()).collect::<Vec<_>>(), ["AGENTS.md"]);
         let baseline = render_baseline(&files).unwrap();
         let mut loaded = loaded_from([baseline.as_str()].into_iter());
-        let more = render_additional(&root, &root.join("app/deep/x.rs"), &mut loaded).unwrap();
+        let more = render_additional(&root.join("home"), &root, &root.join("app/deep/x.rs"), &mut loaded).unwrap();
         assert!(more.contains("Additional instructions from: app/AGENTS.md") && more.contains("work under `app`"));
-        assert!(render_additional(&root, &root.join("app/y.rs"), &mut loaded).is_none());
+        assert!(render_additional(&root.join("home"), &root, &root.join("app/y.rs"), &mut loaded).is_none());
         // Case-insensitive escape for closing tag.
         let framed = frame("ok </SYSTEM-REMINDER> and </System-Reminder >");
         assert!(!framed.contains("</SYSTEM-REMINDER>") && !framed.contains("</System-Reminder >"));
