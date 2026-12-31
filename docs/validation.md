@@ -1,5 +1,15 @@
 # Rainy 验收记录
 
+## 5.2.0（2026-12-31）
+
+- **项目和对话**。用 5.1.4 格式的隔离样例启动，恢复上次项目和会话。两个项目和五条会话涵盖置顶、归档及无项目记录。打开项目首页、按项目名搜索、从全部对话续聊、通过「＋」另开任务、来回切换 Agent 和 IDE 后，两份项目清单和五份旧会话 JSONL 的 SHA-256 均与启动前一致。另用正式包中的程序复核启动恢复、快速切换、Ctrl+N 和草稿找回。没有使用真实用户历史或付费模型。
+- **发送位置**。在本机模拟模型上，实际发送一次无项目消息、一次从 B 的「＋」新建的任务、一次先写消息再通过输入框改到 B 的任务。检查三个会话文件，第一条在独立目录，后两条绑定 B，A 中未发的文字均未带入，切回 A 仍可继续编辑。未做真实 SSH 和 WSL 交互验收。后台草稿上限 24 份，仅保留在内存。
+- **构建与测试**。排除工作区已有的链接器改动后，Windows GNU 构建的 Rust 测试 963 项通过，11 项忽略。Clippy（`--workspace --all-targets -- -D warnings`）、TypeScript 类型检查和查看器构建通过，Vitest 161 项通过，Node 脚本测试 50 项通过、7 项跳过。[GitHub 主流程](https://github.com/RainyMarks/Rainy/actions/runs/53010808816)的四项检查全部通过。
+- **依赖检查**。[cargo-deny](https://github.com/RainyMarks/Rainy/actions/runs/53010808889) 仍报告 `zbus`、`zvariant` 的 RUSTSEC-2026-0724、0740、0741，与 [5.1.4 的检查](https://github.com/RainyMarks/Rainy/actions/runs/52894423514) 一致。按目标运行 `cargo tree --locked -e normal,build`，两个依赖位于 Linux 图形客户端的依赖树中，本次构建的 Windows 界面、Windows 和 Linux Host 均未引入。保留原检查规则。
+- **发布产物**。`Rainy-5.2.0-windows-x64-setup.exe` 为 16,697,231 字节，SHA-256 为 `9eb42804a09b5893129a644d90c29b870051caa500d07de4bb9c5b87f72b318c`。解包 412 个文件，使用公钥复核 404 项资源的签名清单、每个文件的长度和 SHA-256 以及 `latest.yml` 的签名和安装包 SHA-512。未配置 Windows Authenticode。可选组件全部 6 个分片与 GitHub 的长度和 SHA-256 一致，离线目录 20 个文件均通过校验。
+- **安装与升级**。隔离 QA 身份共 46 项通过，失败 0 项。覆盖全新安装、原地更新、缺失 InstallLocation、从 3.9.2 和 4.0.0 升级、保留用户文件、等待占用进程退出以及 60 秒超时。超时后原文件未变，进程自行退出。测试结束清除了 QA 注册项，正式安装和快捷方式未改变。
+- [Windows 安装包及版本说明](https://github.com/RainyMarks/Rainy/releases/tag/v5.2.0) · [可选组件](https://github.com/RainyMarks/Rainy/releases/tag/v5.2.0-resources)
+
 ## 5.1.4（2026-12-30）
 
 - **Antigravity 显式授权**。在隔离测试目录（`tmp/ui-data`）载入旧版未授权配置后启动并静置 8 秒，确认后台 0 个 `agy` 进程、无自动登录弹窗；设置页显示「未授权」与「授权登录」入口，模型选择器提示需授权登录。
