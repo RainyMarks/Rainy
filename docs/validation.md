@@ -1,5 +1,13 @@
 # Rainy 验收记录
 
+## 5.1.4（2026-12-30）
+
+- **Antigravity 显式授权**。在隔离测试目录（`tmp/ui-data`）载入旧版未授权配置后启动并静置 8 秒，确认后台 0 个 `agy` 进程、无自动登录弹窗；设置页显示「未授权」与「授权登录」入口，模型选择器提示需授权登录。
+- **字体与超长对话**。实测跨机器字号边界对齐（界面 `11..=20`、代码 `10..=24`）及代理与目录链接校验；实测长对话 `Ctrl+F` 跨未加载历史检索、轮次时间线大纲定位、分段虚拟化、MCP 单次调用超时设置（`5..=1800` 秒）及只读工具并行批处理。
+- **本地检查**。Windows Rust 测试 957 项通过（界面 255、载体 314、Host 343 及集成测试 13、协议及样例 32），Clippy（`--all-targets -D warnings`）0 警告；TypeScript 类型检查、查看器构建、Vitest 161 项与 Node 脚本测试通过。
+- **发布产物与安装包 QA**。`Rainy-5.1.4-windows-x64-setup.exe` 共 16,664,159 字节（SHA-256 `279d0d257ad04890de6913baccfde66c1b52e5166cddbffd811625138e267cea`），解包 412 个文件（54,635,526 字节），404 项资源经 Ed25519 签名验证（`release-manifest.signed.json` SHA-256 `6eec5a40ae24f0126f1579c2711be8ee06f69081d3838289f659eeb5651229f1`），未配置 Windows Authenticode；`v5.1.4-resources` 全部 6 项分片上传并逐项校验 SHA-256 一致（含新构建的 `linux-app` 10,252,372 字节）。安装包 QA（QA 身份，`tmp/qa/installer/run-qa.ps1 -Build`）46 项全部通过（`failures: 0`），覆盖全新安装、原地更新、缺失 `InstallLocation`、3.9.2 升级、4.0.0 升级、进程占用等待与 60 秒超时及真实安装未变更校验。
+- [安装包及版本说明](https://github.com/RainyMarks/Rainy/releases/tag/v5.1.4) · [可选组件](https://github.com/RainyMarks/Rainy/releases/tag/v5.1.4-resources)
+
 ## 5.1.3（2026-12-18）
 
 - **协作历史**。用 5.1.2 在独立测试目录里创建 Codex 和 Antigravity 模拟会话，打开 Neon 子会话后退出。5.1.3 打开同一目录时，侧栏只列主会话，原有 5 条公开消息和两个成员都可访问。实测成员切换、返回、Ctrl+N 新建、旧会话重开。
