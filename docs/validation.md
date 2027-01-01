@@ -1,5 +1,16 @@
 # Rainy 验收记录
 
+## 5.3.0（2026-12-31）
+
+- **单文件与恢复**。用正式安装包解出的程序和独立用户目录打开文本文件，编辑后留下未发送的草稿，正常退出，再次启动时不传文件路径。原标签、未保存的文字和草稿均已恢复。确认磁盘上的原文件没有被改写，也没有自动创建会话。
+- **多环境并行**。开发版在 Windows、WSL Ubuntu 和两个本机 SSH 测试端点上运行，远端使用各自的 Linux 数据目录。四路模拟模型请求有 44 秒以上的重叠。切换后检查了后台会话、终端输出及忙碌时的断开提示。保留了原有的项目绑定和会话文件。没有使用外部生产服务器。
+- **思考程度**。检查了 Grok、百灵、Step、MiniMax、Kimi 等模型的桌面菜单、跨模型切换和本地模拟请求。检查 Chat Completions、Responses 和 Messages 请求体，区分直连与托管渠道。未调用付费模型。MiniMax M3 的 Responses 开启行为仍待真实服务确认，详见[推理强度说明](reasoning-models.md)。
+- **构建与测试**。独立构建目录与提交中的 1,125 个文件一致。Rust 测试 1,015 项通过、11 项忽略，Clippy 全工作区检查、TypeScript 类型检查和查看器构建通过。Vitest 161 项通过，Node 脚本测试 50 项通过、7 项跳过。[GitHub 主流程](https://github.com/RainyMarks/Rainy/actions/runs/53096203444)四项检查通过。
+- **依赖检查**。[cargo-deny](https://github.com/RainyMarks/Rainy/actions/runs/53096203473) 仍报告 5.2.0 已记录的三项 zbus 和 zvariant 告警。复核各目标的正常和构建依赖，只有未发行的 Linux 图形客户端引入两者。Windows 客户端、Windows Host 和 Linux Host 的依赖树中均无这两个库。
+- **产物**。`Rainy-5.3.0-windows-x64-setup.exe` 为 16,900,237 字节，SHA-256 为 `cfbe20f2409e3bf8da4b584805b7aba053037f51b4db0f11be64d5652dacefbc`。解包对比 412 个文件，复核 404 项资源的签名清单、字节数及 SHA-256，核验更新签名和安装包 SHA-512。发布公钥与 5.2.0 一致。未配置 Windows Authenticode。六个可选组件分片与 GitHub 的长度和 SHA-256 一致，离线目录 20 个文件全部通过校验。
+- **安装与升级**。使用独立的 QA 目录和注册项，46 项检查通过。覆盖全新安装、就地更新、缺少安装路径、旧版 3.9.2 与 4.0.0 升级、文件占用和超时保护。等待中的进程自行结束，超时未覆盖原文件。测试安装器不再触发正式版 MCP 的退出事件。
+- [Windows 安装包及版本说明](https://github.com/RainyMarks/Rainy/releases/tag/v5.3.0) · [可选组件](https://github.com/RainyMarks/Rainy/releases/tag/v5.3.0-resources)
+
 ## 5.2.0（2026-12-31）
 
 - **项目和对话**。用 5.1.4 格式的隔离样例启动，恢复上次项目和会话。两个项目和五条会话涵盖置顶、归档及无项目记录。打开项目首页、按项目名搜索、从全部对话续聊、通过「＋」另开任务、来回切换 Agent 和 IDE 后，两份项目清单和五份旧会话 JSONL 的 SHA-256 均与启动前一致。另用正式包中的程序复核启动恢复、快速切换、Ctrl+N 和草稿找回。没有使用真实用户历史或付费模型。
