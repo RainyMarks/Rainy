@@ -155,9 +155,8 @@ enum Outcome {
 /// Whether installing may start.
 enum Gate {
     Busy,
-    Free,
-    /// Only if the Host says it is idle.
-    Host(Arc<HostProcess>),
+    /// Only if every connected Host confirms that it is idle.
+    Hosts(Vec<Arc<HostProcess>>),
 }
 
 /// How an installation that did not hand over ended.
@@ -321,17 +320,20 @@ impl Store {
     /// started does not, so an installation whose Host cannot start can still update itself. A `--rainy-run` call
     /// waits too: setup would end it halfway.
     fn install_gate(&self) -> Gate {
+        // A self-update must never tear down an unseen background job.
+        let Some(mut hosts) = self.pool.update_hosts() else { return Gate::Busy };
+        if self.reconnecting { return Gate::Busy; }
         if matches!(self.phase, Phase::Starting(..)) || self.modules.busy || self.modules.running() {
             return Gate::Busy;
         }
         if rainy_carrier::mcp_relay::run_in_progress() {
             return Gate::Busy;
         }
-        match &self.host {
-            Some(host) if host.has_exited() => Gate::Busy,
-            Some(host) => Gate::Host(host.clone()),
-            None => Gate::Free,
+        if let Some(host) = &self.host {
+            if host.has_exited() { return Gate::Busy; }
+            hosts.push(host.clone());
         }
+        Gate::Hosts(hosts)
     }
 
     /// Restart into the prepared update (3.x `restartWithInstall`), refused while work is running. The Host stops
@@ -426,29 +428,23 @@ async fn install(
     cx: &mut AsyncApp,
 ) -> Installed {
     let version = prepared.version.clone();
-    let host = match gate {
+    let hosts = match gate {
         Gate::Busy => {
             log::info!("Update {version}: not installed while Rainy starts, a component downloads, a headless call runs or the Host has ended");
             return Installed::Kept(Some(UpdateNotice::Busy));
         }
-        Gate::Free => None,
-        Gate::Host(host) => {
-            let asked = host.clone();
-            match cx.background_spawn(async move { asked.inspect_activity("freeze") }).await {
-                Ok(false) => Some(host),
-                Ok(true) => {
-                    log::info!("Update {version}: not installed while work runs in the Host");
-                    resume(Some(host), cx);
-                    return Installed::Kept(Some(UpdateNotice::Busy));
-                }
-                Err(error) => {
-                    log::warn!("Update {version}: the Host did not say whether work is running: {error:#}");
-                    resume(Some(host), cx);
-                    return Installed::Kept(Some(UpdateNotice::Failed(format!("{error:#}"))));
-                }
-            }
-        }
+        Gate::Hosts(hosts) => hosts,
     };
+    for (index, host) in hosts.iter().enumerate() {
+        let asked = host.clone();
+        let notice = match cx.background_spawn(async move { asked.inspect_activity("freeze") }).await {
+            Ok(false) => continue,
+            Ok(true) => UpdateNotice::Busy,
+            Err(error) => UpdateNotice::Failed(format!("{error:#}")),
+        };
+        resume(&hosts[..=index], cx);
+        return Installed::Kept(Some(notice));
+    }
     log::info!("Update {version}: the Host takes no new work; saving the drafts");
     loop {
         let flush = cx.update(|cx| Ide::global(cx).update(cx, |ide, cx| ide.flush_now(cx)));
@@ -465,7 +461,7 @@ async fn install(
         };
         if !retry {
             log::info!("Update {version}: not installed, the drafts were not saved");
-            resume(host, cx);
+            resume(&hosts, cx);
             return Installed::Kept(None);
         }
     }
@@ -479,7 +475,7 @@ async fn install(
                 Ok(_) => boot::download_message(locale, &DownloadError::FileMismatch),
             };
             log::warn!("Update {version}: {} no longer matches its release: {detail}", prepared.path.display());
-            resume(host, cx);
+            resume(&hosts, cx);
             return Installed::Discarded(UpdateNotice::Failed(detail));
         }
     }
@@ -511,14 +507,15 @@ async fn install(
 }
 
 /// Let the Host take work again after an installation that did not go ahead.
-fn resume(host: Option<Arc<HostProcess>>, cx: &mut AsyncApp) {
-    let Some(host) = host else { return };
-    cx.background_spawn(async move {
-        if let Err(error) = host.inspect_activity("resume") {
-            log::warn!("The Host did not resume after the update was not installed: {error:#}");
-        }
-    })
-    .detach();
+fn resume(hosts: &[Arc<HostProcess>], cx: &mut AsyncApp) {
+    for host in hosts {
+        let host = host.clone();
+        cx.background_spawn(async move {
+            if let Err(error) = host.inspect_activity("resume") {
+                log::warn!("The Host did not resume after the update was not installed: {error:#}");
+            }
+        }).detach();
+    }
 }
 
 /// What the window says about a failed check or download.

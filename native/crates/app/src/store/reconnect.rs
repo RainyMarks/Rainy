@@ -1,6 +1,6 @@
 //! Silent SSH auto-reconnect, manual SSH reconnect, and in-place execution target hot-swap state machine.
 
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -8,7 +8,7 @@ use rainy_carrier::ssh_tunnel::{PortForwardRule, TunnelState, TunnelStatus};
 use rainy_carrier::{ConnectionState, ExecutionTarget, HostProcess, RpcClient, RpcEvent};
 
 use crate::boot;
-use crate::store::{QUIT_FLUSH_TIMEOUT, RuntimePrompt, SSH_RECONNECT_BACKOFFS_SECS, SshAutoReconnect, Store, StoreEvent, ide};
+use crate::store::{SSH_RECONNECT_BACKOFFS_SECS, SshAutoReconnect, Store};
 
 /// Freshly connected Host/RPC bundle handed into [`Store::install_connected_host`].
 struct ConnectedHost {
@@ -59,32 +59,7 @@ impl Store {
         self.target = Some(connected.target.clone());
         self.rpc = Some(connected.rpc);
         self.pending_reconnected = true;
-        if !connected.same_target {
-            self.summaries = Default::default();
-            self.archived_projects.clear();
-            self.history.take();
-            self.chats.clear();
-            self.chat_used.clear();
-            self.reading.clear();
-            self.selected = None;
-            self.draft = Default::default();
-            self.carry_draft = false;
-            self.draft_team = None;
-            self.draft_model = None;
-            self.pending_permission = None;
-            self.pending_worktree = false;
-            self.pending_orchestrate = None;
-            self.selections += 1;
-            self.models = None;
-            self.external_agents.clear();
-            self.pending_external = None;
-            self.pending_external_model = None;
-            self.clear_all_teams();
-            self.host_metrics = None;
-            self.tunnel_status = TunnelStatus { target: None, rules: Vec::new(), state: TunnelState::Stopped };
-            cx.emit(StoreEvent::SummariesChanged);
-            cx.emit(StoreEvent::SelectionChanged);
-        }
+        self.pool.front = connected.generation;
         self.spawn_exit_watcher(connected.generation, connected.exit_rx, cx);
         self.spawn_rpc_pump(connected.generation, connected.rpc_events, cx);
         if matches!(connected.target, ExecutionTarget::Ssh { .. }) {
@@ -217,7 +192,7 @@ impl Store {
                         store.connection = ConnectionState::Connecting;
                         store.ssh_reconnect = SshAutoReconnect::Attempting { attempt, max };
                         cx.notify();
-                        Some(store.wire_carrier_events(cx))
+                        Some(store.wire_carrier_events(start_generation.wrapping_add(1),cx))
                     })
                     .ok()
                     .flatten();
@@ -388,7 +363,7 @@ impl Store {
             let note = crate::i18n::format(locale, "native.sshReconnecting", &[("target", &label)]);
             window.push_notification(gpui_kit::component::notification::Notification::info(note), cx);
         });
-        let (events, exit_rx) = self.wire_carrier_events(cx);
+        let (events, exit_rx) = self.wire_carrier_events(generation,cx);
         let paths = self.paths.clone();
         let modules = self.modules.manager.clone();
         let reconnecting = cx.background_spawn({
@@ -523,246 +498,11 @@ impl Store {
         self.active_swap_task = Some(task);
     }
 
-    /// Hot-swap the execution target (Windows <-> WSL <-> SSH) in place without restarting `RainyAgent.exe`.
-    /// Flushes unsaved editor state, stops old tunnels & Host, starts the new Host, and refreshes every subsystem.
+    /// Keep the current Host available while another target connects.
     pub fn swap_target_in_place(&mut self, target: ExecutionTarget, window: AnyWindowHandle, cx: &mut Context<Self>) {
-        if self.reconnecting || self.quitting {
-            return;
-        }
-        let same_target = self.target.as_ref() == Some(&target);
-        let settings = self.paths.desktop_settings();
-        let current_host = self.host.clone();
-        let host_alive = current_host.as_ref().is_some_and(|host| !host.has_exited());
-        let has_rpc = self.rpc.is_some() && host_alive;
-        let locale = self.locale();
-        let label = target.label().to_owned();
-
-        // Mark `reconnecting` immediately before awaiting freeze/flush so rapid double-clicks cannot re-enter.
-        self.cancel_ssh_auto_reconnect(cx);
-        self.reconnecting = true;
-        self.swapping_target = Some(label.clone().into());
-        if matches!(target, ExecutionTarget::Ssh { .. }) {
-            let _ = self.ensure_askpass();
-        }
-        cx.notify();
-
-        let task = cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
-            // Check whether the current Host is mid-turn before tearing it down.
-            if host_alive && let Some(host) = current_host.clone() {
-                let busy = cx
-                    .background_spawn({
-                        let host = host.clone();
-                        async move { host.inspect_activity("freeze").unwrap_or(false) }
-                    })
-                    .await;
-                if busy {
-                    cx.background_spawn(async move { host.inspect_activity("resume") }).detach();
-                    let _ = this.update(cx, |store, cx| {
-                        store.reconnecting = false;
-                        store.swapping_target = None;
-                        cx.notify();
-                    });
-                    let text = crate::i18n::text(locale, "native.busyBeforeSwitch");
-                    let _ = window.update(cx, |_, window, cx| {
-                        use gpui_kit::component::WindowExt as _;
-                        window.push_notification(gpui_kit::component::notification::Notification::warning(text), cx);
-                    });
-                    return;
-                }
-            }
-
-            // Flush unsaved IDE state while the old Host is still reachable.
-            if has_rpc {
-                let flush = cx.update(|cx| ide::Ide::global(cx).update(cx, |ide, cx| ide.flush_now(cx)));
-                let _ = flush.with_timeout(QUIT_FLUSH_TIMEOUT, cx.background_executor()).await;
-            }
-
-            if let Err(error) = rainy_carrier::targets::save_target(&settings, &target) {
-                log::warn!("The execution target was not saved: {error:#}");
-            }
-
-            let prepared = this
-                .update(cx, |store, cx| {
-                    if store.quitting || store.stopping {
-                        store.reconnecting = false;
-                        store.swapping_target = None;
-                        return None;
-                    }
-                    store.host_generation = store.host_generation.wrapping_add(1);
-                    let generation = store.host_generation;
-                    store.connection = ConnectionState::Connecting;
-                    store.host_metrics = None;
-                    let saved_tunnels = if same_target { store.tunnel_status.rules.clone() } else { Vec::new() };
-                    store.tunnel_status = TunnelStatus { target: None, rules: Vec::new(), state: TunnelState::Stopped };
-                    if let Some(rpc) = store.rpc.take() {
-                        rpc.close();
-                    }
-                    let old_host = store.host.take();
-                    let tunnels = store.tunnels.clone();
-                    let (events, exit_rx) = store.wire_carrier_events(cx);
-                    let paths = store.paths.clone();
-                    let askpass = store.askpass.clone();
-                    let modules = store.modules.manager.clone();
-                    let prompt = store.prompt.clone();
-                    cx.notify();
-                    Some((generation, old_host, tunnels, saved_tunnels, events, exit_rx, paths, askpass, modules, prompt))
-                })
-                .ok()
-                .flatten();
-            let Some((generation, old_host, tunnels, saved_tunnels, events, exit_rx, paths, askpass, modules, prompt)) = prepared else {
-                return;
-            };
-
-            let _ = window.update(cx, |_, window, cx| {
-                use gpui_kit::component::WindowExt as _;
-                let text = crate::i18n::format(locale, "ssh.swapping", &[("target", &label)]);
-                window.push_notification(gpui_kit::component::notification::Notification::info(text), cx);
-            });
-
-            // Stop old tunnels and old Host off the UI thread before launching the new target.
-            cx.background_spawn(async move {
-                tunnels.stop_all();
-                if let Some(old_host) = old_host {
-                    old_host.stop();
-                }
-            })
-            .await;
-
-            let (progress_tx, progress_rx) = async_channel::unbounded::<boot::Step>();
-            let label_for_progress = label.clone();
-            cx.spawn({
-                let this = this.clone();
-                async move |cx| {
-                    while let Ok(step) = progress_rx.recv().await {
-                        let _ = this.update(cx, |store, cx| {
-                            if store.host_generation == generation && store.reconnecting {
-                                store.swapping_target = Some(format!("{label_for_progress} · {}", step.text).into());
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-            })
-            .detach();
-
-            let target_start = target.clone();
-            let started = cx
-                .background_spawn(async move {
-                    let report = |step: boot::Step| {
-                        let _ = progress_tx.try_send(step);
-                    };
-                    let ask = |error: String| {
-                        let (reply, answer) = mpsc::channel();
-                        if prompt.send_blocking(RuntimePrompt { error, reply }).is_err() {
-                            return boot::RuntimeChoice::Quit;
-                        }
-                        answer.recv().unwrap_or(boot::RuntimeChoice::Quit)
-                    };
-                    boot::start_target(&paths, target_start, events, askpass.as_ref(), &modules, &ask, &report)
-                        .map(|started| (started.target, Arc::new(started.host)))
-                })
-                .await;
-
-            let (new_target, host) = match started {
-                Ok(pair) => pair,
-                Err(error) => {
-                    let detail = format!("{error:#}");
-                    let still_active = this
-                        .update(cx, |store, cx| {
-                            if store.host_generation != generation {
-                                return false;
-                            }
-                            store.reconnecting = false;
-                            store.swapping_target = None;
-                            store.connection = ConnectionState::Closed;
-                            store.target = Some(target.clone());
-                            if matches!(target, ExecutionTarget::Ssh { .. }) {
-                                store.ssh_reconnect = SshAutoReconnect::Exhausted { last_error: detail.clone() };
-                            }
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false);
-                    if still_active {
-                        let _ = window.update(cx, |_, window, cx| {
-                            use gpui_kit::component::WindowExt as _;
-                            let text = crate::i18n::format(locale, "ssh.swapFailed", &[("target", &label), ("error", &detail)]);
-                            window.push_notification(gpui_kit::component::notification::Notification::error(text), cx);
-                        });
-                    }
-                    return;
-                }
-            };
-
-            let (rpc, rpc_events) = match RpcClient::connect(host.ready()) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    cx.background_spawn(async move { host.stop(); }).detach();
-                    let detail = format!("{error:#}");
-                    let still_active = this
-                        .update(cx, |store, cx| {
-                            if store.host_generation != generation {
-                                return false;
-                            }
-                            store.reconnecting = false;
-                            store.swapping_target = None;
-                            store.connection = ConnectionState::Closed;
-                            store.target = Some(new_target.clone());
-                            if matches!(new_target, ExecutionTarget::Ssh { .. }) {
-                                store.ssh_reconnect = SshAutoReconnect::Exhausted { last_error: detail.clone() };
-                            }
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false);
-                    if still_active {
-                        let _ = window.update(cx, |_, window, cx| {
-                            use gpui_kit::component::WindowExt as _;
-                            let text = crate::i18n::format(locale, "ssh.swapFailed", &[("target", &label), ("error", &detail)]);
-                            window.push_notification(gpui_kit::component::notification::Notification::error(text), cx);
-                        });
-                    }
-                    return;
-                }
-            };
-
-            let host_fallback = host.clone();
-            let rpc_fallback = rpc.clone();
-            let installed = this
-                .update(cx, |store, cx| {
-                    if store.stopping || store.quitting || store.host_generation != generation {
-                        return false;
-                    }
-                    store.install_connected_host(
-                        ConnectedHost {
-                            generation,
-                            target: new_target,
-                            host,
-                            rpc,
-                            rpc_events,
-                            exit_rx,
-                            same_target,
-                            restore_tunnels: saved_tunnels,
-                        },
-                        cx,
-                    );
-                    true
-                })
-                .unwrap_or(false);
-            if installed {
-                let _ = window.update(cx, |_, window, cx| {
-                    use gpui_kit::component::WindowExt as _;
-                    let text = crate::i18n::format(locale, "ssh.swapped", &[("target", &label)]);
-                    window.push_notification(gpui_kit::component::notification::Notification::success(text), cx);
-                });
-            } else {
-                drop_stale_host(host_fallback, rpc_fallback, cx);
-            }
-        });
-        self.active_swap_task = Some(task);
+        self.focus_target(target, super::pool::Destination::Home, window, cx);
     }
 
-    /// Remember `target` and hot-swap into it in place; refused while the Host is busy.
     pub fn switch_target(&mut self, target: ExecutionTarget, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.swap_target_in_place(target, window, cx);
     }

@@ -1,7 +1,7 @@
 //! The bottom panel (`IdeBottom.tsx`): terminals, runs and debug consoles as tabs, the problems the language servers
 //! report, and the debugger: controls, stack, breakpoints, variables, watches and an expression console.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use crate::store::execution::{Execution, ExecutionEvent, OperationKind};
+use crate::store::execution::{Execution, ExecutionEvent, ExecutionScope, OperationKind};
 use crate::store::ide::{Ide, IdeEvent, file_name};
 use crate::store::language::LanguageServers;
 use crate::store::{Store, StoreEvent};
@@ -67,9 +67,18 @@ pub enum BottomTab {
     Debug,
 }
 
+#[derive(Default)]
+struct ParkedTabs {
+    views: Vec<Entity<TerminalView>>,
+    closed: HashSet<String>,
+    selected: Option<String>,
+}
+
 pub struct TerminalPanel {
     execution: Entity<Execution>,
     experiments: Entity<ExperimentsView>,
+    scope: Option<ExecutionScope>,
+    parked: HashMap<ExecutionScope, ParkedTabs>,
     views: Vec<Entity<TerminalView>>,
     /// Operations closed here; the Host may still list them until they exit.
     closed: HashSet<String>,
@@ -96,9 +105,16 @@ impl TerminalPanel {
         let console = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "ide.ideConsole")));
         let subscriptions = vec![
             cx.observe(&experiments, |_, _, cx| cx.notify()),
-            cx.subscribe(&execution, |this, _, event: &ExecutionEvent, cx| match event {
-                ExecutionEvent::TerminalsChanged => this.sync(cx),
-                ExecutionEvent::Started(id) => {
+            cx.subscribe_in(&execution, window, |this, execution, event: &ExecutionEvent, window, cx| match event {
+                ExecutionEvent::TerminalsChanged => {
+                    if this.scope != execution.read(cx).scope {
+                        this.watch.update(cx, |state, cx| state.set_value("", window, cx));
+                        this.console.update(cx, |state, cx| state.set_value("", window, cx));
+                    }
+                    this.sync(cx);
+                }
+                ExecutionEvent::Started { generation, id } => {
+                    if !execution.read(cx).current(*generation, cx) { return; }
                     this.closed.remove(id);
                     this.drop_finished_like(id, cx);
                     this.sync(cx);
@@ -107,7 +123,12 @@ impl TerminalPanel {
                     cx.notify();
                 }
                 ExecutionEvent::DebugChanged => cx.notify(),
-                ExecutionEvent::Output { .. } => {}
+                ExecutionEvent::Output { generation, operation, stream, text } => {
+                    if execution.read(cx).current(*generation, cx)
+                        && let Some(view) = this.views.iter().find(|v| v.read(cx).id == *operation) {
+                        view.update(cx, |view, cx| view.output(stream, text, cx));
+                    }
+                }
             }),
             cx.observe(&LanguageServers::global(cx), |this, servers, cx| {
                 let count = servers.read(cx).problem_count();
@@ -143,6 +164,8 @@ impl TerminalPanel {
         let mut panel = Self {
             execution,
             experiments,
+            scope: None,
+            parked: HashMap::new(),
             views: Vec::new(),
             closed: HashSet::new(),
             selected: None,
@@ -163,16 +186,40 @@ impl TerminalPanel {
 
     /// One view per operation the Host lists, in the order they appeared.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let operations = self.execution.read(cx).operations();
+        let execution = self.execution.read(cx);
+        let scope = execution.scope.clone();
+        let switching = self.scope != scope;
+        if switching {
+            let previous = ParkedTabs {
+                views: std::mem::take(&mut self.views),
+                closed: std::mem::take(&mut self.closed),
+                selected: self.selected.take(),
+            };
+            if let Some(key) = self.scope.take() {
+                self.parked.insert(key, previous);
+            }
+            let restored = scope.as_ref().and_then(|key| self.parked.remove(key)).unwrap_or_default();
+            self.parked.retain(|key, _| execution.parked(key));
+            self.views = restored.views;
+            self.closed = restored.closed;
+            self.selected = restored.selected;
+            self.scope.clone_from(&scope);
+            self.starting = false;
+            self.evaluated = None;
+        }
+        let operations = execution.operations();
         self.views.retain(|view| operations.contains(&view.read(cx).id) && !self.closed.contains(&view.read(cx).id));
+        self.closed.retain(|id| operations.contains(id));
         for id in operations {
-            if !self.closed.contains(&id) && !self.views.iter().any(|view| view.read(cx).id == id) {
-                self.views.push(cx.new(|cx| TerminalView::new(id, cx)));
+            if !self.closed.contains(&id) && !self.views.iter().any(|view| view.read(cx).id == id)
+                && let Some(key) = &scope {
+                self.views.push(cx.new(|cx| TerminalView::new(id, key.clone(), cx)));
             }
         }
         if self.selected.as_ref().is_none_or(|selected| !self.views.iter().any(|view| view.read(cx).id == *selected)) {
             self.selected = self.views.last().map(|view| view.read(cx).id.clone());
         }
+        if switching { self.reveal_selected(cx); }
         cx.notify();
     }
 
@@ -204,17 +251,19 @@ impl TerminalPanel {
 
     /// Start a terminal in the project and show it.
     pub fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.starting {
+        if self.starting || self.scope.is_none() {
             return;
         }
         self.starting = true;
         self.tab = BottomTab::Terminal;
         self.experiments.update(cx, |exp, cx| exp.set_active(false, cx));
         cx.notify();
+        let generation = self.execution.read(cx).generation();
         let task = self.execution.update(cx, |execution, cx| execution.start_terminal(100, 24, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if !this.execution.read(cx).current(generation, cx) { return; }
                 this.starting = false;
                 match result {
                     Ok(id) => {
@@ -357,10 +406,12 @@ impl TerminalPanel {
         if expression.is_empty() {
             return;
         }
+        let generation = self.execution.read(cx).generation();
         let task = self.execution.update(cx, |execution, cx| execution.evaluate(expression, "repl", cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if !this.execution.read(cx).current(generation, cx) { return; }
                 this.evaluated = Some(result);
                 cx.notify();
             });
@@ -421,6 +472,7 @@ impl TerminalPanel {
         let shown = self.views.iter().find(|view| Some(&view.read(cx).id) == selected.as_ref()).cloned();
         let has_shown = shown.is_some();
         let truncated = self.execution.read(cx).truncated;
+        let generation = self.execution.read(cx).generation();
         v_flex()
             .size_full()
             .child(
@@ -453,10 +505,11 @@ impl TerminalPanel {
                             .child(Button::new(("terminal-close", index)).ghost().xsmall().icon(IconName::Close).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.close(close.clone(), cx);
+                                    if this.execution.read(cx).current(generation, cx) { this.close(close.clone(), cx); }
                                 },
                             )))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.execution.read(cx).current(generation, cx) { return; }
                                 this.selected = Some(select.clone());
                                 this.focus(window, cx);
                                 cx.notify();
@@ -601,11 +654,13 @@ impl TerminalPanel {
             return v_flex().size_full().items_center().justify_center().text_sm().text_color(theme.muted_foreground).child(tr(cx, "ide.ideNoDebug")).into_any_element();
         };
         let pause = execution.pause.clone().unwrap_or_default();
+        let generation = execution.generation();
         let paused = debug.phase == "paused";
         let active = debug.running();
         let capabilities = debug.capabilities.clone().unwrap_or_default();
         let control = |id: &'static str, label: &str, action: &'static str, enabled: bool, cx: &mut Context<Self>| {
             Button::new(id).outline().xsmall().label(tr(cx, label)).disabled(!enabled).on_click(cx.listener(move |this, _, _, cx| {
+                if !this.execution.read(cx).current(generation, cx) { return; }
                 this.execution.update(cx, |execution, cx| execution.control(action, cx));
             }))
         };
@@ -625,6 +680,7 @@ impl TerminalPanel {
             .child({
                 let id = debug.id.clone();
                 Button::new("debug-stop").outline().xsmall().label(tr(cx, "ide.ideStop")).disabled(!active).on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.execution.read(cx).current(generation, cx) { return; }
                     this.execution.read(cx).stop(&id, cx);
                 }))
             })
@@ -647,6 +703,7 @@ impl TerminalPanel {
                 .hover(|style| style.bg(theme.list_hover))
                 .child(format!("{}  {place}", frame.name))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.execution.read(cx).current(generation, cx) { return; }
                     let frame = chosen.clone();
                     this.execution.update(cx, |execution, cx| {
                         execution.reveal(&frame, cx);
@@ -699,6 +756,7 @@ impl TerminalPanel {
                     for thread in &threads {
                         let (execution, id) = (execution.clone(), thread.id);
                         menu = menu.item(PopupMenuItem::new(thread.name.clone()).checked(current == Some(id)).on_click(move |_, _, cx| {
+                            if !execution.read(cx).current(generation, cx) { return; }
                             execution.update(cx, |execution, cx| execution.select_thread(id, cx));
                         }));
                     }

@@ -132,6 +132,71 @@ async fn start_mock_llm(script: Vec<MockAction>) -> (u16, MockState) {
 // ───────────────────────────── E2E Test Cases ─────────────────────────────
 
 #[tokio::test]
+async fn reasoning_level_reaches_openai_compatible_requests_after_create_and_model_changes() {
+    let work = tempfile::tempdir().unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let (port, mock) = start_mock_llm(vec![]).await;
+    for (provider, model, thinking) in [
+        ("effort-a", "gpt-5.5", Some("high")), ("effort-b", "gpt-5-mini", Some("minimal")),
+        ("step", "step-5", None), ("grok", "grok-5-beta", None), ("kimi", "kimi-k3.2-flash", None),
+        ("minimax", "MiniMax-M4", None), ("ling", "inclusionAI/Ling-3.3-flash", None),
+    ] {
+        rpc.call("models.configure", json!({
+            "provider":provider, "baseURL":format!("http://127.0.0.1:{port}/v1"), "api":"openai-completions",
+            "model":model, "local":true, "contextWindow":16000, "maxTokens":2048, "thinking":thinking
+        })).await.unwrap();
+    }
+    let status = rpc.call("models.status", json!({})).await.unwrap();
+    let saved = status["models"].as_array().unwrap().iter().find(|profile| profile["provider"] == "step").unwrap();
+    assert!(saved["thinking"].is_null(), "following the model default should survive model configuration");
+    let session = rpc.call("sessions.create", json!({
+        "cwd":work.path(), "model":{"provider":"effort-a","model":"gpt-5.5","thinking":"high","thinkingLevel":"xhigh"}
+    })).await.unwrap();
+    let id = &session["id"];
+    for (index, (provider, model, level, expected)) in [
+        ("effort-a", "gpt-5.5", "xhigh", "xhigh"),
+        ("effort-a", "gpt-5.5", "medium", "medium"),
+        ("effort-a", "gpt-5.5", "off", "none"),
+        ("effort-b", "gpt-5-mini", "minimal", "minimal"),
+        ("step", "step-5", "", "high"),
+        ("step", "step-5", "off", "low"),
+        ("grok", "grok-5-beta", "", "medium"),
+        ("grok", "grok-5-beta", "xhigh", "max"),
+        ("kimi", "kimi-k3.2-flash", "xhigh", "xhigh"),
+        ("minimax", "MiniMax-M4", "", "max"),
+        ("ling", "inclusionAI/Ling-3.3-flash", "off", ""),
+        ("ling", "inclusionAI/Ling-3.3-flash", "high", ""),
+    ].into_iter().enumerate() {
+        if index > 0 {
+            let mut choice = serde_json::to_value(rainy_protocol::ModelSelection {
+                provider: provider.into(), model: model.into(), thinking: (!level.is_empty()).then(|| level.into()),
+            }).unwrap();
+            choice["sessionId"] = id.clone();
+            rpc.call("chat.setModel", choice).await.unwrap();
+        }
+        let text = format!("wire-check-{index}");
+        rpc.call("chat.send", json!({"sessionId":id,"text":text})).await.unwrap();
+        let mut committed = false;
+        loop {
+            let (name, data) = rpc.next_event(Duration::from_secs(15)).await;
+            if data["sessionId"] != *id { continue; }
+            if name == "session.entry" && data["entry"]["kind"] == "assistant" { committed = true; }
+            if committed && name == "session.state" && data["status"] == "idle" { break; }
+        }
+        let requests = mock.requests.lock().unwrap();
+        let sent = requests.iter().find(|r| r["messages"].as_array().and_then(|ms| ms.last()).is_some_and(|m| m.to_string().contains(&text))).unwrap();
+        assert_eq!(sent["model"], model);
+        if provider == "ling" {
+            assert_eq!(sent["chat_template_kwargs"], json!({ "enable_thinking": level != "off" }));
+            assert!(sent.get("reasoning_effort").is_none());
+        } else {
+            assert_eq!(sent["reasoning_effort"], expected, "{model} {level}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_collaboration_runs_local_members_once_per_request() {
     let work = tempfile::tempdir().unwrap();
     let host = HostProcess::spawn_with_user_home(Some(work.path()));

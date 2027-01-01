@@ -39,8 +39,11 @@ impl EditorArea {
                         if tail.buffer.paused {
                             return Some(None);
                         }
-                        let workspace_id = this.ide.read(cx).workspace.as_ref()?.workspace_id.clone();
-                        let (root, path) = split_key(&key_loop);
+                        let ide = this.ide.read(cx);
+                        let (workspace_id, viewer_key) = crate::ui::ide::viewers::location(
+                            &key_loop, ide.workspace.as_ref().map(|w| w.workspace_id.as_str()), ide.single_file(&key_loop),
+                        )?;
+                        let (root, path) = split_key(viewer_key);
                         let mut params = json!({
                             "op": "files.tail",
                             "workspaceId": workspace_id,

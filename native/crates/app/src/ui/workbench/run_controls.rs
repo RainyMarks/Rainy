@@ -21,8 +21,9 @@ impl Workbench {
     /// Run, the run menu, Debug and Stop (3.x title-bar run group); in a narrow window Run shows only its icon.
     pub(super) fn render_run_controls(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ide = self.ide.read(cx);
-        let active = ide.active.clone().filter(|key| ide.files.get(key).is_some_and(|file| file.editor.is_some()));
-        let target = ide.run_target(active.as_deref());
+        let single = ide.active.as_ref().is_some_and(|k| ide.single_file(k).is_some());
+        let active = ide.active.clone().filter(|key| !single && ide.files.get(key).is_some_and(|file| file.editor.is_some()));
+        let target = if single { None } else { ide.run_target(active.as_deref()) };
         // Borrow execution JSON without cloning the entire object on every render.
         let profiles_ref = ide.execution_ref().and_then(|exec| exec["profiles"].as_array());
         let place = active.as_deref().map(|key| {
@@ -67,6 +68,7 @@ impl Workbench {
             .items_center()
             .child(title_control(
                 Button::new("run-file")
+                    .disabled(single)
                     .ghost()
                     .small()
                     .icon(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Play))
@@ -75,7 +77,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, window, cx| this.launch(false, window, cx))),
             ))
             .child(title_control(
-                Button::new("run-menu").ghost().small().icon(IconName::ChevronDown).tooltip(tr(cx, "ide.ideRunMode")).dropdown_menu(
+                Button::new("run-menu").ghost().small().disabled(single).icon(IconName::ChevronDown).tooltip(tr(cx, "ide.ideRunMode")).dropdown_menu(
                     move |mut menu, _, _| {
                         menu = menu.label(current_label.clone());
                         let choose = |choice: Option<&'static str>| {
@@ -120,7 +122,7 @@ impl Workbench {
                     .small()
                     .icon(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Bug))
                     .tooltip(tr(cx, "app.cmdDebugFile"))
-                    .disabled(php)
+                    .disabled(php || single)
                     .on_click(cx.listener(|this, _, window, cx| this.launch(true, window, cx))),
             ))
             .when(running, |this| {
@@ -143,7 +145,7 @@ impl Workbench {
             return;
         }
         let ide = self.ide.read(cx);
-        if ide.workspace.is_none() {
+        if ide.workspace.is_none() || ide.active.as_ref().is_some_and(|k| ide.single_file(k).is_some()) {
             return;
         }
         let active = ide.active.clone().filter(|key| ide.files.get(key).is_some_and(|file| file.editor.is_some()));
@@ -155,7 +157,9 @@ impl Workbench {
             return;
         }
         let breakpoints = debugging.then(|| ide.breakpoints_for_root(configuration["rootId"].as_str()));
-        let save = self.ide.update(cx, |ide, cx| ide.save_all(window, cx));
+        let workspace = ide.workspace.as_ref().map(|w| w.workspace_id.clone());
+        let host = self.store.read(cx).host_generation;
+        let save = self.ide.update(cx, |ide, cx| ide.save_dirty(false, window, cx));
         self.show_tool(Tool::Terminal, cx);
         self.terminals.update(cx, |terminals, cx| terminals.show(if debugging { BottomTab::Debug } else { BottomTab::Terminal }, cx));
         cx.notify();
@@ -163,11 +167,14 @@ impl Workbench {
             if !save.await {
                 return;
             }
-            let Ok(started) = cx.update(|_, cx| {
-                execution.update(cx, |execution, cx| match breakpoints {
+            let Ok(Some(started)) = cx.update(|_, cx| {
+                let ide = crate::store::ide::Ide::global(cx).read(cx);
+                if ide.workspace.as_ref().map(|w| &w.workspace_id) != workspace.as_ref()
+                    || crate::store::Store::global(cx).read(cx).host_generation != host { return None; }
+                Some(execution.update(cx, |execution, cx| match breakpoints {
                     Some(breakpoints) => execution.start_debug(configuration, breakpoints, cx),
                     None => execution.run(configuration, cx),
-                })
+                }))
             }) else {
                 return;
             };
@@ -206,6 +213,7 @@ impl Workbench {
     pub(super) fn toggle_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ide = self.ide.read(cx);
         let Some(key) = ide.active.clone() else { return };
+        if ide.single_file(&key).is_some() { return; }
         // In Markdown, F9 is Typora's typewriter mode.
         if crate::ui::ide::viewers::preview_kind(&key) == Some("markdown") {
             window.dispatch_action(Box::new(MarkdownTypewriter), cx);

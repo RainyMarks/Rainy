@@ -429,6 +429,31 @@ fn dispatch_worker(active: &Arc<AtomicUsize>, task: impl FnOnce() + Send + 'stat
     }
 }
 
+// Windows file locks and Linux flock on a WSL mount need not share a lock domain. All
+// local Hosts of a desktop pass through the same carrier. The guard belongs to the
+// reader of that Host's pipe, so EOF also frees it after a crash.
+static STATE_WRITER: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct SharedWrite<'a>(Option<(String, std::sync::MutexGuard<'a, ()>)>);
+
+impl<'a> SharedWrite<'a> {
+    fn acquire(&mut self, lock: &'a Mutex<()>, lease: &str) -> bool {
+        if lease.is_empty() || lease.len() > 64 || self.0.is_some() { return false; }
+        let guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        self.0 = Some((lease.to_owned(), guard));
+        true
+    }
+
+    fn release(&mut self, lease: &str) {
+        if self.0.as_ref().is_some_and(|(id, _)| id == lease) { self.0 = None; }
+    }
+}
+
 /// Answers the Host's control messages. `local`: the Host runs on this computer and may drive the preview window,
 /// which opens this computer's loopback addresses; a remote Host is refused, whatever it asks.
 fn read_control<W: Write + Send + 'static>(
@@ -442,6 +467,7 @@ fn read_control<W: Write + Send + 'static>(
     let mut reader = BufReader::new(stdout);
     let mut raw = Vec::new();
     let mut announced = false;
+    let mut shared = SharedWrite::default();
     let active_workers = Arc::new(AtomicUsize::new(0));
     while reader.read_until(b'\n', &mut raw).map(|n| n > 0).unwrap_or(false) {
         let line = String::from_utf8_lossy(&raw).trim_end_matches(['\r', '\n']).to_owned();
@@ -472,9 +498,17 @@ fn read_control<W: Write + Send + 'static>(
                 let (events, stdin) = (events.clone(), stdin.clone());
                 dispatch_worker(&active_workers, move || {
                     let key = events.credential_key();
-                    write_line(&stdin, &json!({ "type": "reply", "id": id, "key": key }));
+                    write_line(&stdin, &json!({ "type": "reply", "id": id, "key": key, "sharedWrite": local }));
                 });
             }
+            ("shared-write", Some(id)) => {
+                let lease = message["lease"].as_str().unwrap_or_default();
+                let granted = local && shared.acquire(&STATE_WRITER, lease);
+                if !write_line(stdin, &json!({ "type": "reply", "id": id, "granted": granted })) && granted {
+                    shared.release(lease);
+                }
+            }
+            ("shared-release", _) if local => shared.release(message["lease"].as_str().unwrap_or_default()),
             ("system-proxy", Some(id)) => {
                 let url = message.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let (events, stdin) = (events.clone(), stdin.clone());
@@ -537,6 +571,33 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn carrier_serializes_local_writers_without_blocking_the_control_reader() {
+        let lock = Mutex::new(());
+        let mut windows = SharedWrite::default();
+        let mut wsl = SharedWrite::default();
+        assert!(windows.acquire(&lock, "w"));
+        assert!(!wsl.acquire(&lock, "l"));
+        windows.release("stale");
+        assert!(!wsl.acquire(&lock, "l"));
+        windows.release("w");
+        assert!(wsl.acquire(&lock, "l"));
+        drop(wsl);
+        assert!(windows.acquire(&lock, "next"));
+    }
+
+    #[test]
+    fn remote_hosts_cannot_reserve_the_desktop_writer() {
+        let request = b"RAINY_CONTROL {\"type\":\"shared-write\",\"id\":\"1\",\"lease\":\"try\"}\n";
+        let events: Arc<dyn HostEvents> = Arc::new(PreviewEvents::default());
+        let stdin = Arc::new(Mutex::new(Some(Vec::<u8>::new())));
+        let (ready, _) = mpsc::channel();
+        read_control(&request[..], &stdin, &Pending::default(), &ready, &events, false);
+        let written = stdin.lock().unwrap().take().unwrap();
+        let reply: Value = serde_json::from_slice(written.trim_ascii()).unwrap();
+        assert_eq!(reply["granted"], false);
+    }
 
     #[derive(Default)]
     struct PreviewEvents(std::sync::atomic::AtomicBool);

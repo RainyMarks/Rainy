@@ -180,7 +180,7 @@ fn act_script(action: &str, target: &str, value: &str) -> String {
 /// The control and what its page reported.
 #[derive(Default)]
 struct Preview {
-    /// Incremented on every `open` and `close` so in-flight async setups superseded by a newer command discard themselves.
+    /// A process-unique ID, even when the same Host closes and reopens a preview.
     generation: u64,
     view: Option<WebView>,
     folder: Option<PathBuf>,
@@ -193,7 +193,46 @@ struct Preview {
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    static PREVIEW: RefCell<Preview> = RefCell::default();
+    static PREVIEWS: RefCell<HashMap<u64, Preview>> = RefCell::default();
+}
+
+/// A command must keep using the page it started on across every WebView2 callback.
+/// Switching the foreground Host does not invalidate that Host's running preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Page {
+    wire: u64,
+    generation: u64,
+}
+
+impl Page {
+    fn begin(wire: u64) -> Self {
+        let generation = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+        PREVIEWS.with(|pages| {
+            let mut pages = pages.borrow_mut();
+            let slot = pages.entry(wire).or_default();
+            // A creation still in progress owns its own callback queues. A replacement
+            // must not receive console messages or a load signal from that creation.
+            if slot.view.is_none() { *slot = Preview::default(); }
+            slot.generation = generation;
+        });
+        Self { wire, generation }
+    }
+
+    fn current(wire: u64) -> Option<Self> {
+        PREVIEWS.with(|pages| pages.borrow().get(&wire).map(|preview| Self { wire, generation: preview.generation }))
+    }
+
+    fn with<T>(self, read: impl FnOnce(&Preview) -> T) -> Option<T> {
+        PREVIEWS.with(|pages| pages.borrow().get(&self.wire).filter(|p| p.generation == self.generation).map(read))
+    }
+
+    fn active(self) -> bool {
+        Self::current(self.wire) == Some(self)
+    }
+
+    fn view(self) -> Option<WebView> {
+        self.with(|p| p.view.clone()).flatten()
+    }
 }
 
 /// Remove a preview profile directory; retries briefly off the UI thread while WebView2 releases file locks.
@@ -214,18 +253,16 @@ fn remove_profile_dir(folder: PathBuf) {
     });
 }
 
-/// Remove leftover `rainy-preview-*` folders from this process or previously crashed processes.
-/// Directories still locked by another running instance fail `remove_dir_all` harmlessly and are skipped.
-fn cleanup_stale_preview_dirs(keep: Option<&std::path::Path>) {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if keep.is_some_and(|k| k == path) {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with("rainy-preview-") {
-            let _ = std::fs::remove_dir_all(&path);
+/// Never sweep the temp directory. Another live Host or another Rainy window may own
+/// a matching name, including while its WebView2 environment is still being created.
+fn create_profile_dir() -> Result<PathBuf, String> {
+    loop {
+        let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rainy-preview-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
     }
 }
@@ -247,24 +284,28 @@ fn error(text: String) -> Value {
     json!({ "error": text })
 }
 
-/// Close the control and remove its temporary profile folder; a later command opens a new one.
-pub fn close() {
-    let folder = PREVIEW.with(|preview| {
-        let mut preview = preview.borrow_mut();
-        preview.generation = preview.generation.wrapping_add(1);
-        if let Some(view) = preview.view.take() {
-            view.close();
-        }
-        preview.console.borrow_mut().clear();
-        preview.failed.borrow_mut().clear();
-        preview.loaded.borrow_mut().take();
-        preview.folder.take()
-    });
-    if let Some(folder) = folder {
+fn dispose(preview: Preview) {
+    preview.loaded.borrow_mut().take();
+    if let Some(view) = preview.view {
+        view.close();
+    }
+    if let Some(folder) = preview.folder {
         super::webview::release_environment(&folder);
         remove_profile_dir(folder);
     }
-    cleanup_stale_preview_dirs(None);
+}
+
+/// Detach before calling COM: a callback re-entering the message loop must see a
+/// closed page, and may itself ask to open a new one.
+pub fn close_wire(wire: u64) {
+    if let Some(preview) = PREVIEWS.with(|pages| pages.borrow_mut().remove(&wire)) {
+        dispose(preview);
+    }
+}
+
+pub fn close() {
+    let pages = PREVIEWS.with(|pages| std::mem::take(&mut *pages.borrow_mut()));
+    for preview in pages.into_values() { dispose(preview); }
 }
 
 /// Await one callback-style call.
@@ -274,40 +315,36 @@ async fn call<T: 'static>(start: impl FnOnce(Box<dyn FnOnce(T)>)) -> Option<T> {
     rx.recv().await.ok()
 }
 
-fn current() -> Option<WebView> {
-    PREVIEW.with(|preview| preview.borrow().view.clone())
-}
-
-fn current_generation() -> u64 {
-    PREVIEW.with(|preview| preview.borrow().generation)
-}
-
 /// Carry out one command from the Host; the answer is what the page reports, or an error for the model.
-pub async fn handle(command: Value, window: AnyWindowHandle, cx: &mut AsyncApp) -> Value {
+pub async fn handle(wire: u64, command: Value, window: AnyWindowHandle, cx: &mut AsyncApp) -> Value {
     let action = command.get("action").and_then(Value::as_str).unwrap_or_default().to_owned();
     let text = |name: &str| command.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
     let settle = command.get("settleMs").and_then(Value::as_u64);
+    if action == "close" {
+        close_wire(wire);
+        return json!({});
+    }
+    if action == "open" {
+        let url = text("url");
+        if !is_loopback_url(&url) {
+            return error(i18n::text(Locale::current(), "native.previewLoopbackOnly").to_owned());
+        }
+        let page = Page::begin(wire);
+        if let Err(message) = open(page, &url, window, cx).await {
+            if page.active() { close_wire(wire); }
+            return error(message);
+        }
+        return report(page, clamp_settle_ms(settle, 400), cx).await;
+    }
+    let Some((page, view)) = Page::current(wire).and_then(|page| Some((page, page.view()?))) else {
+        return error(i18n::text(Locale::current(), "native.previewNoPage").to_owned());
+    };
     match action.as_str() {
-        "close" => {
-            close();
-            json!({})
-        }
-        "open" => {
-            let url = text("url");
-            if !is_loopback_url(&url) {
-                return error(i18n::text(Locale::current(), "native.previewLoopbackOnly").to_owned());
-            }
-            if let Err(message) = open(&url, window, cx).await {
-                return error(message);
-            }
-            report(clamp_settle_ms(settle, 400), cx).await
-        }
-        _ if current().is_none() => error(i18n::text(Locale::current(), "native.previewNoPage").to_owned()),
-        "read" => report(0, cx).await,
+        "read" => report(page, 0, cx).await,
         "screenshot" => {
-            let Some(view) = current() else { return error(i18n::text(Locale::current(), "native.previewNoPage").to_owned()) };
             let shot = call(|done| view.devtools("Page.captureScreenshot", r#"{"format":"png"}"#, done)).await;
-            let mut answer = report(0, cx).await;
+            let mut answer = report(page, 0, cx).await;
+            if !page.active() { return error(i18n::text(Locale::current(), "native.previewNoPage").to_owned()); }
             match shot {
                 Some(Ok(json)) => {
                     let data = serde_json::from_str::<Value>(&json).ok().and_then(|value| value.get("data").and_then(Value::as_str).map(str::to_owned));
@@ -319,7 +356,6 @@ pub async fn handle(command: Value, window: AnyWindowHandle, cx: &mut AsyncApp) 
             answer
         }
         "click" | "type" | "press" => {
-            let Some(view) = current() else { return error(i18n::text(Locale::current(), "native.previewNoPage").to_owned()) };
             let value = if action == "press" { command.get("key").and_then(Value::as_str).unwrap_or("Enter").to_owned() } else { text("text") };
             let script = act_script(&action, &text("target"), &value);
             let result = call(|done| view.execute(&script, done)).await;
@@ -330,11 +366,11 @@ pub async fn handle(command: Value, window: AnyWindowHandle, cx: &mut AsyncApp) 
             };
             match failure {
                 Some(message) => {
-                    let mut answer = report(0, cx).await;
+                    let mut answer = report(page, 0, cx).await;
                     answer["error"] = json!(message);
                     answer
                 }
-                None => report(clamp_settle_ms(settle, 500), cx).await,
+                None => report(page, clamp_settle_ms(settle, 500), cx).await,
             }
         }
         other => error(format!("Unknown preview action: {other}")),
@@ -342,22 +378,15 @@ pub async fn handle(command: Value, window: AnyWindowHandle, cx: &mut AsyncApp) 
 }
 
 /// Create the control on first use and load `url`, waiting for the page or the deadline.
-async fn open(url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
-    let generation = PREVIEW.with(|preview| {
-        let mut preview = preview.borrow_mut();
-        preview.generation = preview.generation.wrapping_add(1);
-        preview.generation
-    });
-    if current().is_none() {
-        let (console, failed, loaded) = PREVIEW.with(|preview| {
-            let preview = preview.borrow();
+async fn open(page: Page, url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+    if page.view().is_none() {
+        let (console, failed, loaded) = page.with(|preview| {
             (preview.console.clone(), preview.failed.clone(), preview.loaded.clone())
-        });
+        }).ok_or("The preview closed.")?;
         let blocked_nav = failed.clone();
         let blocked_res = failed.clone();
-        let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let folder = std::env::temp_dir().join(format!("rainy-preview-{}-{seq}", std::process::id()));
-        cleanup_stale_preview_dirs(Some(&folder));
+        let parent = window.update(cx, |_, window, _| super::hwnd(window)).ok().flatten().ok_or("No window for the preview.")?;
+        let folder = create_profile_dir()?;
         let options = Options {
             folder: folder.clone(),
             private: true,
@@ -386,7 +415,6 @@ async fn open(url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
             on_new_window: None,
             on_shortcut: None,
         };
-        let parent = window.update(cx, |_, window, _| super::hwnd(window)).ok().flatten().ok_or("No window for the preview.")?;
         let created = match call(|done| WebView::create(parent, options, done)).await {
             Some(Ok(view)) => view,
             Some(Err(err)) => {
@@ -400,7 +428,7 @@ async fn open(url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
                 return Err("The preview could not start.".to_owned());
             }
         };
-        if current_generation() != generation {
+        if !page.active() {
             created.close();
             super::webview::release_environment(&folder);
             remove_profile_dir(folder);
@@ -412,7 +440,7 @@ async fn open(url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
         listen(&created, console, failed, loaded);
         for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
             let _ = call(|done| created.devtools(domain, "{}", done)).await;
-            if current_generation() != generation {
+            if !page.active() {
                 created.close();
                 super::webview::release_environment(&folder);
                 remove_profile_dir(folder);
@@ -423,41 +451,31 @@ async fn open(url: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(
         // fixing the CSS size and the pixel ratio also makes every screenshot WIDTH by HEIGHT.
         let metrics = json!({ "width": WIDTH, "height": HEIGHT, "deviceScaleFactor": 1, "mobile": false }).to_string();
         let _ = call(|done| created.devtools("Emulation.setDeviceMetricsOverride", &metrics, done)).await;
-        if current_generation() != generation {
+        let installed = PREVIEWS.with(|pages| {
+            let mut pages = pages.borrow_mut();
+            let Some(preview) = pages.get_mut(&page.wire).filter(|p| p.generation == page.generation) else { return false };
+            preview.view = Some(created.clone());
+            preview.folder = Some(folder.clone());
+            true
+        });
+        if !installed {
             created.close();
             super::webview::release_environment(&folder);
             remove_profile_dir(folder);
             return Err("The preview closed.".to_owned());
         }
-        let replaced = PREVIEW.with(|preview| {
-            let mut preview = preview.borrow_mut();
-            let old_view = preview.view.replace(created);
-            let old_folder = preview.folder.replace(folder);
-            (old_view, old_folder)
-        });
-        if let Some(old_view) = replaced.0 {
-            old_view.close();
-        }
-        if let Some(old_folder) = replaced.1 {
-            super::webview::release_environment(&old_folder);
-            remove_profile_dir(old_folder);
-        }
     }
-    if current_generation() != generation {
-        return Err("The preview closed.".to_owned());
-    }
-    let view = current().ok_or("The preview closed.")?;
+    let view = page.view().ok_or("The preview closed.")?;
     let (loaded_tx, loaded_rx) = async_channel::bounded::<()>(1);
-    PREVIEW.with(|preview| {
-        let preview = preview.borrow();
+    page.with(|preview| {
         preview.console.borrow_mut().clear();
         preview.failed.borrow_mut().clear();
         *preview.loaded.borrow_mut() = Some(loaded_tx);
-    });
+    }).ok_or("The preview closed.")?;
     view.navigate(url);
     let timer = cx.background_executor().timer(LOAD_TIMEOUT);
     futures_lite_race(loaded_rx, timer).await;
-    Ok(())
+    if page.active() { Ok(()) } else { Err("The preview closed.".to_owned()) }
 }
 
 /// Wait for the page's load signal or the timer, whichever comes first.
@@ -560,21 +578,20 @@ fn listen(view: &WebView, console: Rc<RefCell<VecDeque<String>>>, failed: Rc<Ref
 }
 
 /// What the page shows now, after letting it settle.
-async fn report(settle_ms: u64, cx: &mut AsyncApp) -> Value {
+async fn report(owner: Page, settle_ms: u64, cx: &mut AsyncApp) -> Value {
     if settle_ms > 0 {
         cx.background_executor().timer(Duration::from_millis(settle_ms)).await;
     }
-    let Some(view) = current() else { return error("the preview window closed".to_owned()) };
+    let Some(view) = owner.view() else { return error("the preview window closed".to_owned()) };
     let script = read_script();
     let page = match call(|done| view.execute(&script, done)).await {
         Some(Ok(json)) => serde_json::from_str::<Value>(&json).unwrap_or(Value::Null),
         Some(Err(message)) => return error(message),
         None => return error("the preview window closed".to_owned()),
     };
-    let (console, failed) = PREVIEW.with(|preview| {
-        let preview = preview.borrow();
+    let Some((console, failed)) = owner.with(|preview| {
         (Vec::from(preview.console.borrow().clone()), Vec::from(preview.failed.borrow().clone()))
-    });
+    }) else { return error("the preview window closed".to_owned()); };
     json!({
         "url": page["url"], "title": page["title"], "text": page["text"], "elements": page["elements"],
         "console": console, "failed": failed,
@@ -586,6 +603,29 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn closing_one_host_invalidates_only_its_preview_and_its_pending_creation() {
+        let first = Page::begin(11);
+        let second = Page::begin(22);
+        let stale_events = first.with(|p| p.console.clone()).unwrap();
+        let (loaded, wait) = async_channel::bounded(1);
+        first.with(|p| *p.loaded.borrow_mut() = Some(loaded)).unwrap();
+        second.with(|p| push(&p.console, "other".to_owned())).unwrap();
+        close_wire(11);
+        assert!(wait.is_closed());
+        let reopened = Page::begin(11);
+        assert!(!first.active());
+        assert!(second.active() && reopened.active());
+        push(&stale_events, "late message".to_owned());
+        assert!(reopened.with(|p| p.console.borrow().is_empty()).unwrap());
+        assert_eq!(second.with(|p| p.console.borrow().len()), Some(1));
+        let replacement = Page::begin(11);
+        assert!(!reopened.active());
+        assert!(replacement.active());
+        close();
+        assert!(!replacement.active() && !second.active());
+    }
 
     #[test]
     fn loopback_only() {

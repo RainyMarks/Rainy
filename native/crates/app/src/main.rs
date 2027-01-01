@@ -118,8 +118,7 @@ fn main() {
         let opened = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Rainy");
             placement::track(&user_data, window, cx);
-            // The close button, Alt+F4 and the taskbar quit gracefully: the window goes at once and Rainy exits once
-            // the editor state is stored and the Host has stopped.
+            // Allow the workbench to save recovery data or keep the window open on failure.
             let closing = store.clone();
             window.on_window_should_close(cx, move |_window, cx| {
                 #[cfg(feature = "perf")]

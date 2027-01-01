@@ -178,6 +178,7 @@ impl AcpProcess {
     pub async fn run_turn(
         self: &Arc<Self>,
         req: &TurnRequest,
+        advertised: Option<&ExternalModelInfo>,
         events: mpsc::UnboundedSender<ExternalEvent>,
         control: Arc<AcpTurnControl>,
         cancel: CancellationToken,
@@ -238,7 +239,8 @@ impl AcpProcess {
             });
         }
 
-        let requested_model = self.configure_session_options(&session_id, req, &modes, thought_option.as_deref(), &events, &cancel).await;
+        let model_info = super::advertised_model(&meta.models, req.model.as_deref()).or(advertised);
+        let requested_model = self.configure_session_options(&session_id, req, &modes, thought_option.as_deref(), model_info, &events, &cancel).await;
         self.drive_prompt_loop(&session_id, req, requested_model, &mut stream, &events, &control, &cancel, &turn_done.0)
             .await
     }
@@ -249,6 +251,7 @@ impl AcpProcess {
         req: &'a TurnRequest,
         modes: &[String],
         thought_option: Option<&str>,
+        advertised: Option<&ExternalModelInfo>,
         events: &mpsc::UnboundedSender<ExternalEvent>,
         cancel: &CancellationToken,
     ) -> Option<&'a str> {
@@ -275,10 +278,11 @@ impl AcpProcess {
             });
         }
         let requested_model = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty() && *m != "default");
+        let mut changed = None;
         if let Some(model_id) = requested_model {
-            let res = self.rpc.request("session/set_model", json!({ "sessionId": session_id, "modelId": model_id }), Duration::from_secs(10), cancel).await;
-            if res.is_err() {
-                let _ = self
+            let mut result = self.rpc.request("session/set_model", json!({ "sessionId": session_id, "modelId": model_id }), Duration::from_secs(10), cancel).await;
+            if result.is_err() && !cancel.is_cancelled() {
+                result = self
                     .rpc
                     .request(
                         "session/set_config_option",
@@ -288,14 +292,26 @@ impl AcpProcess {
                     )
                     .await;
             }
+            match result {
+                Ok(response) => changed = thought_config(&response),
+                Err(_) => {
+                    let _ = events.send(ExternalEvent::Notice {
+                        code: "external-model-unavailable".into(),
+                        text: l("外部 Agent 拒绝了模型切换，本轮保留原模型和思考程度。", "The external agent rejected the model switch. It kept its previous model and reasoning level for this turn."),
+                    });
+                    return None;
+                }
+            }
         }
         // After the model: choosing a model resets its thinking level. The option the session advertised, else the
         // ids agents use (Antigravity's is `thought_level` and refuses any other).
-        if let Some(thinking) = req.thinking.as_deref().map(str::trim).filter(|t| !t.is_empty() && *t != "off") {
-            let options = match thought_option {
+        let offered = changed.as_ref().map(|(_, info)| info).or(advertised);
+        if let Some(thinking) = super::wire_effort(req.thinking.as_deref(), offered, events) {
+            let options = match changed.as_ref().map(|(id, _)| id.as_str()).or(thought_option) {
                 Some(option) => vec![option.to_owned()],
                 None => vec!["thought_level".to_owned(), "reasoning_effort".to_owned()],
             };
+            let mut accepted = false;
             for option in options {
                 let res = self
                     .rpc
@@ -307,8 +323,15 @@ impl AcpProcess {
                     )
                     .await;
                 if res.is_ok() {
+                    accepted = true;
                     break;
                 }
+            }
+            if !accepted && !cancel.is_cancelled() {
+                let _ = events.send(ExternalEvent::Notice {
+                    code: "external-effort-rejected".into(),
+                    text: l("外部 Agent 拒绝了所选思考程度，本轮使用它自身的设置。", "The external agent rejected the selected reasoning level and used its own setting for this turn."),
+                });
             }
         }
         requested_model
@@ -552,6 +575,18 @@ async fn build_acp_prompt_blocks(prompt: &str, image_paths: &[PathBuf]) -> Vec<V
 
 /// Thinking levels by name, weakest first.
 const LEVEL_NAMES: [&str; 8] = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// ACP servers may replace the list of allowed efforts when switching models.
+fn thought_config(response: &Value) -> Option<(String, ExternalModelInfo)> {
+    response["configOptions"].as_array()?.iter().find_map(|option| {
+        let id = option["id"].as_str()?.trim();
+        if id.is_empty() || !(option["category"] == "thought_level" || matches!(id, "thought_level" | "reasoning_effort" | "thinking")) {
+            return None;
+        }
+        let reasoning_efforts = collect_config_option_values(option).into_iter().map(|(value, _)| value).collect();
+        Some((id.to_owned(), ExternalModelInfo { reasoning_efforts, ..Default::default() }))
+    })
+}
 
 /// Parse ACP `session/new` or `session/resume` response into session id, models, and available modes.
 pub fn parse_acp_session_meta(res: &Value) -> AcpSessionMeta {

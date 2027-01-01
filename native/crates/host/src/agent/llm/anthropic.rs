@@ -261,7 +261,13 @@ pub(crate) fn request(model: &Model, request: &Request<'_>, api_key: Option<&str
             body.insert("thinking".into(), json!({ "type": "adaptive", "display": "summarized" }));
             body.insert("output_config".into(), json!({ "effort": effort }));
         }
-        // Kimi K3 always thinks and takes only the effort.
+        (Control::AdaptiveSwitch, Some(Wire::On)) => {
+            body.insert("thinking".into(), json!({ "type": "adaptive" }));
+        }
+        (Control::Thinking { .. }, Some(Wire::On)) => {
+            body.insert("thinking".into(), json!({ "type": "enabled" }));
+        }
+        // Kimi K3, Step, MiniMax M4 and Ring take only the effort.
         (Control::Effort, Some(Wire::Effort(effort))) => {
             body.insert("output_config".into(), json!({ "effort": effort }));
         }
@@ -519,6 +525,16 @@ mod tests {
         use crate::agent::llm::Api;
         use crate::agent::llm::test_support::{body_for, reasoning_fields, setup};
         let model = |base_url: &str, id: &str| Model::from_setup(&setup(Api::Anthropic, base_url, id), 64_000);
+        for (url, id, level, expected) in [
+            ("https://api.stepfun.com", "step-5", Level::Max, json!({ "output_config": { "effort": "max" } })),
+            ("https://api.ant-ling.com/anthropic", "Ling-3.2-air", Level::High, json!({ "thinking": { "type": "enabled" } })),
+            ("https://api.ant-ling.com/anthropic", "Ring-2.6-1T", Level::XHigh, json!({ "output_config": { "effort": "xhigh" } })),
+            ("https://api.minimax.io/anthropic", "MiniMax-M3", Level::High, json!({ "thinking": { "type": "adaptive" } })),
+            ("https://api.minimax.io/anthropic", "MiniMax-M4", Level::Medium, json!({ "output_config": { "effort": "medium" } })),
+            ("https://api.kimi.com/anthropic", "kimi-k3.2-flash", Level::XHigh, json!({ "output_config": { "effort": "xhigh" } })),
+        ] {
+            assert_eq!(reasoning_fields(&body_for(&model(url, id), Some(level))), expected, "{id}");
+        }
         let claude = |id: &str, level: Level| reasoning_fields(&body_for(&model("https://api.anthropic.com", id), Some(level)));
         let adaptive = |effort: &str| json!({ "thinking": { "type": "adaptive", "display": "summarized" }, "output_config": { "effort": effort } });
         // Opus 4.8 and Sonnet 5 turn thinking off, or think adaptively at an effort; Opus 4.6 has no xhigh.

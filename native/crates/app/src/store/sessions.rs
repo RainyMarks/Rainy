@@ -118,7 +118,7 @@ fn can_load_around(fetching: bool, has_view: bool) -> bool {
 }
 
 /// Insert or replace `summary` in-place while maintaining descending `updated_at` order without cloning the list.
-fn upsert_summary_in_place(summaries: &mut Vec<SessionSummary>, summary: SessionSummary) {
+pub(super) fn upsert_summary_in_place(summaries: &mut Vec<SessionSummary>, summary: SessionSummary) {
     if let Some(pos) = summaries.iter().position(|s| s.id == summary.id) {
         let same_ts = summaries[pos].updated_at.to_bits() == summary.updated_at.to_bits();
         summaries[pos] = summary;
@@ -235,10 +235,13 @@ impl Store {
         if summary.status != "idle" || summary.read_at.is_some_and(|read| read >= summary.updated_at) || !self.reading.insert(id.clone()) {
             return;
         }
+        let generation = self.host_generation;
         let call = self.call("sessions.read", json!({ "sessionId": id }));
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             let _ = call.await;
-            let _ = this.update(cx, |store, _| store.reading.remove(&id));
+            let _ = this.update(cx, |store, _| {
+                if store.host_generation == generation { store.reading.remove(&id); }
+            });
         })
         .detach();
     }
@@ -575,6 +578,7 @@ impl Store {
             self.selections += 1;
         }
         self.selected = id;
+        self.record_navigation();
         if changed {
             self.evict_lru_chats("", cx);
         }
@@ -612,6 +616,8 @@ impl Store {
         {
             params["model"] = val;
         }
+        // The whole send, including orchestration, belongs to the Host the user chose.
+        let rpc = self.rpc.clone();
         let request = self.call("sessions.create", params);
         // Orchestration applies only to built-in model chats.
         let orchestrate = if external.is_some() { None } else { self.pending_orchestrate.clone() };
@@ -619,13 +625,10 @@ impl Store {
             let mut summary = serde_json::from_value::<SessionSummary>(request.await?)
                 .map_err(|error| RpcError { code: "invalid-response".into(), message: error.to_string(), data: None })?;
             let id = summary.id.clone();
-            if this.read_with(cx, |store, _| store.host_generation != generation).unwrap_or(true) {
-                return Err(RpcError { code: "disconnected".into(), message: String::new(), data: None });
-            }
             // Orchestration picked before the first message is set before that message goes out.
             if let Some(executor) = orchestrate
-                && let Ok(call) = this.update(cx, |store, _| store.call("chat.setOrchestrate", json!({ "sessionId": id, "executor": executor })))
-                && call.await.is_ok()
+                && let Some(rpc) = rpc
+                && rpc.call("chat.setOrchestrate", json!({ "sessionId": id, "executor": executor })).await.is_ok()
             {
                 summary.orchestrate = Some(executor);
             }

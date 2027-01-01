@@ -478,6 +478,25 @@ pub struct ExternalModelInfo {
     pub is_default: Option<bool>,
 }
 
+impl ExternalModelInfo {
+    /// Keep the spelling offered by this agent. The UI uses one Off label for both
+    /// `none` (Codex) and `off` (some ACP implementations).
+    pub fn supported_effort(&self, requested: &str) -> Option<&str> {
+        let requested = requested.trim();
+        let offers = || self.reasoning_efforts.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+        offers().find(|s| s.eq_ignore_ascii_case(requested)).or_else(|| {
+            let off = |s: &str| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none");
+            if off(requested) { offers().find(|s| off(s)) } else { None }
+        })
+    }
+
+    /// A configured preference wins only when the destination model can apply it.
+    pub fn preferred_effort(&self, preference: Option<&str>) -> Option<&str> {
+        preference.and_then(|s| self.supported_effort(s))
+            .or_else(|| self.default_effort.as_deref().and_then(|s| self.supported_effort(s)))
+    }
+}
+
 /// User configuration for one external CLI agent stored in `settings.json` (`external.configure`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

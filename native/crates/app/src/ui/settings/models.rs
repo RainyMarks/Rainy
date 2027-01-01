@@ -45,6 +45,8 @@ pub struct ModelsPage {
     api_key: Entity<InputState>,
     local: bool,
     api: &'static str,
+    /// A choice belongs to the model for which the menu offered it.
+    thinking_model: String,
     thinking: String,
     thinking_format: &'static str,
     output_field: &'static str,
@@ -118,7 +120,8 @@ impl ModelsPage {
             store,
             local: true,
             api: "openai-completions",
-            thinking: "off".into(),
+            thinking_model: String::new(),
+            thinking: String::new(),
             thinking_format: "openai",
             output_field: "max_tokens",
             images: false,
@@ -171,7 +174,8 @@ impl ModelsPage {
         self.local = model.local;
         let api = model.api.clone().unwrap_or_else(|| if model.local { "openai-completions".into() } else { "openai-responses".into() });
         self.api = APIS.iter().copied().find(|value| *value == api).unwrap_or("openai-completions");
-        self.thinking = model.thinking.clone().unwrap_or_else(|| "off".into());
+        self.thinking_model = model.model.clone();
+        self.thinking = model.thinking.clone().unwrap_or_default();
         self.thinking_format = THINKING_FORMATS.iter().copied().find(|value| Some(*value) == model.thinking_format.as_deref()).unwrap_or("openai");
         self.output_field = OUTPUT_FIELDS.iter().copied().find(|value| Some(*value) == model.max_tokens_field.as_deref()).unwrap_or("max_tokens");
         // The Host reports the setting in effect for saved models and presets; a new model starts without images.
@@ -193,7 +197,7 @@ impl ModelsPage {
             max_tokens: None,
             local: true,
             api: Some("openai-completions".into()),
-            thinking: Some("off".into()),
+            thinking: None,
             thinking_format: None,
             max_tokens_field: None,
             images: None,
@@ -249,7 +253,9 @@ impl ModelsPage {
         value["model"] = json!(model);
         value["contextWindow"] = json!(context);
         value["local"] = json!(self.local);
-        value["thinking"] = json!(self.thinking);
+        if self.thinking_model == model && !self.thinking.is_empty() {
+            value["thinking"] = json!(self.thinking);
+        }
         value["images"] = json!(self.images);
         if let Some(output) = output {
             value["maxTokens"] = json!(output);
@@ -525,10 +531,16 @@ impl ModelsPage {
             _ => tr(cx, "settings.settingsAddModel"),
         };
         // The levels of the model the form describes now, saved or not: the same table the Host and the composer use.
-        let reasoning = self.form_profile(cx).reasoning();
+        let profile = self.form_profile(cx);
+        let reasoning = profile.reasoning();
         let locale = self.store.read(cx).locale();
-        let levels: Vec<(String, SharedString)> = reasoning.levels().map(|level| (level.as_str().to_owned(), thinking_label(locale, level, reasoning.toggle()).into())).collect();
-        let shown_thinking = reasoning.choose(Some(&self.thinking)).map_or_else(|| self.thinking.clone(), |level| level.as_str().to_owned());
+        let mut levels = vec![(String::new(), tr(cx, "settings.modelThinkingAuto"))];
+        levels.extend(reasoning.levels().map(|level| (level.as_str().to_owned(), thinking_label(locale, level, reasoning.toggle()).into())));
+        let shown_thinking = if profile.model == self.thinking_model && !self.thinking.is_empty() {
+            reasoning.choose(Some(&self.thinking)).map_or("", |level| level.as_str())
+        } else {
+            ""
+        };
         let local = self.local;
         let kind_items = vec![("local", tr(cx, "settings.settingsLocalModel")), ("api", tr(cx, "settings.settingsApiModel"))];
         let kind_page = cx.weak_entity();
@@ -599,9 +611,14 @@ impl ModelsPage {
             let formats: Vec<(String, SharedString)> = THINKING_FORMATS.iter().map(|value| ((*value).to_owned(), SharedString::from(*value))).collect();
             let fields: Vec<(String, SharedString)> = OUTPUT_FIELDS.iter().map(|value| ((*value).to_owned(), SharedString::from(*value))).collect();
             let thinking: AnyElement = if reasoning.adjustable() {
-                self.choice("model-thinking", tr(cx, "settings.settingsThinking"), &shown_thinking, levels, |this, value| this.thinking = value, cx).into_any_element()
+                self.choice("model-thinking", tr(cx, "settings.settingsThinking"), shown_thinking, levels, move |this, value| {
+                    this.thinking_model = profile.model.clone();
+                    this.thinking = value;
+                }, cx).into_any_element()
             } else {
-                let note = if reasoning.reasons() { "chat.thinkingFixed" } else { "chat.thinkingNone" };
+                let note = if self.api != "anthropic-messages" && profile.base_url.split('/').nth(2).is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com")) {
+                    "settings.modelThinkingMessages"
+                } else if reasoning.reasons() { "chat.thinkingFixed" } else { "chat.thinkingNone" };
                 v_flex()
                     .gap_1()
                     .flex_1()

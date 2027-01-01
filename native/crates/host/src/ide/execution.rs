@@ -161,7 +161,6 @@ impl Execution {
         if self.disposed.load(Ordering::Relaxed) {
             return;
         }
-        (self.hint)(workspace_id);
         let mut buckets = self.history.lock().unwrap();
         let history = buckets.entry(workspace_id.to_owned()).or_default();
         history.sequence += 1;
@@ -170,15 +169,19 @@ impl Execution {
         let bytes = event.to_string().len();
         if bytes > MAX_EVENT_BYTES {
             history.removed_through = history.sequence;
-            return;
+        } else {
+            history.events.push_back((event, bytes));
+            history.bytes += bytes;
+            while history.bytes > MAX_OUTPUT_BYTES {
+                let Some((removed, size)) = history.events.pop_front() else { break };
+                history.bytes -= size;
+                history.removed_through = history.removed_through.max(removed["sequence"].as_u64().unwrap_or(0));
+            }
         }
-        history.events.push_back((event, bytes));
-        history.bytes += bytes;
-        while history.bytes > MAX_OUTPUT_BYTES {
-            let Some((removed, size)) = history.events.pop_front() else { break };
-            history.bytes -= size;
-            history.removed_through = history.removed_through.max(removed["sequence"].as_u64().unwrap_or(0));
-        }
+        // A fast client may poll as soon as the hint arrives. The final chunk must be
+        // visible even if no later event ever wakes that client again.
+        drop(buckets);
+        (self.hint)(workspace_id);
     }
 
     fn poll_history(&self, workspace_id: &str, cursor: u64) -> (Vec<Value>, u64, bool) {
@@ -687,6 +690,24 @@ mod tests {
         let joined: String = events.iter().map(|event| event["text"].as_str().unwrap()).collect();
         assert_eq!(joined, text);
         assert!(events.iter().all(|event| event.to_string().len() <= MAX_EVENT_BYTES));
+    }
+
+    #[test]
+    fn returning_to_a_workspace_replays_only_output_after_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::agent::tools::test_context(dir.path());
+        let exec = Execution::new(context.runtime.clone(), super::super::tools::Tools::with_roots(vec![dir.path().to_path_buf()]), None, |_| {});
+        exec.output("a", "term", "terminal", "before");
+        let (_, after_first, _) = exec.poll_history("a", 0);
+        exec.output("b", "term", "terminal", "other");
+        exec.output("a", "term", "terminal", "while away");
+        exec.output("a", "run", "stdout", "finished");
+        let (tail, cursor, truncated) = exec.poll_history("a", after_first);
+        assert!(!truncated);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0]["text"], "while away");
+        assert_eq!(tail[1]["text"], "finished");
+        assert!(exec.poll_history("a", cursor).0.is_empty());
     }
 
     #[test]

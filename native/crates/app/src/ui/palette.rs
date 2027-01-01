@@ -21,7 +21,7 @@ use crate::ui::ide::{
 };
 use crate::ui::settings::Section;
 use crate::ui::ide::{
-    AiEditSelection, CloseFile, CommandPalette, DebugFile, FindInFiles, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings, QuickOpen,
+    AiEditSelection, CloseFile, CommandPalette, DebugFile, FindInFiles, NewChat, OpenFile, OpenFolder, OpenRuntimeSettings, OpenSettings, QuickOpen,
     ReplaceInFiles, RunFile, RunProfiles, SaveFile, ShowExplorer, ShowSourceControl, StopRun, ToggleBreakpoint, ToggleTerminal,
 };
 use crate::ui::{tr, trf};
@@ -137,13 +137,14 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
     let workspace = ide.workspace.is_some();
     let editing = ide.active.as_ref().and_then(|key| ide.files.get(key)).is_some_and(|file| file.editor.is_some());
     let has_file = ide.active.is_some();
+    let single = ide.active.as_deref().is_some_and(|key| ide.single_file(key).is_some());
     let markdown = ide.active.as_ref().and_then(|key| ide.files.get(key)).is_some_and(|file| {
         file.editor.is_some() && crate::ui::ide::viewers::preview_kind(&file.document.path) == Some("markdown")
     });
     let code = editing && !markdown;
     let selection = crate::ui::ide::editor_commands::active_editor(cx).is_some_and(|(_, editor)| !editor.read(cx).selected_range().is_empty());
     let any_dirty = ide.files.values().any(|file| file.dirty);
-    let php = ide.run_target(ide.active.as_deref()).is_some_and(|(configuration, _)| configuration["language"] == "php");
+    let php = !single && ide.run_target(ide.active.as_deref()).is_some_and(|(configuration, _)| configuration["language"] == "php");
     let prefs_now = Store::global(cx).read(cx).prefs.clone();
     let has_chat = Store::global(cx).read(cx).selected.as_ref().is_some_and(|id| rainy_protocol::team_key(id).is_none());
     let locale = if crate::ui::locale(cx) == crate::i18n::Locale::Zh { "en" } else { "zh" };
@@ -158,6 +159,7 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
     };
     let mut list = vec![
         entry("catFile", tr(cx, "agent.openPicker"), "Ctrl+O", true, action(OpenFolder)),
+        entry("catFile", tr(cx, "ide.ideOpenFile"), "Ctrl+Shift+O", true, action(OpenFile)),
         entry("catFile", tr(cx, "ide.ideAddFolder"), "", workspace, action(AttachFolder)),
         entry("catFile", tr(cx, "ide.ideQuickOpen"), "Ctrl+P", workspace, action(QuickOpen)),
         entry("catFile", tr(cx, "ide.ideSave"), "Ctrl+S", editing, action(SaveFile)),
@@ -172,10 +174,10 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         entry("catEdit", tr(cx, "ide.ideFind"), "Ctrl+F", code, action(gpui_kit::component::input::Search)),
         entry("catEdit", tr(cx, "ide.ideReplace"), "Ctrl+H", code, action(gpui_kit::component::input::Replace)),
         entry("catEdit", tr(cx, "ide.ideGoLine"), "Ctrl+G", editing, action(GoToLine)),
-        entry("catEdit", tr(cx, "ide.ideFormat"), "Shift+Alt+F", code, action(FormatDocument)),
+        entry("catEdit", tr(cx, "ide.ideFormat"), "Shift+Alt+F", code && !single, action(FormatDocument)),
         entry("catEdit", tr(cx, "ide.ideCompare"), "", editing, action(CompareWithSaved)),
-        entry("catEdit", tr(cx, "ide.ideFindReferences"), "Shift+F12", code, action(FindReferences)),
-        entry("catEdit", tr(cx, "ide.ideRenameSymbol"), "F2", code, action(RenameSymbol)),
+        entry("catEdit", tr(cx, "ide.ideFindReferences"), "Shift+F12", code && !single, action(FindReferences)),
+        entry("catEdit", tr(cx, "ide.ideRenameSymbol"), "F2", code && !single, action(RenameSymbol)),
         entry("catEdit", tr(cx, "app.cmdSearch"), "Ctrl+Shift+F", workspace, action(FindInFiles)),
         entry("catEdit", tr(cx, "app.cmdReplace"), "Ctrl+Shift+H", workspace, action(ReplaceInFiles)),
         entry("catView", tr(cx, "agent.switchToAgent"), "Ctrl+Shift+A", mode == Some(Mode::Ide), action(AgentMode)),
@@ -189,18 +191,18 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         entry("catView", tr(cx, "ide.ideToggleAgent"), "", true, action(ToggleAgent)),
         entry("catView", tr(cx, "ide.ideFocusEditor"), "", editing, action(FocusEditor)),
         entry("catView", tr(cx, "app.cmdProblems"), "", workspace, action(ShowProblems)),
-        entry("catRun", tr(cx, "app.cmdRunFile"), "Ctrl+F5", editing, action(RunFile)),
-        entry("catRun", tr(cx, "app.cmdDebugFile"), "F5", editing && !php, action(DebugFile)),
+        entry("catRun", tr(cx, "app.cmdRunFile"), "Ctrl+F5", editing && !single, action(RunFile)),
+        entry("catRun", tr(cx, "app.cmdDebugFile"), "F5", editing && !php && !single, action(DebugFile)),
         entry("catRun", tr(cx, "ide.ideStop"), "Shift+F5", workspace, action(StopRun)),
-        entry("catRun", tr(cx, "ide.ideToggleBreakpoint"), "F9", editing, action(ToggleBreakpoint)),
+        entry("catRun", tr(cx, "ide.ideToggleBreakpoint"), "F9", editing && !single, action(ToggleBreakpoint)),
         entry("catRun", tr(cx, "ide.ideRunProfiles"), "", workspace, action(RunProfiles)),
         entry("catAi", tr(cx, "app.cmdNewChat"), "Ctrl+N", true, action(NewChat)),
         entry("catAi", tr(cx, "agent.newChatInProject"), "Ctrl+Shift+N", true, action(crate::ui::ide::NewProjectChat)),
         entry("catAi", tr(cx, "app.cmdHistory"), "Ctrl+Alt+K", true, action(SearchHistory)),
         entry("catAi", tr(cx, "app.cmdFindInChat"), "Ctrl+F", has_chat, action(FindInChat)),
         entry("catAi", tr(cx, "app.cmdChatOutline"), "", has_chat, action(ToggleChatOutline)),
-        entry("catAi", tr(cx, "app.cmdAiEdit"), "Ctrl+K", code, action(AiEditSelection)),
-        entry("catAi", tr(cx, "ide.ideSendSelection"), "", selection, action(SendSelection)),
+        entry("catAi", tr(cx, "app.cmdAiEdit"), "Ctrl+K", code && !single, action(AiEditSelection)),
+        entry("catAi", tr(cx, "ide.ideSendSelection"), "", selection && !single, action(SendSelection)),
         entry("catAi", tr(cx, "app.cmdToggleSuggest"), "", true, prefs(json!({ "inlineCompletion": !prefs_now.inline_completion }))),
         entry("catGit", tr(cx, "app.cmdGitCommit"), "", workspace, action(ShowSourceControl)),
         entry("catGit", tr(cx, "app.cmdGitRefresh"), "", workspace, action(GitRefresh)),

@@ -7,7 +7,7 @@ use rainy_protocol::chat::{AssistantBlock, AssistantMessage, ResultContent};
 use serde_json::{Map, Value, json};
 
 use super::json::parse_arguments;
-use super::{Event, HttpRequest, Message, Model, Part, Reader, Request, UserContent, Wire, preview_arguments, replay, usage};
+use super::{Control, Event, HttpRequest, Message, Model, Part, Reader, Request, UserContent, Wire, preview_arguments, replay, usage};
 
 /// Providers whose tool call ids carry the Responses item id (`call|item`).
 const ITEM_ID_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
@@ -125,8 +125,10 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
     let freeform: HashSet<&str> = request.tools.iter().filter(|tool| tool.freeform.is_some()).map(|tool| tool.name.as_str()).collect();
     let mut custom_calls: HashSet<String> = HashSet::new();
     let mut items = Vec::new();
+    let step = model.reasoning.control == Control::StepResponses;
     if !request.system.is_empty() {
-        items.push(json!({ "role": if model.reasoning.reasons() { "developer" } else { "system" }, "content": request.system }));
+        let role = if model.reasoning.reasons() && !step { "developer" } else { "system" };
+        items.push(json!({ "role": role, "content": request.system }));
     }
     let replayed = replay(request.messages, model, &|id, source| normalize_id(id, model, source));
     let thinking_on = model.level(request.reasoning).is_some_and(|(_, wire)| wire != Wire::Off);
@@ -155,13 +157,16 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
                 let mut emitted_reasoning = false;
                 for block in &reply.content {
                     match block {
-                        AssistantBlock::Thinking { thinking, thinking_signature: Some(signature), .. } if !signature.is_empty() => {
+                        AssistantBlock::Thinking { thinking, thinking_signature: Some(signature), .. } if !step && !signature.is_empty() => {
                             if let Some(item) = expand_reasoning_signature(thinking, signature) {
                                 items.push(item);
                                 emitted_reasoning = true;
                             }
                         }
                         AssistantBlock::Thinking { .. } => {}
+                        AssistantBlock::Text { text, .. } if step => {
+                            items.push(json!({ "role": "assistant", "content": text }));
+                        }
                         AssistantBlock::Text { text, text_signature: signature, .. } => {
                             let (id, phase) = text_signature(signature.as_deref());
                             let fallback = if text_index == 0 { format!("msg_pi_{index}") } else { format!("msg_pi_{index}_{text_index}") };
@@ -233,7 +238,8 @@ pub(crate) fn request(model: &Model, request: &Request<'_>, api_key: Option<&str
     body.insert("model".into(), json!(model.id));
     body.insert("input".into(), Value::Array(input(model, request)));
     body.insert("stream".into(), json!(true));
-    if let Some(session) = request.session_id.filter(|_| !request.no_cache) {
+    let step = model.reasoning.control == Control::StepResponses;
+    if let Some(session) = request.session_id.filter(|_| !request.no_cache && !step) {
         body.insert("prompt_cache_key".into(), json!(session.chars().take(64).collect::<String>()));
     }
     body.insert("store".into(), json!(false));
@@ -256,6 +262,11 @@ pub(crate) fn request(model: &Model, request: &Request<'_>, api_key: Option<&str
         Some(Wire::Off) if model.reasoning.off_unsent => {}
         Some(Wire::Off) => {
             body.insert("reasoning".into(), json!({ "effort": "none" }));
+        }
+        Some(wire) if step || model.reasoning.control == Control::ResponsesEffort => {
+            // No summary or encrypted_content include on these endpoints.
+            let effort = if let Wire::Effort(value) = wire { value } else { "high" };
+            body.insert("reasoning".into(), json!({ "effort": effort }));
         }
         Some(wire) => {
             // A level without a grade (a budget the API has no field for, or plain on) leaves the server's own amount.
@@ -620,6 +631,15 @@ mod tests {
         use Level::{High, Max, Off, XHigh};
         let fields = |base_url: &str, id: &str, level: Option<Level>| reasoning_fields(&body_for(&Model::from_setup(&setup(Api::Responses, base_url, id), 8000), level));
         let on = |effort: &str| json!({ "reasoning": { "effort": effort, "summary": "auto" }, "include": ["reasoning.encrypted_content"] });
+        for (url, id, level, effort) in [
+            ("https://api.minimax.io/v1", "MiniMax-M3", High, "high"),
+            ("https://api.minimax.io/v1", "MiniMax-M3", Off, "none"),
+            ("https://api.minimax.io/v1", "MiniMax-M4", XHigh, "xhigh"),
+            ("https://api.stepfun.com/v1", "step-5", Max, "max"),
+            ("https://api.moonshot.cn/v1", "kimi-k3.2-flash", XHigh, "xhigh"),
+        ] {
+            assert_eq!(fields(url, id, Some(level)), json!({ "reasoning": { "effort": effort } }), "{id}");
+        }
         assert_eq!(fields("https://api.openai.com/v1", "gpt-5.5", Some(Off)), json!({ "reasoning": { "effort": "none" } }));
         assert_eq!(fields("https://api.openai.com/v1", "gpt-5.5", Some(Max)), on("xhigh"));
         assert_eq!(fields("https://api.openai.com/v1", "gpt-6.1-sol", Some(Max)), on("max"));
@@ -627,10 +647,10 @@ mod tests {
         assert_eq!(fields("https://api.openai.com/v1", "gpt-6-astra", None), on("low"));
         assert_eq!(fields("https://api.openai.com/v1", "gpt-5-pro", Some(Off)), on("high"));
         assert_eq!(fields("https://api.openai.com/v1", "gpt-4o", Some(High)), json!({}));
-        assert_eq!(fields("https://api.deepseek.com", "deepseek-flash", Some(XHigh)), on("max"));
+        assert_eq!(fields("https://api.deepseek.com", "deepseek-flash", Some(XHigh)), on("high"));
         assert_eq!(fields("https://api.deepseek.com", "deepseek-flash", Some(Off)), json!({ "reasoning": { "effort": "none" } }));
         assert_eq!(fields("https://api.x.ai/v1", "grok-4.3", Some(Off)), json!({ "reasoning": { "effort": "none" } }));
-        assert_eq!(fields("https://api.moonshot.ai/v1", "kimi-k3", None), on("low"));
+        assert_eq!(fields("https://api.moonshot.ai/v1", "kimi-k3", None), json!({ "reasoning": { "effort": "low" } }));
         // Qwen3.5 has no named grades and the Responses API no budget: on leaves DashScope's own amount.
         let dashscope = "https://dashscope.aliyuncs.com/compatible-mode/v1";
         assert_eq!(fields(dashscope, "qwen3.5-plus", Some(High)), json!({ "reasoning": { "summary": "auto" }, "include": ["reasoning.encrypted_content"] }));
@@ -666,6 +686,27 @@ mod tests {
         assert_eq!(input[3], json!({ "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": r#"{"path":"a"}"# }));
         assert_eq!(input[4]["output"], "No result provided");
         assert_eq!(http.body["reasoning"], json!({ "effort": "high", "summary": "auto" }));
+    }
+
+    #[test]
+    fn step_replays_text_and_tool_calls_without_openai_extensions() {
+        let model = Model::from_setup(&setup(Api::Responses, "https://api.stepfun.com/v1", "step-5"), 8000);
+        let mut reply = crate::agent::llm::empty_reply(&model);
+        reply.content = serde_json::from_value(json!([
+            { "type": "thinking", "thinking": "plan", "thinkingSignature": "{\"type\":\"reasoning\",\"id\":\"rs_1\"}" },
+            { "type": "text", "text": "checking" },
+            { "type": "toolCall", "id": "call_1", "name": "read", "arguments": {} }
+        ])).unwrap();
+        let messages = [Message::user("hi"), Message::Assistant(reply)];
+        let request = Request { session_id: Some("s"), reasoning: Some(Level::Max), ..Request::new("sys", &messages, &[]) };
+        let (http, _) = super::request(&model, &request, None, "ua");
+        let input = &http.body["input"];
+        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[2], json!({ "role": "assistant", "content": "checking" }));
+        assert_eq!(input[3]["type"], "function_call");
+        assert_eq!(input[4]["call_id"], "call_1");
+        assert!(http.body.get("prompt_cache_key").is_none());
+        assert_eq!(reasoning_fields(&http.body), json!({ "reasoning": { "effort": "max" } }));
     }
 
     #[test]
@@ -705,7 +746,7 @@ mod tests {
 
     #[test]
     fn off_on_an_unknown_service_sends_no_reasoning() {
-        let unknown = Model::from_setup(&setup(Api::Responses, "https://co.air-outer.com/v1", "step-5"), 8000);
+        let unknown = Model::from_setup(&setup(Api::Responses, "https://co.air-outer.com/v1", "unknown-model"), 8000);
         assert_eq!(reasoning_fields(&body_for(&unknown, Some(Level::Off))), json!({}));
         let openai = Model::from_setup(&setup(Api::Responses, "https://api.openai.com/v1", "gpt-5.5"), 8000);
         assert_eq!(reasoning_fields(&body_for(&openai, Some(Level::Off))), json!({ "reasoning": { "effort": "none" } }));

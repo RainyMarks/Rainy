@@ -1,10 +1,14 @@
 //! What each model offers for reasoning: the levels a request can name, the level its provider uses when a request
 //! names none, and what each level sends. The Host builds requests from this table and the interface draws its levels
-//! from it, so the two always agree. It follows the providers' own documentation as of 2026-10-28
+//! from it, so the two always agree. It follows the providers' documentation
 //! (`docs/reasoning-models.md` lists the sources); a model it does not know gets a generic set for its protocol, its
 //! service and the reasoning format its profile names.
 
 use std::cmp::Reverse;
+
+mod dashscope_kimi;
+mod grok_minimax;
+mod step_ling;
 
 /// A wire protocol of model services.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,6 +141,12 @@ pub enum Control {
     /// Chat Completions `reasoning_effort`, Responses `reasoning.effort` and, for Kimi K3, Anthropic
     /// `output_config.effort`; `none` turns reasoning off.
     Effort,
+    /// Responses endpoints which take only reasoning.effort, without OpenAI summary or include.
+    ResponsesEffort,
+    /// Step's native Responses models also use plain assistant messages and no reasoning history.
+    StepResponses,
+    /// MiniMax M3 accepts adaptive or disabled, without a thinking budget.
+    AdaptiveSwitch,
     /// `thinking: {type: enabled | disabled}` and, while enabled, Chat Completions `reasoning_effort` or Anthropic
     /// `output_config.effort` (DeepSeek, Zhipu GLM, Moonshot Kimi K2.6, Ant Ling and other Anthropic-compatible
     /// servers). `keep` also sends `clear_thinking: false`, which keeps earlier turns' reasoning (GLM).
@@ -145,6 +155,8 @@ pub enum Control {
     DashScope,
     /// vLLM, llama.cpp, SGLang and NVIDIA NIM: `chat_template_kwargs.enable_thinking`, with `reasoning_effort`.
     Template,
+    /// Kimi K2.5/2.6's local template names the switch `thinking`.
+    KimiTemplate,
     /// OpenRouter: `reasoning: {effort | enabled | max_tokens}`.
     OpenRouter,
     /// Together AI: `reasoning: {enabled}`, and `reasoning_effort` for graded levels.
@@ -163,14 +175,15 @@ pub struct Reasoning {
     pub control: Control,
     /// The model reasons by itself and takes no level.
     pub always: bool,
-    /// Off sends no reasoning parameter: a service the table does not know may refuse `none`, or take it and answer
-    /// off the point (StepFun's step-5 over Chat Completions), while leaving the field out always works.
+    /// Unknown services may refuse an explicit `none`.
     pub off_unsent: bool,
+    /// Vendor mappings for legacy selections take precedence over nearest-level resolution.
+    aliases: &'static [(Level, Level)],
 }
 
 impl Reasoning {
     /// A model that does not reason.
-    pub const NONE: Reasoning = Reasoning { levels: &[], default: None, control: Control::None, always: false, off_unsent: false };
+    pub const NONE: Reasoning = Reasoning { levels: &[], default: None, control: Control::None, always: false, off_unsent: false, aliases: &[] };
 
     pub fn levels(&self) -> impl Iterator<Item = Level> + '_ {
         self.levels.iter().map(|(level, _)| *level)
@@ -203,6 +216,9 @@ impl Reasoning {
         }
         if requested == Level::Off {
             return self.levels().next();
+        }
+        if let Some(&(_, actual)) = self.aliases.iter().find(|(alias, _)| *alias == requested) {
+            return Some(actual);
         }
         let distance = |level: Level| (level as i32 - requested as i32).abs();
         self.levels().filter(|level| *level != Level::Off).min_by_key(|level| (distance(*level), Reverse(*level))).or_else(|| self.levels().next())
@@ -312,7 +328,7 @@ fn claude(id: &str) -> Family {
         graded(LOW_TO_MAX, High, managed)
     } else if starts(&["claude-fable-5", "claude-mythos-5"]) {
         graded(LOW_TO_MAX, High, adaptive)
-    } else if starts(&["claude-opus-5-5", "claude-haiku-5-5"]) {
+    } else if starts(&["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-haiku-5-5"]) {
         // Thinking cannot be disabled on Opus 5.5; Haiku 5.5 accepts `disabled` only without per-message effort.
         graded(LOW_TO_MAX, Medium, managed)
     } else if starts(&["claude-sonnet-5-5"]) {
@@ -336,14 +352,23 @@ fn claude(id: &str) -> Family {
 }
 
 /// The family of a normalized model id; `None` for a model the table does not know.
-fn family(id: &str) -> Option<Family> {
-    use Control::{DashScope, Effort, Template, Thinking};
+fn family(id: &str, profile: &Profile<'_>, service: Service) -> Option<Family> {
+    use Control::{Effort, Template, Thinking};
+    // A hosted variant may differ from the vendor's endpoint even under the same model ID.
+    if let Some(known) = dashscope_kimi::family(id, profile, service)
+        .or_else(|| grok_minimax::family(id, profile, service))
+        .or_else(|| step_ling::family(id, profile, service))
+    {
+        return Some(known);
+    }
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| id.starts_with(prefix));
     if let Some(at) = id.find("claude-") {
         return Some(claude(&id[at..]));
     }
     let o_series = id.starts_with('o') && id.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
-    Some(if starts(&["gpt-6-astra", "gpt-6.1-sol"]) {
+    Some(if starts(&["gpt-6.3-astra"]) && profile.api == Api::Completions {
+        graded(LOW_TO_XHIGH, Medium, Effort)
+    } else if starts(&["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]) {
         graded(LOW_TO_MAX, Medium, Effort)
     } else if starts(&["gpt-6", "gpt-5.6"]) {
         graded(NONE_TO_MAX, Medium, Effort)
@@ -373,34 +398,22 @@ fn family(id: &str) -> Option<Family> {
         FIXED
     } else if starts(&["deepseek"]) {
         graded(NONE_LOW_HIGH_MAX, High, Thinking { keep: false })
-    } else if starts(&["qwen3.8", "qwen-3.8"]) {
-        graded(if id.contains("2.4t") { QWEN_EFFORTS_ON } else { QWEN_EFFORTS }, XHigh, DashScope)
-    } else if starts(&["qwen3.7-max-preview", "qwen3.7-max-20"]) {
-        graded(QWEN_BUDGETS_ON, High, DashScope)
-    } else if starts(&["qwen3-coder", "qwen-coder", "qwen-max", "qwen-long", "qwen-vl", "qwen2"]) {
-        PLAIN
-    } else if starts(&["qwen3.5", "qwen3.6", "qwen3.7", "qwen3-"]) {
-        graded(QWEN_BUDGETS, High, DashScope)
-    } else if starts(&["qwen-plus", "qwen-flash", "qwen-turbo"]) {
-        graded(QWEN_BUDGETS, Off, DashScope)
-    } else if starts(&["qwq", "qvq"]) {
-        FIXED
-    } else if starts(&["kimi-k3"]) {
-        graded(LOW_HIGH_MAX, Max, Effort)
-    } else if starts(&["kimi-k2.6"]) {
-        graded(TOGGLE, High, Thinking { keep: false })
-    } else if starts(&["kimi-k2.7", "kimi-k2-thinking"]) {
-        FIXED
-    } else if starts(&["kimi-k2", "kimi-latest", "moonshot-v1"]) {
-        PLAIN
-    } else if starts(&["glm-5.3"]) {
+    } else if starts(&["glm-5.4", "glm-5.3"]) {
         graded(LOW_HIGH_MAX, Max, Thinking { keep: true })
     } else if starts(&["glm-5.2"]) {
         graded(NONE_HIGH_MAX, Max, Thinking { keep: true })
     } else if starts(&["glm-5", "glm-4.5", "glm-4.6", "glm-4.7"]) {
         graded(TOGGLE, High, Thinking { keep: true })
+    } else if starts(&["gemini-4-neon", "gemini-4-hydrogen"]) {
+        graded(LOW_TO_XHIGH, High, Effort)
+    } else if starts(&["gemini-helium"]) {
+        graded(&[MINIMAL, LOW, MEDIUM, HIGH, XHIGH], High, Effort)
     } else if starts(&["gemini-4", "gemini-3.8"]) {
         graded(LOW_TO_HIGH, Medium, Effort)
+    } else if starts(&["gemini-3-pro-preview"]) {
+        graded(&[LOW, HIGH], High, Effort)
+    } else if starts(&["gemini-3.1-flash-lite-image"]) {
+        graded(&[MINIMAL, HIGH], Minimal, Effort)
     } else if starts(&["gemini-3.6"]) {
         graded(MINIMAL_TO_HIGH, Medium, Effort)
     } else if starts(&["gemini-3"]) && id.contains("flash-lite") {
@@ -416,22 +429,12 @@ fn family(id: &str) -> Option<Family> {
         graded(NONE_TO_HIGH, Medium, Effort)
     } else if starts(&["gemini-2.5"]) {
         graded(LOW_TO_HIGH, Medium, Effort)
-    } else if starts(&["grok-4.7", "grok-4.6"]) {
-        graded(LOW_TO_XHIGH, High, Effort)
-    } else if starts(&["grok-4.5"]) {
+    } else if starts(&["mistral-large-4"]) {
         graded(LOW_TO_HIGH, High, Effort)
-    } else if starts(&["grok-4.3"]) {
-        graded(NONE_TO_XHIGH, Low, Effort)
-    } else if starts(&["grok-"]) && id.contains("non-reasoning") {
-        PLAIN
-    } else if starts(&["grok-"]) {
-        FIXED
-    } else if starts(&["mistral-small-latest", "mistral-medium-3", "mistral-large-4"]) {
+    } else if starts(&["mistral-small-latest", "mistral-medium-3"]) {
         graded(NONE_HIGH, High, Effort)
-    } else if starts(&["magistral", "ring-"]) {
+    } else if starts(&["magistral"]) {
         FIXED
-    } else if starts(&["ling-"]) {
-        graded(TOGGLE, High, Thinking { keep: false })
     } else if id.contains("nemotron") {
         graded(TOGGLE, High, Template)
     } else {
@@ -443,6 +446,9 @@ fn family(id: &str) -> Option<Family> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Service {
     OpenAi,
+    Anthropic,
+    Step,
+    MiniMax,
     DeepSeek,
     DashScope,
     Zhipu,
@@ -469,20 +475,25 @@ fn service(profile: &Profile<'_>) -> Service {
         None => authority.split(':').next().unwrap_or(authority),
     };
     let is = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.'));
-    let provider = profile.provider;
-    if is("deepseek.com") || provider == "deepseek" {
+    if is("anthropic.com") {
+        Service::Anthropic
+    } else if is("stepfun.com") || is("stepfun.ai") {
+        Service::Step
+    } else if is("minimax.io") || is("minimaxi.com") || is("minimax.cn") {
+        Service::MiniMax
+    } else if is("deepseek.com") {
         Service::DeepSeek
     } else if is("aliyuncs.com") {
         Service::DashScope
-    } else if is("bigmodel.cn") || is("z.ai") || provider == "zai" {
+    } else if is("bigmodel.cn") || is("z.ai") {
         Service::Zhipu
-    } else if is("moonshot.cn") || is("moonshot.ai") {
+    } else if is("moonshot.cn") || is("moonshot.ai") || is("kimi.com") || is("kimi.ai") {
         Service::Moonshot
     } else if is("googleapis.com") {
         Service::Google
-    } else if is("x.ai") || provider == "xai" {
+    } else if is("x.ai") || is("grok.com") {
         Service::Xai
-    } else if is("openrouter.ai") || provider == "openrouter" {
+    } else if is("openrouter.ai") {
         Service::OpenRouter
     } else if is("together.ai") || is("together.xyz") {
         Service::Together
@@ -501,7 +512,13 @@ fn service(profile: &Profile<'_>) -> Service {
     } else if profile.local || host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost") {
         Service::Local
     } else {
-        Service::Other
+        match profile.provider {
+            "deepseek" => Service::DeepSeek,
+            "zai" => Service::Zhipu,
+            "xai" => Service::Xai,
+            "openrouter" => Service::OpenRouter,
+            _ => Service::Other,
+        }
     }
 }
 
@@ -511,33 +528,40 @@ fn control(profile: &Profile<'_>, service: Service, native: Option<Control>) -> 
     match profile.api {
         Api::Anthropic => match native {
             Some(claude @ Control::Claude { .. }) => claude,
-            Some(Control::Effort) => Control::Effort,
+            Some(mode @ (Control::Effort | Control::AdaptiveSwitch)) => mode,
             _ => Control::Thinking { keep: false },
         },
+        Api::Responses if matches!(service, Service::Moonshot | Service::MiniMax) => Control::ResponsesEffort,
+        Api::Responses if service == Service::Step && native == Some(Control::Effort) => Control::StepResponses,
         Api::Responses => Control::Effort,
         Api::Completions => match service {
-            Service::DeepSeek | Service::Ling => Control::Thinking { keep: false },
+            Service::DeepSeek => Control::Thinking { keep: false },
+            Service::Ling if native != Some(Control::Effort) => Control::Thinking { keep: false },
             Service::Zhipu => Control::Thinking { keep: true },
+            Service::DashScope if native == Some(Control::AdaptiveSwitch) => Control::AdaptiveSwitch,
             Service::DashScope => Control::DashScope,
             Service::OpenRouter => Control::OpenRouter,
             Service::Together => Control::Together,
             Service::Nvidia => Control::Template,
-            Service::Moonshot => match native {
-                Some(thinking @ Control::Thinking { .. }) => thinking,
+            Service::Moonshot | Service::MiniMax => match native {
+                Some(mode @ (Control::Thinking { .. } | Control::AdaptiveSwitch)) => mode,
                 _ => Control::Effort,
             },
             Service::Local => match profile.thinking_format {
+                _ if native == Some(Control::KimiTemplate) => Control::KimiTemplate,
                 Some("qwen") => Control::Template,
                 Some("deepseek") => Control::Thinking { keep: false },
+                _ if native == Some(Control::Template) => Control::Template,
                 _ => Control::Effort,
             },
             Service::Other => match (profile.thinking_format, native) {
                 (Some("qwen"), _) => Control::DashScope,
                 (Some("deepseek"), _) => Control::Thinking { keep: false },
-                (_, Some(native @ (Control::Thinking { .. } | Control::DashScope | Control::Template))) => native,
+                (_, Some(native @ (Control::Thinking { .. } | Control::AdaptiveSwitch | Control::DashScope | Control::Template))) => native,
                 _ => Control::Effort,
             },
-            Service::OpenAi | Service::Google | Service::Xai | Service::Cerebras | Service::Cloudflare | Service::Mistral => Control::Effort,
+            Service::OpenAi | Service::Anthropic | Service::Step | Service::Ling | Service::Google | Service::Xai
+            | Service::Cerebras | Service::Cloudflare | Service::Mistral => Control::Effort,
         },
     }
 }
@@ -570,14 +594,18 @@ fn generic(profile: &Profile<'_>, service: Service, control: Control) -> Reasoni
         _ => (NONE_TO_HIGH, Medium),
     };
     let off_unsent = service == Service::Other && control == Control::Effort;
-    Reasoning { levels, default: Some(default), control, always: false, off_unsent }
+    Reasoning { levels, default: Some(default), control, off_unsent, ..Reasoning::NONE }
 }
 
 /// What a profile's model offers for reasoning.
 pub fn reasoning(profile: &Profile<'_>) -> Reasoning {
     let id = normalize(profile.model);
     let service = service(profile);
-    let family = family(&id);
+    // Anthropic's OpenAI compatibility endpoint explicitly ignores reasoning_effort.
+    if service == Service::Anthropic && profile.api != Api::Anthropic {
+        return Reasoning::NONE;
+    }
+    let family = family(&id, profile, service);
     let control = control(profile, service, family.map(|family| family.native));
     let Some(family) = family else { return generic(profile, service, control) };
     if family.levels.is_empty() {
@@ -593,7 +621,14 @@ pub fn reasoning(profile: &Profile<'_>) -> Reasoning {
     };
     let budgets = family.levels.iter().any(|(_, wire)| matches!(wire, Wire::Budget(_)));
     let family = if budgets && !takes_budgets(profile.api, control) { switch_only(family) } else { family };
-    Reasoning { levels: family.levels, default: family.default, control, always: false, off_unsent: false }
+    let aliases: &[(Level, Level)] = if id.starts_with("deepseek") && family.levels == NONE_LOW_HIGH_MAX
+        && !(service == Service::DashScope && profile.api == Api::Responses && id.starts_with("deepseek-v4-"))
+    {
+        &[(XHigh, High)]
+    } else {
+        &[]
+    };
+    Reasoning { levels: family.levels, default: family.default, control, aliases, ..Reasoning::NONE }
 }
 
 #[cfg(test)]
@@ -628,7 +663,7 @@ mod tests {
         assert_eq!(names(&deepseek), ["off", "low", "high", "max"]);
         assert_eq!(deepseek.resolve(Medium), Some(High));
         assert_eq!(deepseek.resolve(Minimal), Some(Low));
-        assert_eq!(deepseek.resolve(XHigh), Some(Max));
+        assert_eq!(deepseek.resolve(XHigh), Some(High));
         let kimi = reasoning(&profile(Api::Completions, "https://api.moonshot.cn/v1", "kimi-k3.1-pro"));
         // A model that always reasons thinks a little instead of not at all.
         assert_eq!(kimi.resolve(Off), Some(Low));
@@ -646,6 +681,16 @@ mod tests {
     #[test]
     fn knows_each_family() {
         let cases: &[Case] = &[
+            (Api::Anthropic, "https://api.anthropic.com", "claude-sonnet-5-6", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
+            (Api::Anthropic, "https://api.anthropic.com", "claude-opus-5-6", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
+            (Api::Completions, "https://api.anthropic.com/v1", "claude-opus-5-5", &[], None),
+            (Api::Responses, "https://api.openai.com/v1", "gpt-6.2-sol", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
+            (Api::Responses, "https://api.openai.com/v1", "gpt-6.3-astra", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
+            (Api::Completions, "https://api.openai.com/v1", "gpt-6.3-astra", &["low", "medium", "high", "xhigh"], Some("medium")),
+            (Api::Completions, "https://api.z.ai/api/paas/v4", "glm-5.4", &["low", "high", "max"], Some("max")),
+            (Api::Completions, "https://api.mistral.ai/v1", "mistral-large-4", &["low", "medium", "high"], Some("high")),
+            (Api::Completions, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-helium", &["minimal", "low", "medium", "high", "xhigh"], Some("high")),
+            (Api::Completions, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", &["low", "medium", "high", "xhigh"], Some("high")),
             (Api::Anthropic, "https://api.anthropic.com", "claude-opus-5-5", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
             (Api::Anthropic, "https://api.anthropic.com", "claude-fable-5-2", &["low", "medium", "high", "xhigh", "max"], Some("high")),
             (Api::Anthropic, "https://api.anthropic.com", "claude-sonnet-5", &["off", "low", "medium", "high", "xhigh", "max"], Some("high")),
@@ -662,7 +707,7 @@ mod tests {
             (Api::Completions, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.6-flash", &["minimal", "low", "medium", "high"], Some("medium")),
             (Api::Completions, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", &["off", "low", "medium", "high"], Some("medium")),
             (Api::Completions, "https://api.x.ai/v1", "grok-4.7", &["low", "medium", "high", "xhigh"], Some("high")),
-            (Api::Completions, "https://api.x.ai/v1", "grok-4.3", &["off", "low", "medium", "high", "xhigh"], Some("low")),
+            (Api::Completions, "https://api.x.ai/v1", "grok-4.3", &["off", "low", "medium"], Some("low")),
             (Api::Completions, "https://open.bigmodel.cn/api/paas/v4", "glm-5.3", &["low", "high", "max"], Some("max")),
             (Api::Completions, "https://api.z.ai/api/paas/v4", "glm-4.7", &["off", "high"], Some("high")),
             (Api::Completions, "https://api.moonshot.ai/v1", "kimi-k2.6", &["off", "high"], Some("high")),

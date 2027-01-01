@@ -30,20 +30,17 @@ impl EditorArea {
             "open-external" => {
                 let raw = params["path"].as_str().unwrap_or_default();
                 let windows = matches!(Store::global(cx).read(cx).target, None | Some(ExecutionTarget::Windows { .. }));
-                let roots: Vec<String> = self
-                    .ide
-                    .read(cx)
-                    .workspace
-                    .as_ref()
-                    .map(|ws| {
-                        let mut paths: Vec<String> = ws.roots().iter().map(|r| r.path.clone()).collect();
-                        if !paths.iter().any(|p| p == &ws.path) {
-                            paths.push(ws.path.clone());
-                        }
-                        paths
+                let ide = self.ide.read(cx);
+                let validated = if !windows {
+                    None
+                } else if let Some(file) = ide.single_file(key) {
+                    validate_single_external(raw, &file.absolute_path)
+                } else {
+                    ide.workspace.as_ref().and_then(|ws| {
+                        let roots: Vec<_> = ws.roots().into_iter().map(|r| r.path).chain(std::iter::once(ws.path.clone())).collect();
+                        validate_open_external_path(raw, &roots)
                     })
-                    .unwrap_or_default();
-                let validated = if windows { validate_open_external_path(raw, &roots) } else { None };
+                };
                 match validated {
                     Some(safe_path) => {
                         if params["reveal"] == true {
@@ -179,15 +176,28 @@ impl EditorArea {
                 let root_id = params["rootId"].as_str().map(str::to_owned);
                 let rel_path = params["path"].as_str().map(str::to_owned);
                 let version = params["version"].as_str().map(str::to_owned);
+                let ide = self.ide.read(cx);
+                let single = ide.single_file(key);
+                let location = viewers::location(key, ide.workspace.as_ref().map(|w| w.workspace_id.as_str()), single);
+                if !location.is_some_and(|(id, file_key)| {
+                    let (root, path) = crate::store::ide::split_key(file_key);
+                    workspace_id.as_deref() == Some(id) && root_id.as_deref() == root && rel_path.as_deref() == Some(path)
+                        && ide.files.get(key).is_some_and(|file| version.as_deref() == Some(file.document.version.as_str()))
+                        && path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(&extension))
+                }) {
+                    respond(json!({ "error": tr(cx, "native.openExternalDenied").to_string(), "code": "failed", "missing": false, "encrypted": false }), cx);
+                    return;
+                }
                 let store = Store::global(cx);
                 let (rpc, windows) = {
                     let s = store.read(cx);
                     (s.rpc.clone(), matches!(s.target, None | Some(ExecutionTarget::Windows { .. })))
                 };
-                // On Windows, locate the file directly inside the active workspace to avoid downloading it through HTTP.
-                let local_source = if windows {
+                // Standalone files always go through the Host's exact-file and version checks. Never
+                // resolve their basename against a different, possibly still-open project.
+                let local_source = if windows && single.is_none() {
                     if let Some(rel) = rel_path.as_deref() {
-                        self.ide.read(cx).workspace.as_ref().and_then(|ws| {
+                        ide.workspace.as_ref().and_then(|ws| {
                             let ws_roots = ws.roots();
                             let base = ws_roots
                                 .iter()
@@ -315,10 +325,11 @@ impl EditorArea {
     /// Where the export dialog opens: the document's own folder when this computer can reach it, else Documents.
     fn export_folder(&self, key: &str, cx: &App) -> PathBuf {
         let windows = matches!(Store::global(cx).read(cx).target, None | Some(ExecutionTarget::Windows { .. }));
+        let ide = self.ide.read(cx);
         let own = windows
-            .then(|| self.ide.read(cx).language_target(key))
+            .then(|| ide.single_file(key).map(|file| file.absolute_path.clone()).or_else(|| ide.language_target(key).map(|target| target.path)))
             .flatten()
-            .and_then(|target| Path::new(&target.path).parent().map(Path::to_path_buf))
+            .and_then(|path| Path::new(&path).parent().map(Path::to_path_buf))
             .filter(|folder| folder.is_dir());
         own.unwrap_or_else(|| {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
@@ -424,11 +435,33 @@ fn validate_open_external_path(raw: &str, workspace_roots: &[String]) -> Option<
     SAFE_EXTERNAL_EXTENSIONS.contains(&ext.as_str()).then_some(canonical)
 }
 
+/// A WebView may only ask the shell to open the file that produced it, even after a path is replaced.
+fn validate_single_external(raw: &str, approved: &str) -> Option<PathBuf> {
+    if raw != approved || has_disallowed_path_syntax(raw) { return None; }
+    let current = strip_local_verbatim(&std::fs::canonicalize(raw).ok()?)?;
+    let extension = current.extension()?.to_str()?.to_ascii_lowercase();
+    (current == Path::new(approved) && current.is_file() && SAFE_EXTERNAL_EXTENSIONS.contains(&extension.as_str())).then_some(current)
+}
+
 #[cfg(test)]
 mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn a_single_file_does_not_grant_its_siblings_or_an_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = strip_local_verbatim(&std::fs::canonicalize(temp.path()).unwrap()).unwrap();
+        let files = ["notes.pdf", "other.pdf", "notes.cmd"].map(|name| {
+            let file = base.join(name);
+            std::fs::write(&file, "sample").unwrap();
+            file.to_string_lossy().into_owned()
+        });
+        assert!(validate_single_external(&files[0], &files[0]).is_some());
+        assert!(validate_single_external(&files[1], &files[0]).is_none());
+        assert!(validate_single_external(&files[2], &files[2]).is_none());
+    }
 
     #[test]
     fn open_external_enforces_workspace_boundary_and_safe_extensions() {

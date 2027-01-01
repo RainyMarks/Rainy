@@ -4,6 +4,14 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.3.0 · 2026-12-31
+
+- **Open a file on its own.** Press Ctrl+Shift+O or open a file from Explorer. The project list stays unchanged. Single-file tabs stay open when you switch projects. Click **Reference in new chat** to add the file path to a draft.
+- **Pick up where you left off.** A file or folder you open at launch takes priority. Otherwise, Rainy restores the last available project, chat or draft, editor tabs and unsaved text for that environment. Draft images return too. You decide when to send the message. Existing projects and chats keep their IDs, paths and history without migration.
+- **Work across Windows, WSL and multiple SSH servers in one window.** Press Ctrl+O to choose an environment, or open a project or chat on another host from the sidebar. Ctrl+Alt+K searches host names, projects, paths and chat titles across environments. Message text search stays on the current host.
+- **Keep tasks running while you switch.** Chat tasks, terminals, debuggers and port forwards stay active on connected hosts. The sidebar brings together chats under **Running** and **Needs approval**. Quitting Rainy or losing SSH connectivity can interrupt ordinary tasks. For training that needs to run independently, choose **Experiments → New experiment** in the terminal panel.
+- **Choose reasoning effort by model.** Rainy shows levels or an on/off switch according to the provider, API and model. This release updates support for Grok, Ant Ling and Ring, StepFun, MiniMax, Kimi, Qwen, DeepSeek, GLM, GPT, Claude and Gemini. Choose **Use model default** in Settings. Switch back to a model in the same chat or draft to reuse the level you chose while Rainy has been open.
+
 ## 5.2.0 · 2026-12-31
 
 - **Open a project and choose what to do next.** Press Ctrl+O to pick a project or folder. Click a project name to see its home page, with a message box and up to five conversations, pins first. Click a chat title to resume it. Existing projects, transcripts and working directories need no migration.

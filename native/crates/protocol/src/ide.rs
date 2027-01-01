@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A Host-local handle returned by `files.openSingle`. Pass just the handle's ID and
+/// filename to the editor. The ID expires on `files.closeSingle` or a Host restart.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleFileHandle {
+    pub workspace_id: String,
+    pub path: String,
+    pub absolute_path: String,
+}
+
 /// One directory mounted into a project; the primary one is where chats run.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

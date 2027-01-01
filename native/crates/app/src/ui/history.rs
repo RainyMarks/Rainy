@@ -1,6 +1,7 @@
 //! The Agent sidebar separates project navigation from recent chats across projects. Chats that need an approval
 //! move to the top until answered. The IDE tab and project dialog share a virtualized history list.
 //! Ctrl-click and Shift-click select chats for bulk actions. The row order tracks the visible view, including search.
+mod targets;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,7 @@ use crate::store::ide::Ide;
 use gpui_kit::component::notification::Notification;
 
 use crate::store::{Store, StoreEvent};
+use crate::store::pool::TargetOverview;
 use crate::ui::actions::run;
 use crate::ui::ide::{NewChat, SearchHistory};
 pub use crate::ui::manage::open_archived;
@@ -47,6 +49,7 @@ const SIDE_ROW: f32 = 31.;
 enum SideRow {
     Label(&'static str),
     Chat(usize),
+    Other { host: usize, chat: usize },
 }
 
 /// The IDE tab's lines and what they were made from. They are made again only when one of those changes, so a redraw
@@ -59,6 +62,7 @@ struct SideList {
     workspace: Option<String>,
     untitled: SharedString,
     rows: Rc<Vec<SideRow>>,
+    others: Vec<Rc<TargetOverview>>,
 }
 
 /// Synced subtle pulse (24 fps) for chats awaiting user approval.
@@ -104,6 +108,8 @@ fn workspace_signature(selected: Option<&IdeWorkspace>, workspaces: &[IdeWorkspa
 
 pub struct HistoryPanel {
     store: Entity<Store>,
+    /// All editing actions and bulk choices are local to this ID even if another host has identical chat IDs.
+    owner: String,
     search: Entity<InputState>,
     /// A project dialog shares the IDE history view, with selection and bulk actions scoped to its project.
     project_scope: Option<String>,
@@ -166,6 +172,25 @@ impl HistoryPanel {
                     cx.notify();
                 }
                 StoreEvent::SummariesChanged | StoreEvent::SelectionChanged => cx.notify(),
+                StoreEvent::HostReconnected(_) => {
+                    let next = this.store.read(cx).target_id();
+                    if this.owner == next { return; }
+                    this._content_search = None;
+                    this.content_hits.clear();
+                    this.content_query.clear();
+                    this.chosen.clear();
+                    this.anchor = None;
+                    this.expanded_swarms.clear();
+                    this.menu_open = None;
+                    this.hovered = None;
+                    this.extra.clear();
+                    if this.project_scope.is_none() {
+                        this.owner = next;
+                        this.searching = false;
+                        this.search.update(cx, |state,cx| state.set_value("",window,cx));
+                    }
+                    cx.notify();
+                }
                 _ => {}
             }),
             cx.subscribe(&search, |this, search, event: &InputEvent, cx| match event {
@@ -193,6 +218,7 @@ impl HistoryPanel {
             }),
         ];
         Self {
+            owner: store.read(cx).target_id(),
             store,
             search,
             project_scope: None,
@@ -264,7 +290,7 @@ impl HistoryPanel {
 
     /// The chosen chats as a bulk action takes them, none when none is chosen.
     fn chosen_now(&self, cx: &App) -> Option<Chosen> {
-        if self.chosen.is_empty() {
+        if self.chosen.is_empty() || (!self.owner.is_empty() && self.owner != self.store.read(cx).target_id()) {
             return None;
         }
         let order = self.row_order.borrow();
@@ -404,6 +430,7 @@ impl HistoryPanel {
     /// actions.
     fn row_menu(&self, summary: &SessionSummary, actions: ChatActions, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let panel = cx.entity().downgrade();
+        let generation = self.store.read(cx).host_generation;
         let is_chosen = self.chosen.contains(&summary.id);
         let id = summary.id.clone();
         // What the chosen chats are is read when the menu opens, not for every row drawn.
@@ -413,6 +440,7 @@ impl HistoryPanel {
                 let (panel, id) = (panel.clone(), id.clone());
                 let menu = menu
                     .item(PopupMenuItem::new(tr(cx, "agent.select")).on_click(move |_, window, cx| {
+                        if Store::global(cx).read(cx).host_generation != generation { return; }
                         let id = id.clone();
                         let _ = panel.update(cx, |this, cx| {
                             this.chosen.insert(id.clone());
@@ -444,6 +472,7 @@ impl HistoryPanel {
     }
 
     fn render_row(&self, summary: &SessionSummary, folder: Option<SharedString>, searching: bool, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.store.read(cx).host_generation;
         let (radius, list_active, list_hover, muted_foreground, warning, primary) = {
             let theme = cx.theme();
             (theme.radius, theme.list_active, theme.list_hover, theme.muted_foreground, theme.warning, theme.primary)
@@ -455,7 +484,7 @@ impl HistoryPanel {
         let busy = matches!(summary.status.as_str(), "running" | "compacting");
         let waiting = summary.awaiting_approval == Some(true);
         let title = title_of(summary, cx);
-        let actions = ChatActions::of(summary, title.clone());
+        let actions = ChatActions::of(summary, title.clone(), generation);
         let menu = self.row_menu(summary, actions, cx);
         let spin_id = ElementId::Name(format!("chat-spin-{id}").into());
         let wait_id = ElementId::Name(format!("chat-wait-{id}").into());
@@ -473,6 +502,7 @@ impl HistoryPanel {
             .when(active && !chosen, |this| this.bg(list_active))
             .when(!active && !chosen, |this| this.hover(move |style| style.bg(list_hover)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if this.store.read(cx).host_generation != generation { return; }
                 if this.click_to_choose(&id, event.modifiers(), window, cx) {
                     return;
                 }
@@ -510,6 +540,7 @@ impl HistoryPanel {
     /// indents it (1 in a project, one more for a swarm worker under its coordinator); `workers` is whether the
     /// coordinator's workers listed under it are folded (with chevron rotation progress 0..1), and adds the arrow that folds them.
     fn render_sidebar_row(&self, summary: &SessionSummary, spec: SidebarRowSpec, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.store.read(cx).host_generation;
         let SidebarRowSpec { folder, snippet, depth, workers_progress, now_ms } = spec;
         let (radius, list_active, list_hover, muted_foreground, foreground, warning, primary) = {
             let theme = cx.theme();
@@ -524,7 +555,7 @@ impl HistoryPanel {
         let waiting = summary.awaiting_approval == Some(true);
         let unread = !active && summary.unread();
         let title = title_of(summary, cx);
-        let actions = ChatActions::of(summary, title.clone());
+        let actions = ChatActions::of(summary, title.clone(), generation);
         let row_menu = self.row_menu(summary, actions.clone(), cx);
         // While chats are chosen the row's menu is the bulk one, so the button that opens a single chat's menu goes.
         let menu_shown = !choosing && (self.hovered.as_deref() == Some(id.as_str()) || self.menu_open.as_deref() == Some(id.as_str()));
@@ -624,6 +655,7 @@ impl HistoryPanel {
                 }
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if this.store.read(cx).host_generation != generation { return; }
                 if this.click_to_choose(&id, event.modifiers(), window, cx) {
                     return;
                 }
@@ -734,12 +766,16 @@ impl HistoryPanel {
             self._content_search = None;
             return;
         }
+        let generation = self.store.read(cx).host_generation;
         self._content_search = Some(cx.spawn(async move |this: WeakEntity<HistoryPanel>, cx: &mut AsyncApp| {
             cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-            let Ok(task) = this.update(cx, |this, cx| this.store.update(cx, |store, cx| store.search_chats(&query, cx))) else { return };
+            let Ok(Some(task)) = this.update(cx, |this, cx| {
+                if this.store.read(cx).host_generation != generation { return None; }
+                Some(this.store.update(cx, |store, cx| store.search_chats(&query, cx)))
+            }) else { return };
             let hits = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.content_query == query {
+                if this.content_query == query && this.store.read(cx).host_generation == generation {
                     this.content_hits = hits;
                     cx.notify();
                 }
@@ -760,7 +796,7 @@ impl HistoryPanel {
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(div().flex_1().min_w_0().child(tr(cx, "agent.projects")))
-            .when(self.groups.projects.len() > PROJECT_LIMIT, |this| {
+            .when(self.groups.projects.len() > PROJECT_LIMIT || self.groups.others.iter().any(|h| h.projects.len() > 1), |this| {
                 this.child(
                     Button::new("sidebar-all-projects")
                         .ghost()
@@ -784,6 +820,7 @@ impl HistoryPanel {
     }
 
     fn render_project_row(&self, workspace: &IdeWorkspace, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.store.read(cx).host_generation;
         let theme = cx.theme();
         let (radius, list_hover, muted, link) = (theme.radius, theme.list_hover, theme.muted_foreground, theme.link);
         let id = &workspace.workspace_id;
@@ -811,9 +848,12 @@ impl HistoryPanel {
                     .gap_1p5()
                     .cursor_pointer()
                     .items_center()
-                    .on_click(move |_, window, cx| navigation::open_project(open.clone(), window, cx))
+                    .on_click(move |_, window, cx| {
+                        if Store::global(cx).read(cx).host_generation == generation { navigation::open_project(open.clone(), window, cx); }
+                    })
                     .child(Icon::new(if current { IconName::FolderOpen } else { IconName::Folder }).small().flex_shrink_0().text_color(if current { link } else { muted }))
-                    .child(div().min_w_0().truncate().when(current, |title| title.font_weight(FontWeight::MEDIUM)).child(workspace.title.clone()))
+                    .child(div().flex_1().min_w_0().truncate().when(current, |title| title.font_weight(FontWeight::MEDIUM)).child(workspace.title.clone()))
+                    .when(!self.groups.others.is_empty(), |el| el.child(targets::place_label(navigation::location(cx), muted)))
                     .when(workspace.pinned, |this| this.child(Icon::new(gpui_kit::assets::IconName::Pin).xsmall().flex_shrink_0().text_color(muted))),
             )
             .child(
@@ -822,7 +862,9 @@ impl HistoryPanel {
                     .xsmall()
                     .icon(IconName::Plus)
                     .tooltip(tr(cx, "agent.newChatInProject"))
-                    .on_click(move |_, window, cx| navigation::new_in(new_in.clone(), window, cx)),
+                    .on_click(move |_, window, cx| {
+                        if Store::global(cx).read(cx).host_generation == generation { navigation::new_in(new_in.clone(), window, cx); }
+                    }),
             )
             .child(
                 Button::new(ElementId::Name(format!("project-menu-{id}").into()))
@@ -831,6 +873,7 @@ impl HistoryPanel {
                     .icon(IconName::Ellipsis)
                     .tooltip(tr(cx, "agent.projectActions"))
                     .dropdown_menu(move |menu, _, cx| {
+                        if store.read(cx).host_generation != generation { return menu; }
                         let chats = store.read(cx).history().iter()
                             .filter(|chat| !chat.archived && chat.workspace_id.as_ref() == Some(&menu_project.workspace_id))
                             .map(|chat| chat.id.clone()).collect();
@@ -849,31 +892,41 @@ impl HistoryPanel {
         if !words.is_empty() {
             let mut shown: HashSet<&str> = HashSet::new();
             let by_id: HashMap<&str, &SessionSummary> = summaries.iter().map(|summary| (summary.id.as_str(), summary)).collect();
-            for workspace in workspaces.iter().filter(|workspace| project_matches(workspace, words)).take(SEARCH_LIMIT) {
+            let here = targets::active_words(self.store.read(cx), words, cx);
+            for workspace in workspaces.iter().filter(|workspace| project_matches(workspace, &here)).take(SEARCH_LIMIT) {
                 if rows.is_empty() {
                     rows.push(self.render_label(tr(cx, "agent.projects"), cx));
                 }
                 rows.push(self.render_project_row(workspace, cx));
             }
+            self.background_projects(&mut rows, words, cx);
             let matches = sorted(summaries.iter().filter(|summary| {
                 let title = summary.workspace_id.as_deref().and_then(|id| titles.get(id).copied());
-                found_in_project(summary, &untitled, words, title)
+                found_in_project(summary, &untitled, &here, title)
             }));
-            if !matches.is_empty() && !rows.is_empty() {
+            let away = targets::other_results(&self.groups.others,words,&untitled,cx);
+            if (!matches.is_empty() || !away.is_empty()) && !rows.is_empty() {
                 rows.push(self.render_label(tr(cx, "agent.chats"), cx));
             }
             for summary in &matches {
                 shown.insert(summary.id.as_str());
             }
-            for summary in matches.iter().take(SEARCH_LIMIT) {
-                rows.push(self.render_sidebar_row(
-                    summary,
-                    SidebarRowSpec { folder: Some(chat_location(summary, &titles, cx)), snippet: None, depth: 0, workers_progress: None, now_ms },
-                    cx,
-                ));
+            let mut found: Vec<_> = matches.iter().map(|s| (None, *s)).collect();
+            found.extend(away.iter().map(|&(host,chat)| (Some(host),&self.groups.others[host].chats[chat])));
+            found.sort_by(|(_,a),(_,b)| b.pinned.cmp(&a.pinned).then(b.updated_at.total_cmp(&a.updated_at)));
+            for &(host, summary) in found.iter().take(SEARCH_LIMIT) {
+                if let Some(index) = host {
+                    rows.push(self.background_chat(&self.groups.others[index], summary, now_ms, cx));
+                } else {
+                    rows.push(self.render_sidebar_row(
+                        summary,
+                        SidebarRowSpec { folder: Some(self.active_location(summary, &titles, cx)), snippet: None, depth: 0, workers_progress: None, now_ms },
+                        cx,
+                    ));
+                }
             }
-            if matches.len() > SEARCH_LIMIT {
-                rows.push(self.render_label(trf(cx, "agent.moreResults", &[("count", &(matches.len() - SEARCH_LIMIT))]), cx));
+            if found.len() > SEARCH_LIMIT {
+                rows.push(self.render_label(trf(cx, "agent.moreResults", &[("count", &(found.len() - SEARCH_LIMIT))]), cx));
             }
             let hits: Vec<(&SessionSummary, &str)> = self
                 .content_hits
@@ -887,7 +940,7 @@ impl HistoryPanel {
                 for (summary, snippet) in hits {
                     rows.push(self.render_sidebar_row(
                         summary,
-                        SidebarRowSpec { folder: Some(chat_location(summary, &titles, cx)), snippet: Some(snippet.to_owned()), depth: 0, workers_progress: None, now_ms },
+                        SidebarRowSpec { folder: Some(self.active_location(summary, &titles, cx)), snippet: Some(snippet.to_owned()), depth: 0, workers_progress: None, now_ms },
                         cx,
                     ));
                 }
@@ -899,11 +952,16 @@ impl HistoryPanel {
             rows.push(self.render_label(tr(cx, "agent.pendingApprovals"), cx));
             rows.extend(self.render_limited("pending", &tree.pending, &titles, now_ms, window, cx));
         }
-        if !workspaces.is_empty() {
+        if !tree.running.rows.is_empty() {
+            rows.push(self.render_label(tr(cx, "agent.runningChats"), cx));
+            rows.extend(self.render_limited("running", &tree.running, &titles, now_ms, window, cx));
+        }
+        if !workspaces.is_empty() || tree.others.iter().any(|host| !host.projects.is_empty()) {
             rows.push(self.render_projects_header(cx));
             for workspace in short_projects(workspaces, self.store.read(cx).draft.workspace.as_deref(), self.all_projects) {
                 rows.push(self.render_project_row(workspace, cx));
             }
+            self.background_projects(&mut rows, words, cx);
         }
         for (key, label, group) in [("pinned", "agent.pinned", &tree.pinned), ("recent", "agent.recentChats", &tree.recent)] {
             if group.rows.is_empty() {
@@ -923,7 +981,7 @@ impl HistoryPanel {
         rows
     }
 
-    fn render_label(&self, text: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    fn render_label(&self, text: SharedString, cx: &App) -> AnyElement {
         div().w_full().flex_shrink_0().px_2().pt_3().pb_1().text_xs().text_color(cx.theme().muted_foreground).child(text).into_any_element()
     }
 
@@ -938,8 +996,15 @@ impl HistoryPanel {
         let shown = chats.len().min(GROUP_LIMIT + extra);
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, workers) in &chats[..shown] {
-            let summary = &summaries[*index];
-            let folder = Some(chat_location(summary, titles, cx));
+            let summary = match *index {
+                ChatIndex::Here(index) => &summaries[index],
+                ChatIndex::Other(host, chat) => {
+                    let host = &self.groups.others[host];
+                    rows.push(self.background_chat(host, &host.chats[chat], now_ms, cx));
+                    continue;
+                }
+            };
+            let folder = Some(self.active_location(summary, titles, cx));
             if workers.is_empty() {
                 rows.push(self.render_sidebar_row(summary, SidebarRowSpec { folder, snippet: None, depth: 0, workers_progress: None, now_ms }, cx));
             } else {
@@ -1067,12 +1132,16 @@ fn show_project_list(workspace_id: &str, chosen: Vec<String>, window: &mut Windo
 }
 
 fn project_menu(menu: PopupMenu, workspace: IdeWorkspace, chats: Vec<String>, cx: &App) -> PopupMenu {
+    let generation = Store::global(cx).read(cx).host_generation;
     let scope = workspace.workspace_id.clone();
     let select = PopupMenuItem::new(tr(cx, "agent.selectProjectChats")).disabled(chats.is_empty()).on_click(move |_, window, cx| {
+        if Store::global(cx).read(cx).host_generation != generation { return; }
         show_project_list(&scope, chats.clone(), window, cx);
     });
     let (new_in, rename, pin, attach, remove) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
-    menu.item(PopupMenuItem::new(tr(cx, "agent.newChatInProject")).on_click(move |_, window, cx| navigation::new_in(new_in.clone(), window, cx)))
+    menu.item(PopupMenuItem::new(tr(cx, "agent.newChatInProject")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation == generation { navigation::new_in(new_in.clone(), window, cx); }
+        }))
         .item(PopupMenuItem::new(tr(cx, "agent.renameProject")).on_click(move |_, window, cx| {
             let id = rename.workspace_id.clone();
             prompt_text(
@@ -1080,6 +1149,7 @@ fn project_menu(menu: PopupMenu, workspace: IdeWorkspace, chats: Vec<String>, cx
                 rename.title.clone(),
                 tr(cx, "chat.save"),
                 move |title, window, cx| {
+                    if Store::global(cx).read(cx).host_generation != generation { return; }
                     let request = json!({ "op": "workspaces.rename", "workspaceId": id, "title": title });
                     Ide::global(cx).update(cx, |ide, cx| ide.change_workspace(request, window, cx));
                 },
@@ -1088,10 +1158,12 @@ fn project_menu(menu: PopupMenu, workspace: IdeWorkspace, chats: Vec<String>, cx
             );
         }))
         .item(PopupMenuItem::new(tr(cx, if workspace.pinned { "agent.unpinProject" } else { "agent.pinProject" })).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             let request = json!({ "op": "workspaces.pin", "workspaceId": pin.workspace_id, "pinned": !pin.pinned });
             Ide::global(cx).update(cx, |ide, cx| ide.change_workspace(request, window, cx));
         }))
         .item(PopupMenuItem::new(tr(cx, "agent.addFolder")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             // A folder is added to the project shown.
             let workspace = attach.clone();
             navigation::open_project(workspace, window, cx);
@@ -1100,9 +1172,11 @@ fn project_menu(menu: PopupMenu, workspace: IdeWorkspace, chats: Vec<String>, cx
         .item(select)
         .separator()
         .item(PopupMenuItem::new(tr(cx, "agent.archiveProject")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             crate::ui::manage::archive_project(&workspace, window, cx);
         }))
         .item(PopupMenuItem::new(tr(cx, "agent.deleteRecords")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             crate::ui::manage::confirm_delete_projects(vec![remove.clone()], |_| {}, window, cx);
         }))
 }
@@ -1158,15 +1232,23 @@ fn nest_workers<'a>(chats: &[&'a SessionSummary]) -> Vec<(&'a SessionSummary, Ve
 
 struct SidebarTree<'a> {
     pending: Vec<&'a SessionSummary>,
+    running: Vec<&'a SessionSummary>,
     pinned: Vec<&'a SessionSummary>,
     projects: Vec<IdeWorkspace>,
     recent: Vec<&'a SessionSummary>,
 }
 
+/// Indices refer only to the corresponding immutable snapshots in SidebarCache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChatIndex {
+    Here(usize),
+    Other(usize, usize),
+}
+
 #[derive(Default)]
 struct ChatGroup {
     total: usize,
-    rows: Vec<(usize, Vec<usize>)>,
+    rows: Vec<(ChatIndex, Vec<usize>)>,
 }
 
 /// Reuse the project and worker order for hover, animations and scrolling. A weak identity
@@ -1175,7 +1257,9 @@ struct ChatGroup {
 struct SidebarCache {
     source: std::rc::Weak<Vec<SessionSummary>>,
     workspaces: Vec<IdeWorkspace>,
+    others: Vec<Rc<TargetOverview>>,
     pending: ChatGroup,
+    running: ChatGroup,
     pinned: ChatGroup,
     projects: Vec<IdeWorkspace>,
     recent: ChatGroup,
@@ -1183,12 +1267,13 @@ struct SidebarCache {
 }
 
 impl SidebarCache {
-    fn update(&mut self, summaries: &Rc<Vec<SessionSummary>>, workspaces: &[IdeWorkspace]) {
-        if self.source.as_ptr() == Rc::as_ptr(summaries) && self.workspaces == workspaces {
+    fn update(&mut self, summaries: &Rc<Vec<SessionSummary>>, workspaces: &[IdeWorkspace], others: Vec<Rc<TargetOverview>>) {
+        if self.source.as_ptr() == Rc::as_ptr(summaries) && self.workspaces == workspaces && targets::same_targets(&self.others, &others) {
             return;
         }
         self.source = Rc::downgrade(summaries);
         self.workspaces = workspaces.to_vec();
+        self.others = others;
         let visible = newest_first(summaries.iter().filter(|s| !s.archived));
         self.archived = summaries.len() - visible.len();
         let tree = sidebar_tree(&visible, workspaces);
@@ -1196,12 +1281,14 @@ impl SidebarCache {
         let index = |s: &SessionSummary| indices[s.id.as_str()];
         let group = |chats: &[&SessionSummary]| ChatGroup {
             total: chats.len(),
-            rows: nest_workers(chats).into_iter().map(|(lead, workers)| (index(lead), workers.into_iter().map(index).collect())).collect(),
+            rows: nest_workers(chats).into_iter().map(|(lead, workers)| (ChatIndex::Here(index(lead)), workers.into_iter().map(index).collect())).collect(),
         };
         self.pending = group(&tree.pending);
+        self.running = group(&tree.running);
         self.pinned = group(&tree.pinned);
         self.recent = group(&tree.recent);
         self.projects = tree.projects;
+        self.merge_background(summaries);
     }
 }
 
@@ -1209,26 +1296,31 @@ impl SidebarCache {
 /// approval detaches its row from the swarm until that decision is made.
 fn sidebar_tree<'a>(chats: &[&'a SessionSummary], workspaces: &[IdeWorkspace]) -> SidebarTree<'a> {
     let mut projects = workspaces.to_vec();
-    let (mut pending, mut pinned, mut recent) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut pending, mut running, mut pinned, mut recent) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut latest: HashMap<&str, f64> = HashMap::new();
+    let leads: HashMap<_,_> = chats.iter().filter(|s| s.swarm.as_ref().is_some_and(|link| link.coordinator == s.id))
+        .map(|chat| (chat.id.as_str(), targets::group_for(chat,true))).collect();
     for &chat in chats {
         if let Some(id) = chat.workspace_id.as_deref() {
             let newest = latest.entry(id).or_insert(chat.updated_at);
             *newest = newest.max(chat.updated_at);
         }
-        if chat.awaiting_approval == Some(true) {
-            pending.push(chat);
-        } else if chat.pinned {
-            pinned.push(chat);
-        } else {
-            recent.push(chat);
+        let own = targets::group_for(chat, true);
+        let section = if own == targets::Section::Approvals { own } else {
+            chat.swarm.as_ref().and_then(|link| leads.get(link.coordinator.as_str())).copied().unwrap_or(own)
+        };
+        match section {
+            targets::Section::Approvals => pending.push(chat),
+            targets::Section::Running => running.push(chat),
+            targets::Section::Pins => pinned.push(chat),
+            targets::Section::Recent => recent.push(chat),
         }
     }
     projects.sort_by(|a, b| {
         let newest = |project: &IdeWorkspace| latest.get(project.workspace_id.as_str()).copied().unwrap_or(0.0);
         b.pinned.cmp(&a.pinned).then(newest(b).total_cmp(&newest(a)))
     });
-    SidebarTree { pending, pinned, projects, recent }
+    SidebarTree { pending, running, pinned, projects, recent }
 }
 
 fn short_projects<'a>(projects: &'a [IdeWorkspace], current: Option<&str>, all: bool) -> Vec<&'a IdeWorkspace> {
@@ -1261,6 +1353,7 @@ pub(crate) fn title_of(summary: &SessionSummary, cx: &App) -> SharedString {
 /// What a chat's menu acts on.
 #[derive(Clone)]
 pub struct ChatActions {
+    generation: u64,
     id: String,
     title: SharedString,
     pinned: bool,
@@ -1269,17 +1362,23 @@ pub struct ChatActions {
 }
 
 impl ChatActions {
-    pub fn of(summary: &SessionSummary, title: SharedString) -> Self {
-        Self { id: summary.id.clone(), title, pinned: summary.pinned, archived: summary.archived, worktree: summary.worktree.is_some() }
+    pub fn of(summary: &SessionSummary, title: SharedString, generation: u64) -> Self {
+        Self { generation, id: summary.id.clone(), title, pinned: summary.pinned, archived: summary.archived, worktree: summary.worktree.is_some() }
     }
 
     /// Rename, pin or unpin, archive or restore, and delete the chat; a chat in its own worktree can also make a branch
     /// of it or move its work into the project.
     pub fn menu(&self, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let generation = self.generation;
+        if Store::global(cx).read(cx).host_generation != generation { return menu; }
         let menu = if self.worktree {
             let (branch, handed) = (self.id.clone(), self.id.clone());
-            menu.item(PopupMenuItem::new(tr(cx, "agent.worktreeBranch")).on_click(move |_, window, cx| create_branch(branch.clone(), window, cx)))
-                .item(PopupMenuItem::new(tr(cx, "agent.handOff")).on_click(move |_, window, cx| hand_off(handed.clone(), window, cx)))
+            menu.item(PopupMenuItem::new(tr(cx, "agent.worktreeBranch")).on_click(move |_, window, cx| {
+                if Store::global(cx).read(cx).host_generation == generation { create_branch(branch.clone(), window, cx); }
+            }))
+                .item(PopupMenuItem::new(tr(cx, "agent.handOff")).on_click(move |_, window, cx| {
+                    if Store::global(cx).read(cx).host_generation == generation { hand_off(handed.clone(), window, cx); }
+                }))
                 .separator()
         } else {
             menu
@@ -1289,16 +1388,20 @@ impl ChatActions {
         let delete = (self.id.clone(), self.title.clone());
         let (pin, archive) = (self.id.clone(), self.id.clone());
         menu.item(PopupMenuItem::new(tr(cx, "chat.rename")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             open_rename(rename.0.clone(), rename.1.clone(), window, cx);
         }))
         .item(PopupMenuItem::new(tr(cx, if pinned { "chat.unpin" } else { "chat.pin" })).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             run("sessions.pin", json!({ "sessionId": pin, "pinned": !pinned }), window.window_handle(), cx);
         }))
         .item(PopupMenuItem::new(tr(cx, if archived { "chat.unarchive" } else { "chat.archive" })).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             run("sessions.archive", json!({ "sessionId": archive, "archived": !archived }), window.window_handle(), cx);
         }))
         .separator()
         .item(PopupMenuItem::new(tr(cx, "chat.delete")).on_click(move |_, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             confirm_delete(delete.0.clone(), delete.1.clone(), window, cx);
         }))
     }
@@ -1403,11 +1506,14 @@ fn found_in_project(chat: &SessionSummary, untitled: &str, words: &[String], pro
 
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.owner != self.store.read(cx).target_id() && self.project_scope.is_some() {
+            return div().into_any_element();
+        }
         let query = self.search.read(cx).value().trim().to_lowercase();
         let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
         let summaries = self.store.read(cx).history();
         let archived_count = self.store.read(cx).archived_projects.len() + if self.sidebar {
-            self.groups.update(&summaries, &Ide::global(cx).read(cx).workspaces);
+            self.groups.update(&summaries, &Ide::global(cx).read(cx).workspaces, self.store.read(cx).other_targets());
             self.groups.archived
         } else {
             summaries.iter().filter(|summary| summary.archived).count()
@@ -1479,6 +1585,7 @@ impl Render for HistoryPanel {
             .when_some(footer, |this, footer| {
                 this.child(div().flex_shrink_0().p_1().when(self.sidebar, |this| this.px_2()).border_t_1().border_color(sidebar_border).child(footer))
             })
+            .into_any_element()
     }
 }
 
@@ -1519,31 +1626,42 @@ impl HistoryPanel {
         let workspace = Ide::global(cx).read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
         let untitled = tr(cx, "chat.newChat");
         let side = &self.side;
-        if Rc::ptr_eq(&side.summaries, summaries) && side.query == query && side.workspace == workspace && side.untitled == untitled {
+        let others = if self.project_scope.is_none() { self.store.read(cx).other_targets() } else { Vec::new() };
+        if Rc::ptr_eq(&side.summaries, summaries) && side.query == query && side.workspace == workspace && side.untitled == untitled
+            && targets::same_targets(&side.others, &others) {
             return;
         }
-        let rows = match self.project_scope.as_deref() {
+        let mut rows = match self.project_scope.as_deref() {
             Some(scope) => project_rows(summaries, words, scope, &untitled),
-            None => side_rows(summaries, words, workspace.as_deref(), &untitled),
+            None => {
+                let here = targets::active_words(self.store.read(cx), words, cx);
+                side_rows(summaries, &here, workspace.as_deref(), &untitled)
+            }
         };
+        let outside = targets::other_results(&others, words, &untitled,cx);
+        if !outside.is_empty() {
+            rows.push(SideRow::Label("agent.environments"));
+            rows.extend(outside.into_iter().map(|(host,chat)| SideRow::Other { host, chat }));
+        }
         *self.row_order.borrow_mut() = rows
             .iter()
             .filter_map(|row| match row {
                 SideRow::Chat(index) => Some(summaries[*index].id.clone()),
-                SideRow::Label(_) => None,
+                SideRow::Label(_) | SideRow::Other { .. } => None,
             })
             .collect();
         // Another search starts at its first result.
         if side.query != query {
             self.side_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        self.side = SideList { summaries: summaries.clone(), query, workspace, untitled, rows: Rc::new(rows) };
+        self.side = SideList { summaries: summaries.clone(), query, workspace, untitled, rows: Rc::new(rows), others };
     }
 
     /// The IDE tab's list: search results, or the chats grouped as pinned, this project, other projects and none. Only
     /// the lines in view become elements, so the list costs the same with thirty chats as with thousands.
     fn render_side_list(&self, searching: bool, cx: &mut Context<Self>) -> AnyElement {
         let (rows, summaries, workspace) = (self.side.rows.clone(), self.side.summaries.clone(), self.side.workspace.clone());
+        let others = self.side.others.clone();
         let muted_foreground = cx.theme().muted_foreground;
         let draw = cx.processor(move |this: &mut Self, range: Range<usize>, _: &mut Window, cx| {
             let mut lines: Vec<AnyElement> = Vec::with_capacity(range.len());
@@ -1555,6 +1673,10 @@ impl HistoryPanel {
                         Some(summary) => line.child(this.render_row(summary, folder_of(summary, workspace.as_deref()), searching, cx)).into_any_element(),
                         None => line.into_any_element(),
                     },
+                    SideRow::Other { host, chat } => {
+                        let background = &others[host];
+                        line.child(this.background_chat(background, &background.chats[chat], now_millis(), cx)).into_any_element()
+                    }
                 });
             }
             lines
@@ -1597,11 +1719,13 @@ fn side_rows(summaries: &[SessionSummary], words: &[String], workspace_id: Optio
 
 /// Ask for a branch name and turn the chat's worktree into that branch.
 pub fn create_branch(id: String, window: &mut Window, cx: &mut App) {
+    let generation = Store::global(cx).read(cx).host_generation;
     prompt_text(
         tr(cx, "agent.branchName"),
         "rainy/".to_owned(),
         tr(cx, "agent.createBranch"),
         move |name, window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
             let request = Store::global(cx).read(cx).call("sessions.branch", json!({ "sessionId": id, "name": name }));
             window
                 .spawn(cx, async move |cx| {
@@ -1638,13 +1762,16 @@ pub fn hand_off(id: String, window: &mut Window, cx: &mut App) {
 
 /// Ask for a new title and rename the chat.
 pub fn open_rename(id: String, title: SharedString, window: &mut Window, cx: &mut App) {
+    let generation = Store::global(cx).read(cx).host_generation;
     prompt_text(tr(cx, "chat.rename"), title.to_string(), tr(cx, "chat.save"), move |title, window, cx| {
+        if Store::global(cx).read(cx).host_generation != generation { return; }
         run("sessions.rename", json!({ "sessionId": id, "title": title }), window.window_handle(), cx);
     }, window, cx);
 }
 
 /// Confirm, then delete the chat.
 pub fn confirm_delete(id: String, title: SharedString, window: &mut Window, cx: &mut App) {
+    let generation = Store::global(cx).read(cx).host_generation;
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let id = id.clone();
         alert
@@ -1654,6 +1781,7 @@ pub fn confirm_delete(id: String, title: SharedString, window: &mut Window, cx: 
             .cancel_text(tr(cx, "chat.cancel"))
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
+                if Store::global(cx).read(cx).host_generation != generation { return true; }
                 run("sessions.delete", json!({ "sessionId": id }), window.window_handle(), cx);
                 true
             })
@@ -1846,14 +1974,14 @@ mod tests {
         let mut summaries = Rc::new(vec![chat("a", Some("w"), "/a", 9., false)]);
         let mut cache = SidebarCache::default();
         let workspace = project("w", false);
-        cache.update(&summaries, std::slice::from_ref(&workspace));
-        assert_eq!(cache.recent.rows, [(0, vec![])]);
+        cache.update(&summaries, std::slice::from_ref(&workspace),vec![]);
+        assert_eq!(cache.recent.rows, [(ChatIndex::Here(0), vec![])]);
         assert_eq!(Rc::strong_count(&summaries), 1);
         Rc::make_mut(&mut summaries)[0].archived = true;
-        cache.update(&summaries, &[workspace]);
+        cache.update(&summaries, &[workspace],vec![]);
         assert_eq!(cache.archived, 1);
         assert!(cache.recent.rows.is_empty());
-        cache.update(&summaries, &[]);
+        cache.update(&summaries, &[],vec![]);
         assert!(cache.projects.is_empty());
     }
 

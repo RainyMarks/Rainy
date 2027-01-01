@@ -6,7 +6,7 @@
 mod banners;
 mod collaboration;
 mod composer_view;
-mod drafts;
+pub(crate) mod drafts;
 mod empty_state;
 mod model_card;
 mod search;
@@ -357,6 +357,7 @@ pub struct ChatPane {
 
 impl ChatPane {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.set_global(drafts::ComposerHandle(cx.weak_entity()));
         let list = ListState::new(0, ListAlignment::Top, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         // The jump-to-latest button shows while the reader is scrolled up; only notify when that flag flips.
@@ -401,6 +402,7 @@ impl ChatPane {
                 InputEvent::Change => {
                     this.update_trigger(window, cx);
                     this.notify_pet_typed(window, cx);
+                    if !this.suppress_typing_notify { drafts::changed(cx); }
                 }
                 _ => {}
             }),
@@ -567,7 +569,9 @@ impl ChatPane {
             format!("{}\n\n{trimmed}\n\n", current.trim_end())
         };
         self.composer.update(cx, |state, cx| {
+            let line = next.bytes().filter(|b| *b == b'\n').count() as u32;
             state.set_value(next, window, cx);
+            state.set_cursor_position(gpui_kit::component::input::Position { line, character: 0 }, window, cx);
             state.focus(window, cx);
         });
         self.composer_has_text = true;

@@ -104,7 +104,8 @@ for raw in sys.stdin:
         pass
     elif method == "model/list":
         if params.get("cursor") == "second":
-            send({"id": req_id, "result": {"data": [{"id": "gpt-5.3-codex"}, {"id": "hidden", "hidden": True}, {"id": "new-model"}], "nextCursor": None}})
+            send({"id": req_id, "result": {"data": [{"id": "gpt-5.3-codex"}, {"id": "hidden", "hidden": True},
+                {"id": "new-model", "defaultReasoningEffort": "high", "supportedReasoningEfforts": [{"reasoningEffort": "none"}, {"reasoningEffort": "high"}]}], "nextCursor": None}})
             continue
         send({"id": req_id, "result": {
             "nextCursor": "second",
@@ -333,7 +334,11 @@ for raw in sys.stdin:
     elif method == "session/set_mode":
         send({"id": req_id, "result": {}})
     elif method == "session/set_model":
-        send({"id": req_id, "result": {}})
+        result = {}
+        if params["modelId"] == "gemini-3-flash":
+            result = {"configOptions": [{"id": "flash_level", "category": "thought_level", "currentValue": "low",
+                "options": [{"value": "none", "name": "Disabled"}, {"value": "low", "name": "Low"}]}]}
+        send({"id": req_id, "result": result})
     elif method == "session/set_config_option":
         send({"id": req_id, "result": {}})
     elif method == "session/prompt":
@@ -738,6 +743,9 @@ async fn codex_app_server_probe_stream_approval_resume_and_abort() {
     assert!(changes_arr.iter().any(|c| c["display"] == "created_by_codex.txt" && c["undoable"] == false), "changes={changes}");
 
     // 4. Turn 2: thread/resume + file change approval denied.
+    rpc.call("chat.setModel", json!({
+        "sessionId": session_id, "provider": "external:codex", "model": "new-model", "thinking": "off"
+    })).await.expect("disable reasoning on an advertised model");
     rpc.call("chat.send", json!({ "sessionId": session_id, "text": "deny_file please" })).await.expect("chat.send turn 2");
     let mut denied_file = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -765,6 +773,9 @@ async fn codex_app_server_probe_stream_approval_resume_and_abort() {
     assert!(snap2["entries"].to_string().contains("Decision=decline"));
 
     // 5. Turn 3: chat.abort triggers turn/interrupt and returns to idle cleanly.
+    rpc.call("chat.setModel", json!({
+        "sessionId": session_id, "provider": "external:codex", "model": "gpt-5.3-codex", "thinking": "off"
+    })).await.expect("old selection with an unavailable effort");
     rpc.call("chat.send", json!({ "sessionId": session_id, "text": "slow_turn" })).await.expect("chat.send slow");
     let mut aborted = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -785,6 +796,13 @@ async fn codex_app_server_probe_stream_approval_resume_and_abort() {
     assert!(log.contains("\"thread/start\""), "log={log}");
     assert!(log.contains("\"thread/resume\""), "log={log}");
     assert!(log.contains("\"turn/interrupt\""), "log={log}");
+    let turns: Vec<_> = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["method"] == "turn/start").collect();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0]["params"]["effort"], "medium");
+    assert_eq!(turns[1]["params"]["model"], "new-model");
+    assert_eq!(turns[1]["params"]["effort"], "none");
+    assert!(turns[2]["params"].get("effort").is_none());
 }
 
 /// Codex sub-agents: a card in the chat, the team (`external.team`, `external.teamMember`), and an approval the
@@ -1156,6 +1174,9 @@ async fn acp_antigravity_probe_stream_permission_resume_and_abort() {
     assert!(snap2["entries"].to_string().contains("Outcome=opt-reject"));
 
     // 5. Turn 3: abort triggers `session/cancel`.
+    rpc.call("chat.setModel", json!({
+        "sessionId": session_id, "provider": "external:antigravity", "model": "gemini-3-flash", "thinking": "off"
+    })).await.expect("disable reasoning using the selected model's ACP option");
     rpc.call("chat.send", json!({ "sessionId": session_id, "text": "slow_turn" })).await.expect("send agy slow");
     let mut aborted = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -1175,6 +1196,14 @@ async fn acp_antigravity_probe_stream_permission_resume_and_abort() {
     assert!(log.contains("\"session/set_model\""), "log={log}");
     assert!(log.contains("\"gemini-3-flash\""), "log={log}");
     assert!(log.contains("\"session/cancel\""), "log={log}");
+    let options: Vec<_> = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["method"] == "session/set_config_option")
+        .map(|event| (event["params"]["configId"].clone(), event["params"]["value"].clone())).collect();
+    assert_eq!(options, [
+        (json!("reasoning_effort"), json!("high")),
+        (json!("flash_level"), json!("low")),
+        (json!("flash_level"), json!("none")),
+    ]);
 }
 
 #[tokio::test]

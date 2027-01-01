@@ -79,6 +79,20 @@ pub const SVG_VIEWS: [(&str, Option<&str>); 3] = [("viewers.viewPreview", None),
 
 use rainy_carrier::text::percent_encode as encode;
 
+/// The file handle in a standalone tab key takes the place of a workspace, never of a mounted root.
+/// A handle that expired on reconnect cannot fall back to the project open behind the viewer.
+pub(super) fn location<'a>(
+    key: &'a str,
+    workspace: Option<&'a str>,
+    single: Option<&'a rainy_protocol::SingleFileHandle>,
+) -> Option<(&'a str, &'a str)> {
+    match single {
+        Some(file) => Some((&file.workspace_id, &file.path)),
+        None if split_key(key).0.is_some_and(|id| id.starts_with("file:")) => None,
+        None => Some((workspace?, key)),
+    }
+}
+
 /// The address a pane opens: the Host's launch address, which sets the session cookie and lands on the viewer page.
 /// `back` tells a hex page that the tab has another view to return to.
 #[allow(clippy::too_many_arguments)]
@@ -131,6 +145,7 @@ pub fn shortcut_action(shortcut: Shortcut, kind: &str) -> Option<Box<dyn Action>
         (true, false, Some('E'), _) => Box::new(ShowExplorer),
         (true, false, Some('G'), _) => Box::new(ShowSourceControl),
         (false, false, Some('O'), _) | (false, true, Some('O'), _) => Box::new(OpenFolder),
+        (true, false, Some('O'), _) => Box::new(OpenFile),
         (false, true, Some('N'), _) => Box::new(NewChat),
         (true, false, Some('A'), _) => Box::new(crate::ui::agent::ToggleMode),
         (false, false, None, VK_OEM_3) => Box::new(ToggleTerminal),
@@ -156,6 +171,11 @@ pub fn open_page_link(url: &str, window: &mut Window, cx: &mut App) {
     } else {
         crate::ui::open_link(url, window, cx);
     }
+}
+
+pub(super) fn is_external_link(url: &str) -> bool {
+    is_mail_link(url) || url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
 /// A `mailto:` link with an address and nothing that could run a command line.
@@ -296,6 +316,35 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn viewer_file_and_folder_shortcuts_are_distinct() {
+        let open = Shortcut { key: u32::from('O'), ctrl: true, shift: false, alt: false };
+        assert_eq!(shortcut_action(open, "pdf").map(|a| a.name()), Some("rainy::OpenFolder"));
+        assert_eq!(shortcut_action(Shortcut { shift: true, ..open }, "markdown-rich").map(|a| a.name()), Some("rainy::OpenFile"));
+    }
+
+    #[test]
+    fn single_file_location_does_not_expose_its_parent_or_the_open_project() {
+        let handle = rainy_protocol::SingleFileHandle {
+            workspace_id: "file:123".into(),
+            path: "notes #1.md".into(),
+            absolute_path: "/private/notes #1.md".into(),
+        };
+        let key = crate::store::ide::root_key(Some(&handle.workspace_id), &handle.path);
+        for workspace in [None, Some("other")] {
+            let (id, path) = location(&key, workspace, Some(&handle)).unwrap();
+            assert_eq!((id, path), ("file:123", "notes #1.md"));
+            let url = viewer_url("http://127.0.0.1:1/launch?t=x", "markdown", path, id, 42, "v1", None, false);
+            assert!(!url.contains("root") && !url.contains("other") && !url.contains("private"));
+            assert!(location(&key, workspace, None).is_none());
+        }
+        let attached = crate::store::ide::root_key(Some("r"), "notes.md");
+        assert_eq!(location(&attached, Some("other"), None), Some(("other", attached.as_str())));
+        assert!(!is_external_link("README.md"));
+        assert!(!is_external_link("file:///notes.md"));
+        assert!(is_external_link("HTTPS://example.org"));
+    }
 
     #[test]
     fn markdown_pages_keep_the_preview_key() {

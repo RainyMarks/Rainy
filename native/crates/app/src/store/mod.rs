@@ -7,6 +7,7 @@ pub mod ide;
 pub mod language;
 pub mod modules;
 pub mod navigation;
+pub mod pool;
 pub mod shell;
 pub mod update;
 
@@ -133,6 +134,7 @@ const MODULES_TIMEOUT: Duration = Duration::from_secs(10);
 /// What still has to stop when Rainy quits, restarts or hands over to an installer, taken out of the store
 /// ([`Store::shutdown`]) so the waiting happens off the interface thread.
 pub struct Shutdown {
+    peers: Vec<pool::Runtime>,
     pub(super) host: Option<Arc<HostProcess>>,
     pub(super) modules: Arc<rainy_carrier::modules::Modules>,
     pub(super) tunnels: Arc<TunnelManager>,
@@ -146,8 +148,9 @@ impl Shutdown {
         let stop = |name: &str, run: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.to_owned()).spawn(run).ok();
         let tunnels = stop("stop-tunnels", Box::new(move || self.tunnels.stop_all()));
         let host = self.host.and_then(|host| stop("stop-host", Box::new(move || host.stop())));
+        let peers = self.peers.into_iter().map(|host| stop("stop-background-host", Box::new(move || host.stop()))).collect::<Vec<_>>();
         let idle = self.modules.wait_idle(MODULES_TIMEOUT);
-        for thread in [tunnels, host].into_iter().flatten() {
+        for thread in [tunnels, host].into_iter().chain(peers).flatten() {
             let _ = thread.join();
         }
         idle
@@ -202,6 +205,7 @@ fn start_askpass(questions_tx: async_channel::Sender<AskpassRequest>) -> Option<
 }
 
 pub struct Store {
+    pool: pool::Pool,
     pub paths: Paths,
     pub phase: Phase,
     pub connection: ConnectionState,
@@ -258,10 +262,12 @@ pub struct Store {
     pub(super) chat_used: HashMap<String, u64>,
     pub(super) chat_tick: u64,
     pub selected: Option<String>,
+    pub navigation: navigation::NavigationHistory,
     pub draft: navigation::DraftRoute,
     pub carry_draft: bool,
     pub draft_team: Option<bool>,
     pub draft_model: Option<ModelSelection>,
+    pub(crate) model_efforts: navigation::EffortHistory,
     pub saved_drafts: Vec<navigation::DraftEntry>,
     /// Counts the changes of `selected`, so work that finishes later (a chat created for a message) can tell whether
     /// the user moved on meanwhile.
@@ -371,6 +377,7 @@ impl Store {
         let tunnel_status = TunnelStatus { target: None, rules: Vec::new(), state: TunnelState::Stopped };
         let store = cx.new(|cx| {
             let mut store = Store {
+                pool: Default::default(),
                 paths,
                 phase: Phase::Starting(starting, None),
                 connection: ConnectionState::Connecting,
@@ -410,10 +417,12 @@ impl Store {
                 chat_used: HashMap::new(),
                 chat_tick: 0,
                 selected: None,
+                navigation: Default::default(),
                 draft: Default::default(),
                 carry_draft: false,
                 draft_team: None,
                 draft_model: None,
+                model_efforts: Default::default(),
                 saved_drafts: Vec::new(),
                 selections: 0,
                 pending_permission: None,
@@ -446,6 +455,7 @@ impl Store {
                 }
             })
             .detach();
+            store.restore_catalog(cx);
             store.start(cx);
             if !initial_is_ssh {
                 let tx = store.askpass_tx.clone();
@@ -527,6 +537,7 @@ impl Store {
         };
         let _ = self.ensure_askpass();
         let tunnels = self.tunnels.clone();
+        let wire = self.wire_id();
         let profile = self.current_ssh_profile();
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             let result = cx
@@ -535,6 +546,7 @@ impl Store {
             match result {
                 Ok(status) => {
                     let _ = this.update(cx, |store, cx| {
+                        if store.wire_id() != wire { return; }
                         store.tunnel_status = status.clone();
                         cx.notify();
                     });
@@ -543,6 +555,7 @@ impl Store {
                 Err(error) => {
                     let msg = format!("{error:#}");
                     let _ = this.update(cx, |store, cx| {
+                        if store.wire_id() != wire { return; }
                         let mut st = store.tunnels.status();
                         st.state = TunnelState::Error(msg.clone());
                         store.tunnel_status = st;

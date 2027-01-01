@@ -33,15 +33,22 @@ fn fail(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(message), cx);
 }
 
+/// A delayed editor action must not apply to a new project that reuses the same relative path.
+fn still_open(key: &str, editor: EntityId, cx: &App) -> bool {
+    Ide::global(cx).read(cx).files.get(key).and_then(|file| file.editor.as_ref()).is_some_and(|e| e.entity_id() == editor)
+}
+
 /// Ask for a line (and optionally `line:column`) and put the cursor there (3.x Ctrl+G).
 pub fn go_to_line(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
     let line = editor.read(cx).cursor_position().line + 1;
+    let owner = editor.entity_id();
     prompt_text(
         tr(cx, "ide.ideGoLine"),
         line.to_string(),
         tr(cx, "native.ok"),
         move |text, window, cx| {
+            if !still_open(&key, owner, cx) { return; }
             let mut parts = text.split([':', ',', ' ']).filter(|part| !part.is_empty()).map(|part| part.trim().parse::<u32>().ok());
             let Some(Some(line)) = parts.next() else { return };
             let column = parts.next().flatten().unwrap_or(1);
@@ -56,6 +63,7 @@ pub fn go_to_line(window: &mut Window, cx: &mut App) {
 /// Format the document with its language server (Shift+Alt+F).
 pub fn format_document(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
+    if Ide::global(cx).read(cx).single_file(&key).is_some() { return; }
     let text = editor.read(cx).text().clone();
     let request = LanguageServers::global(cx).update(cx, |servers, _| {
         servers.document_request(&key, &text, "textDocument/formatting", json!({ "options": { "tabSize": 4, "insertSpaces": true } }))
@@ -94,6 +102,9 @@ pub fn compare_with_saved(window: &mut Window, cx: &mut App) {
 /// Ask the AI about the selected code (3.x `sendSelection`).
 pub fn send_selection(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
+    // A single file can coexist with a completely unrelated chat. The explicit reference action
+    // above the editor starts a separate draft instead of posting to the current project.
+    if Ide::global(cx).read(cx).single_file(&key).is_some() { return; }
     let state = editor.read(cx);
     let range = state.selected_range();
     if range.is_empty() {
@@ -114,11 +125,13 @@ pub fn send_selection(window: &mut Window, cx: &mut App) {
 /// List where the symbol under the cursor is used; a click opens the place.
 pub fn find_references(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
+    if Ide::global(cx).read(cx).single_file(&key).is_some() { return; }
     let (text, offset) = {
         let state = editor.read(cx);
         (state.text().clone(), state.cursor())
     };
     let position = utf16_position(&text, offset);
+    let owner = editor.entity_id();
     let request = LanguageServers::global(cx).update(cx, |servers, _| {
         servers.document_request(&key, &text, "textDocument/references", json!({ "position": position, "context": { "includeDeclaration": true } }))
     });
@@ -128,6 +141,7 @@ pub fn find_references(window: &mut Window, cx: &mut App) {
             let result = request.await;
             let _ = cx.update(|window, cx| match result {
                 Ok(value) => {
+                    if !still_open(&key, owner, cx) { return; }
                     let locations: Vec<Location> = serde_json::from_value(value).unwrap_or_default();
                     show_references(locations, window, cx);
                 }
@@ -147,6 +161,7 @@ struct Reference {
 
 fn show_references(locations: Vec<Location>, window: &mut Window, cx: &mut App) {
     let ide = Ide::global(cx);
+    let Some(workspace) = ide.read(cx).workspace.as_ref().map(|w| w.workspace_id.clone()) else { return };
     let references: Vec<Reference> = {
         let ide = ide.read(cx);
         locations
@@ -179,6 +194,7 @@ fn show_references(locations: Vec<Location>, window: &mut Window, cx: &mut App) 
         let max_height = (f32::from(window.viewport_size().height) - 180.).clamp(220., 420.);
         let rows = references.iter().enumerate().map(|(index, reference)| {
             let (key, line, column) = (reference.key.clone(), reference.line, reference.column);
+            let workspace = workspace.clone();
             h_flex()
                 .id(("reference", index))
                 .px_2()
@@ -192,6 +208,7 @@ fn show_references(locations: Vec<Location>, window: &mut Window, cx: &mut App) 
                 .child(div().flex_1().min_w_0().truncate().font_family(theme.mono_font_family.clone()).child(reference.preview.clone()))
                 .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
+                    if Ide::global(cx).read(cx).workspace.as_ref().is_none_or(|w| w.workspace_id != workspace) { return; }
                     let key = key.clone();
                     Ide::global(cx).update(cx, |ide, cx| ide.reveal(key, line, column, window, cx));
                 })
@@ -212,6 +229,7 @@ fn word_at(text: &str, offset: usize) -> String {
 /// Ask for a new name and rename the symbol under the cursor everywhere the server knows it.
 pub fn rename_symbol(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
+    if Ide::global(cx).read(cx).single_file(&key).is_some() { return; }
     let (text, offset) = {
         let state = editor.read(cx);
         (state.text().clone(), state.cursor())
@@ -221,22 +239,25 @@ pub fn rename_symbol(window: &mut Window, cx: &mut App) {
         return;
     }
     let position = utf16_position(&text, offset);
+    let owner = editor.entity_id();
     prompt_text(
         tr(cx, "ide.ideRenameSymbol"),
         current.clone(),
         tr(cx, "ide.ideRename"),
         move |name, window, cx| {
-            if name == current {
+            if name == current || !still_open(&key, owner, cx) {
                 return;
             }
             let request = LanguageServers::global(cx).update(cx, |servers, _| {
                 servers.document_request(&key, &text, "textDocument/rename", json!({ "position": position, "newName": name }))
             });
             let Some(request) = request else { return };
+            let key = key.clone();
             window
                 .spawn(cx, async move |cx| {
                     let result = request.await;
                     let _ = cx.update(|window, cx| match result {
+                        _ if !still_open(&key, owner, cx) => {}
                         Ok(value) => match serde_json::from_value::<Option<WorkspaceEdit>>(value) {
                             Ok(Some(edit)) => apply_workspace_edit(edit, window, cx),
                             Ok(None) => {}
@@ -308,16 +329,17 @@ fn apply_workspace_edit(edit: WorkspaceEdit, window: &mut Window, cx: &mut App) 
 /// The right-click menu of a code editor (3.x Monaco context menu).
 pub fn context_menu(menu: NativeMenu, _: &mut Window, cx: &mut App) -> NativeMenu {
     let Some((key, editor)) = active_editor(cx) else { return menu };
-    let has_server = LanguageServers::global(cx).read(cx).has_server(&key);
+    let single = Ide::global(cx).read(cx).single_file(&key).is_some();
+    let has_server = !single && LanguageServers::global(cx).read(cx).has_server(&key);
     let selection = !editor.read(cx).selected_range().is_empty();
     menu.menu_with_disabled(tr(cx, "ide.ideGotoDefinition"), !has_server, Box::new(GoToDefinition))
         .menu_with_disabled(tr(cx, "ide.ideFindReferences"), !has_server, Box::new(FindReferences))
         .menu_with_disabled(tr(cx, "ide.ideRenameSymbol"), !has_server, Box::new(RenameSymbol))
         .menu_with_disabled(tr(cx, "ide.ideFormat"), !has_server, Box::new(FormatDocument))
         .separator()
-        .menu(tr(cx, "ide.ideToggleBreakpoint"), Box::new(ToggleBreakpoint))
-        .menu(tr(cx, "app.cmdAiEdit"), Box::new(AiEditSelection))
-        .menu_with_disabled(tr(cx, "ide.ideSendSelection"), !selection, Box::new(SendSelection))
+        .menu_with_disabled(tr(cx, "ide.ideToggleBreakpoint"), single, Box::new(ToggleBreakpoint))
+        .menu_with_disabled(tr(cx, "app.cmdAiEdit"), single, Box::new(AiEditSelection))
+        .menu_with_disabled(tr(cx, "ide.ideSendSelection"), single || !selection, Box::new(SendSelection))
         .separator()
         .menu_with_disabled(tr(cx, "native.cut"), !selection, Box::new(Cut))
         .menu_with_disabled(tr(cx, "native.copy"), !selection, Box::new(Copy))

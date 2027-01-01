@@ -15,7 +15,7 @@ use crate::store::sessions::PendingChatEvent;
 use crate::store::{QUIT_FLUSH_TIMEOUT, Phase, RuntimePrompt, Shutdown, SshAutoReconnect, Store, StoreEvent, hide_windows, ide, update};
 
 impl Store {
-    pub(super) fn wire_carrier_events(&self, cx: &mut Context<Self>) -> (Arc<CarrierEvents>, async_channel::Receiver<Option<i32>>) {
+    pub(super) fn wire_carrier_events(&self, wire: u64, cx: &mut Context<Self>) -> (Arc<CarrierEvents>, async_channel::Receiver<Option<i32>>) {
         let events = CarrierEvents::new(&self.paths);
         // A Host that ends after startup is reported once, unless Rainy is quitting.
         let (exit_tx, exit_rx) = async_channel::bounded::<Option<i32>>(1);
@@ -29,7 +29,7 @@ impl Store {
             while let Ok((command, reply)) = preview_rx.recv().await {
                 let window = cx.update(|cx| cx.windows().first().copied());
                 let answer = match window {
-                    Some(window) => crate::web::preview::handle(command, window, cx).await,
+                    Some(window) => crate::web::preview::handle(wire, command, window, cx).await,
                     None => json!({ "error": "The preview window is unavailable." }),
                 };
                 let _ = reply.send(answer);
@@ -55,9 +55,12 @@ impl Store {
     pub(super) fn spawn_exit_watcher(&self, generation: u64, exit_rx: async_channel::Receiver<Option<i32>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             if let Ok(code) = exit_rx.recv().await {
-                cx.update(|_| crate::web::preview::close());
                 let _ = this.update(cx, |store, cx| {
-                    if !store.stopping && store.host_generation == generation && store.host.is_some() {
+                    if store.stopping { return; }
+                    if store.wire_id() != generation {
+                        store.background_exited(generation, cx);
+                    } else if store.host.is_some() {
+                        crate::web::preview::close_wire(generation);
                         // Nothing answers any more: requests fail at once instead of waiting for a reconnect that
                         // never comes, also after "Later" in the dialog.
                         if let Some(rpc) = &store.rpc {
@@ -71,14 +74,14 @@ impl Store {
         .detach();
     }
 
-    pub(super) fn spawn_rpc_pump(&self, generation: u64, events: async_channel::Receiver<RpcEvent>, cx: &mut Context<Self>) {
+    pub(super) fn spawn_rpc_pump(&mut self, generation: u64, events: async_channel::Receiver<RpcEvent>, cx: &mut Context<Self>) {
+        self.pool.front = generation;
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             while let Ok(event) = events.recv().await {
                 let active = this
                     .update(cx, |store, cx| {
-                        if store.host_generation != generation {
-                            return false;
-                        }
+                        if store.stopping { return false; }
+                        if store.wire_id() != generation { return store.background_event(generation, event, cx); }
                         store.handle(event, cx);
                         true
                     })
@@ -94,8 +97,9 @@ impl Store {
     pub(super) fn start(&mut self, cx: &mut Context<Self>) {
         self.host_generation = self.host_generation.wrapping_add(1);
         let generation = self.host_generation;
+        self.pool.front = generation;
         let paths = self.paths.clone();
-        let (events, exit_rx) = self.wire_carrier_events(cx);
+        let (events, exit_rx) = self.wire_carrier_events(generation,cx);
         let (progress_tx, progress_rx) = async_channel::unbounded::<boot::Step>();
         let askpass = self.askpass.clone();
         let (modules, prompt) = (self.modules.manager.clone(), self.prompt.clone());
@@ -240,35 +244,58 @@ impl Store {
             rpc.close();
         }
         Shutdown {
+            peers: self.pool.drain(),
             host: self.host.take(),
             modules: self.modules.manager.clone(),
             tunnels: self.tunnels.clone(),
         }
     }
 
-    /// Quit as 3.x did: the editor's unsaved text is stored, the Host stops, then Rainy exits. The windows go at once; nothing here blocks the interface thread, and a second request while this runs
-    /// does nothing.
+    /// Keep the window available if a recovery write failed. An explicit discard bypasses
+    /// the automatic updater and follows the normal app-quit shutdown hook.
+    fn keep_window(this: &WeakEntity<Store>, cx: &mut AsyncApp) {
+        use gpui_kit::component::WindowExt as _;
+        use crate::ui::tr;
+        let _ = this.update(cx, |store,cx| {
+            store.quitting = false;
+            cx.notify();
+        });
+        let handle = cx.update(|cx| ide::Ide::global(cx).read(cx).window_handle());
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_,window,cx| {
+                window.activate_window();
+                window.open_alert_dialog(cx, |alert,_,cx| {
+                    alert.title(tr(cx,"ide.ideRecoveryFailed")).description(tr(cx,"ide.ideUnsafeQuit"))
+                        .ok_text(tr(cx,"ide.ideQuitAnyway")).cancel_text(tr(cx,"chat.cancel")).show_cancel(true)
+                        .on_ok(|_,_,cx| { cx.quit(); true })
+                });
+            });
+        }
+    }
+
+    /// Store the editor and drafts first. Nothing blocks the interface thread while we wait.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         if self.quitting {
             return;
         }
         self.quitting = true;
         log::info!("Quitting: saving the editor state and stopping the Host");
+        self.save_catalog(cx);
         crate::placement::save(cx);
-        hide_windows();
         let flush = self.rpc.is_some() && self.host.as_ref().is_some_and(|host| !host.has_exited());
         // A downloaded update installs once everything stopped, so the next start is the new version.
         let update = update::on_quit(&self.updates);
         cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
             // Asked here rather than while the store is being updated: saving reads the store (the interface language).
-            let flush = flush.then(|| cx.update(|cx| ide::Ide::global(cx).update(cx, |ide, cx| ide.flush_now(cx))));
-            if let Some(flush) = flush {
-                match flush.with_timeout(QUIT_FLUSH_TIMEOUT, cx.background_executor()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => log::warn!("The editor state was not saved before quitting: {error}"),
-                    Err(_) => log::warn!("The editor state was not saved before quitting: no answer in time"),
-                }
+            let flush = cx.update(|cx| ide::Ide::global(cx).update(cx, |ide, cx| {
+                if flush { ide.flush_now(cx) } else { ide.flush_resume(cx) }
+            }));
+            if !matches!(flush.with_timeout(QUIT_FLUSH_TIMEOUT, cx.background_executor()).await, Ok(Ok(()))) {
+                log::warn!("Quit paused because workbench recovery could not be saved");
+                Self::keep_window(&this,cx);
+                return;
             }
+            hide_windows();
             if let Ok(shutdown) = this.update(cx, |store, _| store.shutdown()) {
                 let stopped = cx.background_spawn(async move { shutdown.finish() }).await;
                 match &update {
@@ -295,9 +322,15 @@ impl Store {
         }
         self.quitting = true;
         crate::placement::save(cx);
-        hide_windows();
-        let shutdown = self.shutdown();
-        cx.spawn(async move |_, cx: &mut AsyncApp| {
+        cx.spawn(async move |this: WeakEntity<Store>, cx: &mut AsyncApp| {
+            let save = cx.update(|cx| ide::Ide::global(cx).update(cx, |ide, cx| ide.flush_now(cx)));
+            if !matches!(save.with_timeout(QUIT_FLUSH_TIMEOUT, cx.background_executor()).await, Ok(Ok(()))) {
+                log::warn!("Restart paused because workbench recovery could not be saved");
+                Self::keep_window(&this,cx);
+                return;
+            }
+            hide_windows();
+            let Ok(shutdown) = this.update(cx, |store, _| store.shutdown()) else { return };
             cx.background_spawn(async move { shutdown.finish() }).await;
             if let Ok(exe) = std::env::current_exe() {
                 let arguments = rainy_carrier::launch::relaunch_arguments(&std::env::args_os().collect::<Vec<_>>(), std::process::id());
@@ -310,7 +343,7 @@ impl Store {
         .detach();
     }
 
-    fn handle(&mut self, event: RpcEvent, cx: &mut Context<Self>) {
+    pub(super) fn handle(&mut self, event: RpcEvent, cx: &mut Context<Self>) {
         match event {
             RpcEvent::State(state) => {
                 let reopened = state == ConnectionState::Open;
@@ -435,9 +468,11 @@ impl Store {
                     }
                     Err(error) => {
                         store.pending_summary_edits = None;
+                        cx.emit(StoreEvent::SummariesChanged);
                         log::warn!("sessions.list failed: {} {}", error.code, error.message);
                     }
                 }
+                store.finish_landing(cx);
             });
         })
         .detach();

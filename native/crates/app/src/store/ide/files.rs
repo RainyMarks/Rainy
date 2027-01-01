@@ -11,17 +11,67 @@ use serde_json::{Value, json};
 use super::keys::{child_key, file_key, language_of, parent_key, root_key, split_key};
 use super::{Ide, IdeEvent, Listing, OpenFile, ide_error};
 
+fn parse_viewport(value: &Value, text_bytes: usize) -> Option<(usize, Point<Pixels>)> {
+    let byte = usize::try_from(value["utf8"].as_u64()?).ok()?.min(text_bytes);
+    let axis = |name: &str| {
+        let offset = value[name].as_f64()? as f32;
+        offset.is_finite().then(|| px(offset.clamp(-1.0e9, 0.)))
+    };
+    Some((byte, point(axis("x")?, axis("y")?)))
+}
+
+#[::core::prelude::v1::test]
+fn editor_viewport_is_bounded_and_does_not_interpret_other_clients_cursor_data() {
+    let (byte, offset) = parse_viewport(&json!({"utf8":999,"x":12.5,"y":-35.5}), 11).unwrap();
+    assert_eq!(byte, 11);
+    assert_eq!(offset, point(px(0.), px(-35.5)));
+    assert!(parse_viewport(&json!({"line":2,"character":6}), 11).is_none());
+    assert!(parse_viewport(&json!({"utf8":-1,"x":0,"y":0}), 11).is_none());
+    assert!(parse_viewport(&json!({"utf8":3,"x":0,"y":1.0e100}), 11).is_none());
+}
+
 impl Ide {
+    /// An editor that has not been laid out yet may still have a pending scroll. Keep its last stored position.
+    pub(super) fn editor_viewport(&self, key: &str, cx: &App) -> Option<Value> {
+        let editor = self.files.get(key)?.editor.as_ref()?.read(cx);
+        if editor.visible_row_range().is_none() {
+            return self.recovery.get(key)?.get("nativeViewport").cloned();
+        }
+        let scroll = editor.scroll_offset();
+        Some(json!({ "utf8": editor.cursor(), "x": f32::from(scroll.x), "y": f32::from(scroll.y) }))
+    }
+
+    pub(super) fn restore_editor_viewport(&self, key: &str, value: &Value, cx: &mut App) {
+        if self.reveals.contains_key(key) { return; }
+        let Some(editor) = self.files.get(key).and_then(|f| f.editor.as_ref()) else { return };
+        let Some((byte, offset)) = parse_viewport(value, editor.read(cx).text().len()) else { return };
+        editor.update(cx, |state, cx| {
+            // set_selected_range clips to a UTF-8 boundary without stealing focus from the composer.
+            state.set_selected_range(byte..byte, cx);
+            state.set_scroll_offset(offset, cx);
+        });
+    }
+
+    fn stored_viewport(&self, key: &str) -> Option<Value> {
+        if let Some(view) = self.recovery.get(key).and_then(|entry| entry.get("nativeViewport")) {
+            return Some(view.clone());
+        }
+        if self.single_file(key).is_some() { return None; }
+        let tabs = self.state.as_ref()?.data["tabs"].as_array()?;
+        tabs.iter().find(|tab| tab["path"].as_str().is_some_and(|path| self.key_of_stored(path, tab["rootId"].as_str()) == key))
+            .and_then(|tab| tab.get("nativeViewport")).cloned()
+    }
+
     /// List one directory; emits `FilesChanged` and notifies only when the listing actually changed.
     pub fn list(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let mut params = self.location(&key);
         params.insert("op".into(), json!("files.list"));
         let request = self.request::<IdeDirectory>(Value::Object(params), cx);
-        let workspace = self.workspace_id();
+        let generation = self.workspace_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                if this.workspace_id() != workspace {
+                if this.workspace_generation != generation {
                     return;
                 }
                 let listing = match result {
@@ -64,6 +114,7 @@ impl Ide {
             self.tabs.push(key.clone());
         }
         if focus {
+            self.resume.focus_epoch = self.resume.focus_epoch.wrapping_add(1);
             self.active = Some(key.clone());
             cx.emit(IdeEvent::ActiveChanged);
             self.schedule_state_save(cx);
@@ -92,7 +143,10 @@ impl Ide {
                 }
                 this.reads.remove(&key);
                 match result {
-                    Ok(document) => this.accept_document(key, document, window, cx),
+                    Ok(document) => {
+                        let viewport = this.stored_viewport(&key);
+                        this.accept_document(key, document, viewport, window, cx);
+                    }
                     Err(error) => {
                         this.tabs.retain(|tab| *tab != key);
                         if this.active.as_deref() == Some(key.as_str()) {
@@ -107,12 +161,13 @@ impl Ide {
         })
     }
 
-    fn accept_document(&mut self, key: String, mut document: IdeFileDocument, window: &mut Window, cx: &mut Context<Self>) {
-        let recovered = self
-            .recovery
-            .remove(&key)
+    fn accept_document(&mut self, key: String, mut document: IdeFileDocument, viewport: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        // A file can be temporarily read-only or have changed into binary content during a switch.
+        // Keep its recovery text for a later readable version.
+        let recovered = (document.read_only_reason.is_none() && document.content.is_some())
+            .then(|| self.recovery.remove(&key)).flatten()
             .and_then(|buffer| Some((buffer["content"].as_str()?.to_owned(), buffer["baseVersion"].as_str().map(str::to_owned))))
-            .filter(|(content, _)| document.read_only_reason.is_none() && Some(content) != document.content.as_ref());
+            .filter(|(content, _)| Some(content) != document.content.as_ref());
         let mut conflict = None;
         if let Some((_, Some(base))) = &recovered
             && *base != document.version
@@ -160,6 +215,13 @@ impl Ide {
             key.clone(),
             OpenFile { document, editor, saved, dirty, conflict: conflict.is_some(), disk_version: conflict, _subscription: subscription },
         );
+        if let Some(viewport) = viewport && !self.reveals.contains_key(&revealed) {
+            self.restore_editor_viewport(&revealed, &viewport, cx);
+            // A restored background tab might be saved again before it ever lays out.
+            if self.single_file(&revealed).is_some() {
+                self.recovery.entry(revealed.clone()).or_insert_with(|| json!({}))["nativeViewport"] = viewport;
+            }
+        }
         self.apply_reveal(&revealed, window, cx);
         if self.focus_next.as_deref() == Some(revealed.as_str()) {
             self.focus_next = None;
@@ -202,7 +264,11 @@ impl Ide {
 
     /// Save every file with unsaved edits, as before a run (3.x `saveAll`); resolves whether all were saved.
     pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        let dirty: Vec<String> = self.files.iter().filter(|(_, file)| file.dirty).map(|(key, _)| key.clone()).collect();
+        self.save_dirty(true, window, cx)
+    }
+
+    pub fn save_dirty(&mut self, include_singles: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let dirty: Vec<String> = self.files.iter().filter(|(key, file)| file.dirty && (include_singles || !self.singles.contains_key(*key))).map(|(key, _)| key.clone()).collect();
         let saves: Vec<Task<bool>> = dirty.into_iter().map(|key| self.save_task(Some(key), false, window, cx)).collect();
         cx.background_spawn(async move {
             let mut all = true;
@@ -221,6 +287,7 @@ impl Ide {
         if !file.dirty && !overwrite {
             return Task::ready(true);
         }
+        let editor_id = editor.entity_id();
         let text = editor.read(cx).text().to_string();
         let expected = match (&file.disk_version, overwrite) {
             (Some(disk), true) => disk.clone(),
@@ -231,11 +298,13 @@ impl Ide {
         params.insert("content".into(), json!(text));
         params.insert("expectedVersion".into(), json!(expected));
         let call = self.store.read(cx).call("ide", Value::Object(params));
-        let workspace = self.workspace_id();
+        let generation = self.workspace_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             this.update_in(cx, |this, window, cx| {
-                let shown = this.workspace_id() == workspace;
+                let single = this.single_file(&key).is_some();
+                let shown = (single || this.workspace_generation == generation)
+                    && this.files.get(&key).and_then(|f| f.editor.as_ref()).is_some_and(|e| e.entity_id() == editor_id);
                 match result.and_then(|value| serde_json::from_value::<IdeFileDocument>(value).map_err(|e| RpcError { code: "invalid".into(), message: e.to_string(), data: None })) {
                     Ok(document) => {
                         if shown && let Some(file) = this.files.get_mut(&key) {
@@ -245,20 +314,22 @@ impl Ide {
                             file.conflict = false;
                             file.disk_version = None;
                         }
+                        if !shown { return true; }
                         cx.emit(IdeEvent::Saved);
-                        if shown {
+                        this.schedule_state_save(cx);
+                        if !single {
                             let servers = crate::store::language::LanguageServers::global(cx);
                             servers.update(cx, |servers, _| servers.saved(&key));
                         }
                         // Text typed while the save was on its way keeps the tab open instead of closing with it.
-                        if this.closing.remove(&key) && shown && !this.is_dirty(&key) {
+                        if this.closing.remove(&key) && !this.is_dirty(&key) {
                             this.close(&key, cx);
                         }
                         cx.notify();
                         true
                     }
                     Err(error) => {
-                        this.closing.remove(&key);
+                        if shown { this.closing.remove(&key); }
                         if shown
                             && error.code == "version-conflict"
                             && let Some(file) = this.files.get_mut(&key)
@@ -290,9 +361,9 @@ impl Ide {
 
     /// Read an open file again; detaches from LSP cleanly if re-reading fails.
     fn read_again(&mut self, key: &str, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.files.contains_key(key) {
-            return;
-        }
+        let Some(file) = self.files.get(key) else { return };
+        // Explicit reload discards only the text visible when the user made the choice.
+        let before = if discard { file.editor.as_ref().map(|e| e.read(cx).text().to_string()) } else { None };
         self.read_count += 1;
         let read = self.read_count;
         self.reads.insert(key.to_owned(), read);
@@ -308,7 +379,8 @@ impl Ide {
                 }
                 this.reads.remove(&key);
                 let Some(file) = this.files.get_mut(&key) else { return };
-                if !discard {
+                let changed = before.as_ref().is_some_and(|text| file.editor.as_ref().is_some_and(|e| e.read(cx).text() != text.as_str()));
+                if !discard || changed {
                     if file.dirty {
                         if let Ok(document) = &result
                             && document.version != file.document.version
@@ -323,17 +395,28 @@ impl Ide {
                         return;
                     }
                 }
+                if file.dirty && let Err(error) = &result {
+                    this.error = Some(ide_error(this.locale(cx), error));
+                    cx.notify();
+                    return;
+                }
+                let viewport = this.editor_viewport(&key, cx).or_else(|| this.stored_viewport(&key));
                 this.files.remove(&key);
                 match result {
-                    Ok(document) => this.accept_document(key, document, window, cx),
+                    Ok(document) => {
+                        this.accept_document(key, document, viewport, window, cx);
+                        this.schedule_state_save(cx);
+                    }
                     Err(error) => {
+                        if let Some(handle) = this.single_file(&key)
+                            && this.recovery.get(&key).is_some_and(|b| b["content"].is_string()) {
+                            this.resume.unavailable.push(super::resume::SavedFile {
+                                path: handle.absolute_path.clone(), view: this.views.get(&key).cloned(), buffer: this.recovery.get(&key).cloned(),
+                            });
+                        }
                         let servers = crate::store::language::LanguageServers::global(cx);
                         servers.update(cx, |servers, cx| servers.detach(&key, cx));
-                        this.tabs.retain(|tab| *tab != key);
-                        if this.active.as_deref() == Some(key.as_str()) {
-                            this.active = this.tabs.last().cloned();
-                            cx.emit(IdeEvent::ActiveChanged);
-                        }
+                        this.close(&key,cx);
                         this.error = Some(ide_error(this.locale(cx), &error));
                         cx.notify();
                     }
@@ -369,6 +452,11 @@ impl Ide {
 
     /// Close a tab; unsaved edits are the caller's to confirm first.
     pub fn close(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(file) = self.singles.remove(key) {
+            self.release_handle(file.workspace_id, cx);
+            cx.emit(IdeEvent::FilesChanged);
+        }
+        self.recovery.remove(key);
         let index = self.tabs.iter().position(|tab| tab == key);
         self.tabs.retain(|tab| tab != key);
         if self.files.remove(key).is_some() {
@@ -426,11 +514,11 @@ impl Ide {
         }
         let call = self.store.read(cx).call("ide", Value::Object(params));
         let parent = parent_key(key);
-        let workspace = self.workspace_id();
+        let generation = self.workspace_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let shown = this.workspace_id() == workspace;
+                let shown = this.workspace_generation == generation;
                 match result {
                     Ok(value) if shown => then(this, value, window, cx),
                     Ok(_) => {}
@@ -600,15 +688,21 @@ impl Ide {
         for (root, paths) in by_root {
             let mut params = json!({ "op": "files.changes", "workspaceId": workspace, "paths": paths });
             if let Some(root) = &root {
-                params["rootId"] = json!(root);
+                if root.starts_with("file:") {
+                    params["workspaceId"] = json!(root);
+                } else {
+                    params["rootId"] = json!(root);
+                }
             }
             let request = self.request::<Vec<IdeFileChange>>(params, cx);
             let window = self.window;
             let workspace = workspace.clone();
+            let generation = self.workspace_generation;
             cx.spawn(async move |this: WeakEntity<Ide>, cx: &mut AsyncApp| {
                 let Ok(changes) = request.await else { return };
                 let changed = this.update(cx, |this, cx| {
-                    if this.workspace_id() != workspace {
+                    if (this.workspace_id() != workspace || generation != this.workspace_generation)
+                        && !root.as_deref().is_some_and(|r| r.starts_with("file:")) {
                         return Vec::new();
                     }
                     let mut conflicted = false;

@@ -21,6 +21,8 @@ pub fn unified_patch(path: &str, base: &str, current: &str) -> String {
 impl Ide {
     /// Show a file against its Git base in its tab.
     pub fn open_diff(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_file(&key).is_some() { return; }
+        self.resume.focus_epoch = self.resume.focus_epoch.wrapping_add(1);
         if !self.tabs.contains(&key) {
             self.tabs.push(key.clone());
         }
@@ -45,11 +47,11 @@ impl Ide {
         params.insert("op".into(), json!("files.diff"));
         let request = self.request::<IdeFileDiff>(Value::Object(params), cx);
         self.diffs.entry(key.clone()).or_default();
-        let workspace = self.workspace_id();
+        let generation = self.workspace_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| {
-                if this.workspace_id() != workspace || !this.diff_tabs.contains(&key) {
+                if this.workspace_generation != generation || !this.diff_tabs.contains(&key) {
                     return;
                 }
                 let mut tab = DiffTab::default();

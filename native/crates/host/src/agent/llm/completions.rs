@@ -23,7 +23,7 @@ fn compat(model: &Model) -> Compat {
     let lower = url.to_lowercase();
     let zai = provider == "zai" || provider == "zai-coding-cn" || url.contains("api.z.ai") || url.contains("open.bigmodel.cn");
     let together = provider == "together" || url.contains("api.together.ai") || url.contains("api.together.xyz");
-    let moonshot = provider == "moonshotai" || provider == "moonshotai-cn" || url.contains("api.moonshot.");
+    let moonshot = provider == "moonshotai" || provider == "moonshotai-cn" || lower.contains("api.moonshot.") || lower.contains("api.kimi.");
     let openrouter = provider == "openrouter" || url.contains("openrouter.ai");
     let cloudflare = provider == "cloudflare-workers-ai" || url.contains("api.cloudflare.com");
     let gateway = provider == "cloudflare-ai-gateway" || url.contains("gateway.ai.cloudflare.com");
@@ -31,9 +31,11 @@ fn compat(model: &Model) -> Compat {
     let ling = provider == "ant-ling" || url.contains("api.ant-ling.com");
     let cerebras = provider == "cerebras" || url.contains("cerebras.ai");
     let deepseek = provider == "deepseek" || lower.contains("deepseek.com");
-    let grok = provider == "xai" || url.contains("api.x.ai");
+    let grok = provider == "xai" || lower.contains("api.x.ai") || lower.contains("api.grok.com");
+    let step = lower.contains("api.stepfun.");
+    let minimax = lower.contains("minimax.") || lower.contains("minimaxi.com");
     let opencode = provider == "opencode" || url.contains("opencode.ai");
-    let nonstandard = nvidia || cerebras || grok || together || url.contains("chutes.ai") || deepseek || zai || moonshot || opencode || cloudflare || gateway || ling;
+    let nonstandard = nvidia || cerebras || grok || together || url.contains("chutes.ai") || deepseek || zai || moonshot || opencode || cloudflare || gateway || ling || step || minimax;
     Compat { store: !nonstandard, reasoning_on_assistant: deepseek, openrouter }
 }
 
@@ -210,7 +212,10 @@ fn reasoning(model: &Model, wire: Wire, body: &mut Map<String, Value>) {
         _ => None,
     };
     match model.reasoning.control {
-        Control::None | Control::Claude { .. } => {}
+        Control::None | Control::Claude { .. } | Control::ResponsesEffort | Control::StepResponses => {}
+        Control::AdaptiveSwitch => {
+            body.insert("thinking".into(), json!({ "type": if on { "adaptive" } else { "disabled" } }));
+        }
         Control::Effort => {
             // `none` turns reasoning off; a level the model names no grade for turns it on at the server's own amount.
             let value = match wire {
@@ -248,6 +253,9 @@ fn reasoning(model: &Model, wire: Wire, body: &mut Map<String, Value>) {
                 }
                 Wire::Off | Wire::On => {}
             }
+        }
+        Control::KimiTemplate => {
+            body.insert("chat_template_kwargs".into(), json!({ "thinking": on }));
         }
         Control::Template => {
             body.insert("chat_template_kwargs".into(), json!({ "enable_thinking": on }));
@@ -504,6 +512,22 @@ mod tests {
         use Level::{High, Low, Max, Medium, Minimal, Off, XHigh};
         let dashscope = "https://dashscope.aliyuncs.com/compatible-mode/v1";
         let cases: &[(&str, &str, Option<Level>, Value)] = &[
+            ("https://api.stepfun.com/v1", "step-5", Some(Max), json!({ "reasoning_effort": "max" })),
+            ("https://api.stepfun.ai/v1", "step-3.7-flash", Some(Max), json!({ "reasoning_effort": "high" })),
+            ("https://api.ant-ling.com/v1", "Ling-3.2-air", Some(Off), json!({ "thinking": { "type": "disabled" } })),
+            ("https://api.ant-ling.com/v1", "Ring-2.6-1T", Some(XHigh), json!({ "reasoning_effort": "xhigh" })),
+            ("https://api.minimaxi.com/v1", "MiniMax-M3", Some(High), json!({ "thinking": { "type": "adaptive" } })),
+            ("https://api.minimax.io/v1", "MiniMax-M4", Some(Off), json!({ "reasoning_effort": "low" })),
+            ("https://api.x.ai/v1", "grok-5-beta", Some(Max), json!({ "reasoning_effort": "max" })),
+            ("https://api.x.ai/v1", "grok-4.20-multi-agent", Some(High), json!({})),
+            ("https://api.anthropic.com/v1", "claude-opus-5-5", Some(High), json!({})),
+            ("https://api.kimi.com/v1", "kimi-k3.2-flash", Some(Medium), json!({ "reasoning_effort": "medium" })),
+            ("http://localhost:8000/v1", "moonshotai/Kimi-K2.6", Some(Off), json!({ "chat_template_kwargs": { "thinking": false } })),
+            (dashscope, "stepfun/step-5", Some(Max), json!({ "reasoning_effort": "high" })),
+            (dashscope, "kimi/kimi-k3.1-pro", Some(Off), json!({ "reasoning_effort": "max" })),
+            (dashscope, "kimi-k3.1-pro", Some(Medium), json!({ "enable_thinking": true, "reasoning_effort": "medium" })),
+            (dashscope, "MiniMax/MiniMax-M3", Some(Off), json!({ "thinking": { "type": "disabled" } })),
+            (dashscope, "qwen4-max", Some(Max), json!({ "enable_thinking": true, "reasoning_effort": "xhigh" })),
             // DeepSeek: a switch and low, high or max; medium asks for high, as DeepSeek maps it.
             ("https://api.deepseek.com", "deepseek-flash", Some(Off), json!({ "thinking": { "type": "disabled" } })),
             ("https://api.deepseek.com", "deepseek-v4-pro", Some(Medium), json!({ "thinking": { "type": "enabled" }, "reasoning_effort": "high" })),
@@ -518,8 +542,8 @@ mod tests {
             ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.1-pro-preview", None, json!({ "reasoning_effort": "low" })),
             ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", Some(Off), json!({ "reasoning_effort": "none" })),
             ("https://api.x.ai/v1", "grok-4.7", Some(XHigh), json!({ "reasoning_effort": "xhigh" })),
-            // A service the table does not know: off leaves the field out (step-5 answers off the point to `none`).
-            ("https://co.air-outer.com/v1", "step-5", Some(Off), json!({})),
+            ("https://co.air-outer.com/v1", "unknown-model", Some(Off), json!({})),
+            ("https://co.air-outer.com/v1", "step-5", Some(Off), json!({ "reasoning_effort": "low" })),
             ("https://co.air-outer.com/v1", "step-5", Some(High), json!({ "reasoning_effort": "high" })),
             ("https://api.x.ai/v1", "grok-4.20-0309-reasoning", Some(High), json!({})),
             // Zhipu GLM keeps earlier reasoning; GLM-5.3 always thinks.

@@ -82,6 +82,7 @@ async fn respond(files: Arc<Files>, activity: Arc<Activity>, request: Request, u
     if activity.assert_can_start().is_err() {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let single = Files::is_single_id(workspace);
     let (workspace, root, path_owned) = (workspace.clone(), query.get("r").cloned(), path.clone());
     let opened = tokio::task::spawn_blocking(move || files.open_bytes(&workspace, root.as_deref(), &path_owned)).await;
     let (mut file, size, version) = match opened {
@@ -110,8 +111,15 @@ async fn respond(files: Arc<Files>, activity: Arc<Activity>, request: Request, u
         if let Ok(value) = HeaderValue::from_str(&etag) {
             out.insert(header::ETAG, value);
         }
-        // A versioned URL names one observation of the file; an unversioned one is checked on every use.
-        out.insert(header::CACHE_CONTROL, HeaderValue::from_static(if query.contains_key("v") { "private, max-age=3600" } else { "private, no-cache" }));
+        // A single-file URL must expire when its tab releases the handle, even if it carries a version.
+        let caching = if single {
+            "no-store"
+        } else if query.contains_key("v") {
+            "private, max-age=3600"
+        } else {
+            "private, no-cache"
+        };
+        out.insert(header::CACHE_CONTROL, HeaderValue::from_static(caching));
     }
     if header_text(header::IF_NONE_MATCH).is_some_and(|value| value.split(',').any(|tag| tag.trim() == etag || tag.trim() == "*")) {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -344,6 +352,28 @@ mod tests {
         assert_eq!(byte_range(Some("bytes=0-1,5-6"), 100), None);
         assert_eq!(byte_range(Some("items=0-1"), 100), None);
         assert_eq!(byte_range(None, 100), None);
+    }
+
+    #[tokio::test]
+    async fn single_file_stream_keeps_ranges_and_expires_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("show.pdf");
+        std::fs::write(&file, b"%PDF-1.7").unwrap();
+        let projects = Arc::new(crate::projects::Projects::load(dir.path().join("projects.json")).unwrap());
+        let files = Arc::new(Files::new(projects, |_, _, _| {}, |_| BTreeMap::new()));
+        let activity = Arc::new(Activity::default());
+        let handle = files.handle(&serde_json::json!({ "op": "files.openSingle", "path": file })).unwrap();
+        let id = handle["workspaceId"].as_str().unwrap();
+        let url = Url::parse(&format!("http://127.0.0.1:0/rainy/ide/raw?w={id}&p=show.pdf&v=1")).unwrap();
+        let request = || Request::builder().method(Method::GET).uri(url.as_str()).header(header::RANGE, "bytes=1-3").body(Body::empty()).unwrap();
+        let resp = serve(files.clone(), activity.clone(), request(), url.clone()).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let chunk = axum::body::to_bytes(resp.into_body(), 8).await.unwrap();
+        assert_eq!(chunk.as_ref(), b"PDF");
+        files.handle(&serde_json::json!({ "op": "files.closeSingle", "workspaceId": id })).unwrap();
+        let resp = serve(files, activity, request(), url.clone()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

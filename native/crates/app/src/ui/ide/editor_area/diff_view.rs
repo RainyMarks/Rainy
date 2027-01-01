@@ -202,10 +202,12 @@ impl EditorArea {
                                 cx.notify();
                             })),
                     )
-                    .child(Button::new("diff-refresh").ghost().xsmall().icon(IconName::RefreshCw).tooltip(tr(cx, "ide.ideRefresh")).on_click(move |_, window, cx| {
-                        let key = reloaded.clone();
-                        reload.update(cx, |ide, cx| ide.load_diff(key, window, cx));
-                    }))
+                    .when(ide.single_file(&key).is_none(), |bar| {
+                        bar.child(Button::new("diff-refresh").ghost().xsmall().icon(IconName::RefreshCw).tooltip(tr(cx, "ide.ideRefresh")).on_click(move |_, window, cx| {
+                            let key = reloaded.clone();
+                            reload.update(cx, |ide, cx| ide.load_diff(key, window, cx));
+                        }))
+                    })
                     .child(Button::new("diff-open").outline().xsmall().label(tr(cx, "git.gitOpenFile")).on_click(move |_, window, cx| {
                         let key = shown.clone();
                         show.update(cx, |ide, cx| ide.show_file(key, window, cx));

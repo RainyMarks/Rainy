@@ -201,19 +201,33 @@ impl EditorArea {
             && ide.views.get(key).map(String::as_str) == Some("hex")
             && viewers::page_view(&file.document.path, file.document.read_only_reason.as_deref(), None).map(|(shown, _)| shown) != Some("hex");
         let launch = Store::global(cx).read(cx).launch_url()?;
-        let workspace = ide.workspace.clone()?;
+        let single = ide.single_file(key);
+        let (workspace_id, viewer_key) = viewers::location(key, ide.workspace.as_ref().map(|w| w.workspace_id.as_str()), single)?;
         // The desktop opens Office files in their own application only where it can reach them.
         let windows = matches!(Store::global(cx).read(cx).target, None | Some(ExecutionTarget::Windows { .. }));
-        let host_path = windows.then(|| {
-            let (root, path) = split_key(key);
-            let base = workspace.roots().iter().find(|known| Some(known.root_id.as_str()) == root || (root.is_none() && known.primary)).map_or(workspace.path.clone(), |known| known.path.clone());
-            format!("{}\\{}", base.trim_end_matches(['\\', '/']), path.replace('/', "\\"))
-        });
-        let url = viewers::viewer_url(&launch, kind, key, &workspace.workspace_id, file.document.bytes as u64, &version, host_path.as_deref(), back);
+        let host_path = if windows {
+            single.map(|file| file.absolute_path.clone()).or_else(|| ide.language_target(key).map(|target| target.path))
+        } else {
+            None
+        };
+        let url = viewers::viewer_url(&launch, kind, viewer_key, workspace_id, file.document.bytes as u64, &version, host_path.as_deref(), back);
         let editor = file.editor.clone().filter(|_| live);
         let pane = viewers::create_pane(url, kind, window, cx);
         let owner = key.to_owned();
-        let subscriptions = vec![cx.subscribe_in(&pane, window, move |this, _, event: &PaneEvent, window, cx| this.on_page(&owner, event, window, cx))];
+        let subscriptions = vec![cx.subscribe_in(&pane, window, move |this, source, event: &PaneEvent, window, cx| {
+            if let Some(viewer) = this.viewers.get(&owner) {
+                if viewer.pane.entity_id() == source.entity_id() {
+                    this.on_page(&owner, event, window, cx);
+                }
+            } else if let PaneEvent::Message(text) = event
+                && let Some(top) = scroll_top_message(text)
+                && this.ide.read(cx).files.contains_key(&owner)
+            {
+                // Evicted pages stay alive briefly to report their scroll offset. They may no longer
+                // write to a tab or request an operation, even if the next project uses an identical key.
+                this.saved_scroll.insert(owner.clone(), SavedScroll::Top(top));
+            }
+        })];
         let editor_subscriptions = editor.as_ref().map(|editor| self.watch_editor(key, kind, editor, cx)).unwrap_or_default();
         let tick = self.next_viewer_tick();
         self.viewers.insert(
@@ -408,9 +422,17 @@ impl EditorArea {
                     let key = key.to_owned();
                     self.ide.update(cx, |ide, cx| ide.save(Some(key), false, window, cx));
                 }
-                Some(PageRequest::OpenUrl(url)) => viewers::open_page_link(&url, window, cx),
+                Some(PageRequest::OpenUrl(url)) => self.open_viewer_link(key, &url, window, cx),
                 Some(PageRequest::OpenFile { path, root, line }) => {
-                    let key = crate::store::ide::root_key(root.as_deref(), &path);
+                    let key = match self.ide.read(cx).single_file(key) {
+                        Some(file) if root.is_none() && path == file.path => key.to_owned(),
+                        Some(_) => {
+                            window.push_notification(gpui_kit::component::notification::Notification::info(tr(cx, "ide.ideSingleLinkHint")), cx);
+                            return;
+                        }
+                        None if root.as_deref().is_some_and(|id| id.starts_with("file:")) => return,
+                        None => crate::store::ide::root_key(root.as_deref(), &path),
+                    };
                     self.ide.update(cx, |ide, cx| match line {
                         Some(line) => ide.reveal(key, (line as u32).saturating_sub(1), 0, window, cx),
                         None => ide.open(key, true, window, cx),
@@ -440,9 +462,17 @@ impl EditorArea {
                     self.run_page_action(action, window, cx);
                 }
             }
-            PaneEvent::NewWindow(url) => viewers::open_page_link(url, window, cx),
+            PaneEvent::NewWindow(url) => self.open_viewer_link(key, url, window, cx),
             PaneEvent::Ready | PaneEvent::Failed(_) => cx.notify(),
         }
+    }
+
+    fn open_viewer_link(&self, key: &str, url: &str, window: &mut Window, cx: &mut App) {
+        if self.ide.read(cx).single_file(key).is_some() && !viewers::is_external_link(url) {
+            window.push_notification(gpui_kit::component::notification::Notification::info(tr(cx, "ide.ideSingleLinkHint")), cx);
+            return;
+        }
+        viewers::open_page_link(url, window, cx);
     }
 
     /// Run a workbench key pressed in a page.
@@ -464,10 +494,11 @@ impl EditorArea {
         let format = image_format(&file.document.path)?;
         let entry = (key.to_owned(), file.document.version.clone());
         if !self.pictures.contains_key(&entry) {
-            let (root, path) = split_key(key);
+            let (workspace_id, viewer_key) = viewers::location(key, Some(&file.document.workspace_id), ide.single_file(key))?;
+            let (root, path) = split_key(viewer_key);
             let mut query = format!(
                 "/rainy/ide/raw?w={}&p={}&v={}",
-                encode(&file.document.workspace_id),
+                encode(workspace_id),
                 encode(path),
                 encode(&file.document.version)
             );

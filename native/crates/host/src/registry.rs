@@ -62,16 +62,23 @@ fn valid_project_id(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// One writer of the catalog per Host; the carrier writes only while no Host runs.
+/// The process mutex coalesces local writers. The carrier serializes read-modify-write
+/// transactions across the Windows Host and every running WSL distribution.
 pub struct Registry {
     file: PathBuf,
     target: String,
     lock: Mutex<()>,
+    pub(crate) writer: Option<crate::control::ControlInput>,
 }
 
 impl Registry {
     pub fn new(root: PathBuf, target: String) -> Self {
-        Self { file: root.join("projects.json"), target, lock: Mutex::new(()) }
+        Self { file: root.join("projects.json"), target, lock: Mutex::new(()), writer: None }
+    }
+
+    pub fn with_carrier(mut self, control: &crate::control::ControlInput) -> Self {
+        self.writer = control.shared_writer();
+        self
     }
 
     fn load(&self) -> HostResult<Catalog> {
@@ -93,6 +100,7 @@ impl Registry {
     /// The public identity of a workspace of this target, registering it when new.
     pub async fn get_or_register(&self, workspace_id: &str, path: &str, title: &str) -> HostResult<String> {
         let _guard = self.lock.lock().await;
+        let _writer = crate::store::shared_write(&self.file, self.writer.as_ref()).await?;
         let mut catalog = self.load()?;
         if let Some(old) = catalog.projects.iter().find(|project| project.bindings.iter().any(|binding| binding.target_id == self.target && binding.workspace_id == workspace_id)) {
             return Ok(old.project_id.clone());
@@ -122,6 +130,26 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_host_registrations_preserve_both_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let writers = ["windows-local", "wsl:test"].map(|target| {
+            let registry = Registry::new(dir.path().to_owned(), target.to_owned());
+            tokio::spawn(async move {
+                for index in 0..8 {
+                    let id = format!("{}-{index}", target.replace(':', "-"));
+                    assert_eq!(registry.get_or_register(&id, "/shared", "Same title").await.unwrap(), id);
+                }
+            })
+        });
+        for writer in writers { writer.await.unwrap(); }
+        let catalog = read_json::<Catalog>(&dir.path().join("projects.json")).unwrap().unwrap();
+        assert_eq!(catalog.projects.len(), 16);
+        for target in ["windows-local", "wsl:test"] {
+            assert_eq!(catalog.projects.iter().filter(|project| project.active_target_id == target).count(), 8);
+        }
+    }
 
     #[tokio::test]
     async fn preserves_unknown_fields_and_recovers_damaged_catalog() {

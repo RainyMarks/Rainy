@@ -33,7 +33,7 @@ pub(super) struct Draft {
     options: DraftOptions,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct DraftOptions {
     model: Option<ModelSelection>,
     external: Option<ExternalBackendRef>,
@@ -41,6 +41,101 @@ struct DraftOptions {
     orchestrate: Option<ModelSelection>,
     permission: Option<String>,
     worktree: bool,
+}
+
+impl DraftOptions {
+    fn capture(store: &crate::store::Store) -> Self {
+        Self {
+            model: store.draft_model.clone().or_else(|| store.models.as_ref()?.selected.clone()),
+            external: store.pending_external.clone(),
+            external_model: store.pending_external_model.clone(),
+            orchestrate: store.pending_orchestrate.clone(),
+            permission: store.pending_permission.clone(),
+            worktree: store.pending_worktree,
+        }
+    }
+}
+
+pub(super) struct ComposerHandle(pub WeakEntity<ChatPane>);
+impl Global for ComposerHandle {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedDraft {
+    pub key: DraftKey,
+    text: String,
+    images: Vec<ImageContent>,
+    options: DraftOptions,
+}
+
+pub(super) fn changed(cx: &mut App) {
+    if let Some(ide) = crate::store::ide::Ide::try_global(cx) {
+        ide.update(cx, |ide, cx| ide.schedule_resume(cx));
+    }
+}
+
+pub(crate) fn capture(target: &str, cx: &App) -> Vec<SavedDraft> {
+    let Some(pane) = cx.try_global::<ComposerHandle>().and_then(|handle| handle.0.upgrade()) else { return Vec::new() };
+    let pane = pane.read(cx);
+    let images = |items: &[Attachment]| items.iter().map(|image| image.content.clone()).collect();
+    let mut saved = Vec::new();
+    for slot in &pane.draft_order {
+        if let Some(key) = slot && key.target == target && let Some(draft) = pane.drafts.get(slot) {
+            saved.push(SavedDraft { key: key.clone(), text: draft.text.clone(), images: images(&draft.attachments), options: draft.options.clone() });
+        }
+    }
+    if let Some(key) = &pane.draft_key && key.target == target {
+        let text = pane.composer.read(cx).value().to_string();
+        if !text.trim().is_empty() || !pane.attachments.is_empty() {
+            saved.push(SavedDraft { key: key.clone(), text, images: images(&pane.attachments), options: DraftOptions::capture(pane.store.read(cx)) });
+        }
+    }
+    saved
+}
+
+/// Only revive drafts belonging to this Host. Never send a restored message or implicitly
+/// grant full auto to a task after a restart.
+pub(crate) fn has_input(cx: &App) -> bool {
+    cx.try_global::<ComposerHandle>().and_then(|h| h.0.upgrade()).is_some_and(|pane| {
+        let pane = pane.read(cx);
+        !pane.composer.read(cx).value().is_empty() || !pane.attachments.is_empty()
+    })
+}
+
+fn changing_target(previous: Option<&DraftKey>, next: Option<&DraftKey>) -> bool {
+    previous.zip(next).is_some_and(|(previous, next)| !previous.target.is_empty() && previous.target != next.target)
+}
+
+pub(crate) fn revive(saved: Vec<SavedDraft>, target: &str, automatic: bool, cx: &mut App) {
+    use base64::Engine as _;
+    let Some(pane) = cx.try_global::<ComposerHandle>().and_then(|handle| handle.0.upgrade()) else { return };
+    pane.update(cx, |pane, cx| {
+        let mut serial = saved.iter().map(|d| d.key.route.serial).filter(|v| *v <= i64::MAX as u64)
+            .max().unwrap_or(0).max(pane.store.read(cx).selections);
+        for mut item in saved.into_iter().take(MAX_DRAFTS + 1) {
+            if item.key.target != target || item.key.route.serial > i64::MAX as u64 { continue; }
+            if !automatic && pane.draft_key.as_ref() == Some(&item.key) && item.key.session.is_none() {
+                serial = serial.saturating_add(1);
+                item.key.route.serial = serial;
+            }
+            let key = Some(item.key);
+            if pane.drafts.contains_key(&key) { continue; }
+            if pane.draft_key == key {
+                if !automatic || !pane.composer.read(cx).value().is_empty() || !pane.attachments.is_empty() { continue; }
+                pane.draft_key = None;
+            }
+            let attachments = item.images.into_iter().take(MAX_IMAGES).filter_map(|content| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(&content.data).ok()?;
+                if bytes.len() > crate::ui::composer::MAX_IMAGE_BYTES { return None; }
+                let preview = Arc::new(Image::from_bytes(image_format(&content.mime_type), bytes));
+                Some(Attachment { content, preview })
+            }).collect();
+            let mut options = item.options;
+            if options.permission.as_deref() == Some("auto") { options.permission = Some("ask".into()); }
+            pane.drafts.insert(key.clone(), Draft { text: item.text, attachments, options });
+            touch_and_evict_draft(&mut pane.drafts, &mut pane.draft_order, key, MAX_DRAFTS + 1);
+        }
+        pane.publish_drafts(cx);
+    });
 }
 
 /// An image being attached: pasted bytes, or a file read off the interface thread.
@@ -84,7 +179,8 @@ impl ChatPane {
         if next == self.draft_key {
             return;
         }
-        if carry && self.store_draft_is_new() {
+        let crossing = changing_target(self.draft_key.as_ref(), next.as_ref());
+        if !crossing && carry && self.store_draft_is_new() {
             self.draft_key = next;
             self.store.update(cx, |store, _| {
                 store.pending_worktree = false;
@@ -102,19 +198,15 @@ impl ChatPane {
         // Take the destination before enforcing the cap, even when it was least recently used.
         self.draft_order.retain(|k| k != &next);
         let saved = self.drafts.remove(&next);
-        if text.trim().is_empty() && attachments.is_empty() {
+        // On an environment change, prepare_switch already saved the outgoing draft.
+        // The Store now holds the incoming Host's model, effort and permission choices.
+        // Re-capturing them as the old draft's options would shadow its correct record.
+        if crossing || (text.trim().is_empty() && attachments.is_empty()) {
             self.draft_order.retain(|k| k != &previous);
             self.drafts.remove(&previous);
         } else {
             let store = self.store.read(cx);
-            let options = DraftOptions {
-                model: store.draft_model.clone().or_else(|| store.models.as_ref()?.selected.clone()),
-                external: store.pending_external.clone(),
-                external_model: store.pending_external_model.clone(),
-                orchestrate: store.pending_orchestrate.clone(),
-                permission: store.pending_permission.clone(),
-                worktree: store.pending_worktree,
-            };
+            let options = DraftOptions::capture(store);
             self.drafts.insert(previous.clone(), Draft { text, attachments, options });
             touch_and_evict_draft(&mut self.drafts, &mut self.draft_order, previous.clone(), MAX_DRAFTS);
         }
@@ -202,7 +294,7 @@ impl ChatPane {
         self.scrolled_up = false;
         let store = self.store.clone();
         let workspace = key.route.workspace.clone();
-        let generation = store.read(cx).host_generation;
+        let rpc = store.read(cx).rpc.clone();
         if session.is_none() {
             self.creating = true;
         }
@@ -244,7 +336,7 @@ impl ChatPane {
             if let Some(mode) = mode {
                 params["mode"] = json!(mode);
             }
-            let call = store.read_with(cx, |store, _| (store.host_generation == generation).then(|| store.call("chat.send", params)));
+            let call = rpc.map(|rpc| rpc.call("chat.send", params));
             let result = match call {
                 Some(call) => call.await,
                 None => Err(RpcError { code: "disconnected".into(), message: String::new(), data: None }),
@@ -328,6 +420,7 @@ impl ChatPane {
                         window.push_notification(Notification::error(text), cx);
                     }
                 }
+                changed(cx);
                 cx.notify();
             });
         })
@@ -367,6 +460,15 @@ impl ChatPane {
         })
         .detach();
     }
+}
+
+#[::core::prelude::v1::test]
+fn a_target_change_cannot_reuse_the_new_hosts_composer_settings() {
+    let key = DraftKey { target: "wsl:1".into(), session: Some("same".into()), route: Default::default(), team: false };
+    let other = DraftKey { target: "ssh:host".into(), ..key.clone() };
+    assert!(changing_target(Some(&key), Some(&other)));
+    assert!(!changing_target(Some(&key), Some(&key)));
+    assert!(!changing_target(None, Some(&other)));
 }
 
 /// The text of a message that did not go out, in front of what was typed since.

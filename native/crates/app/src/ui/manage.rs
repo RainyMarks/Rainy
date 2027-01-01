@@ -113,6 +113,7 @@ fn quoted_in(names: &[SharedString], zh: bool) -> String {
 /// Ask once, then delete the chats; `after` runs when the user agreed (to forget the choice). One chat is asked about
 /// as its own menu does.
 pub fn confirm_bulk_delete(ids: Vec<String>, titles: Vec<SharedString>, after: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+    let generation = Store::global(cx).read(cx).host_generation;
     let after = Rc::new(after);
     let count = ids.len();
     let (title, description) = match titles.as_slice() {
@@ -128,6 +129,7 @@ pub fn confirm_bulk_delete(ids: Vec<String>, titles: Vec<SharedString>, after: i
             .cancel_text(tr(cx, "chat.cancel"))
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
+                if Store::global(cx).read(cx).host_generation != generation { return true; }
                 bulk("delete", ids.clone(), window, cx);
                 after(cx);
                 true
@@ -180,7 +182,8 @@ impl ArchivedList {
     fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "agent.searchArchived")).clean_on_escape());
         let subscriptions = vec![
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+            cx.subscribe(&store, |this: &mut Self, _, event: &StoreEvent, cx| {
+                if matches!(event, StoreEvent::HostReconnected(_)) { this.chosen.clear(); cx.notify(); }
                 if matches!(event, StoreEvent::SummariesChanged | StoreEvent::PrefsChanged) {
                     cx.notify();
                 }
@@ -396,7 +399,8 @@ impl ProjectManager {
         let (ide, store) = (Ide::global(cx), Store::global(cx));
         let subscriptions = vec![
             cx.observe(&ide, |_, _, cx| cx.notify()),
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+            cx.subscribe(&store, |this: &mut Self, _, event: &StoreEvent, cx| {
+                if matches!(event, StoreEvent::HostReconnected(_)) { this.chosen.clear(); cx.notify(); }
                 if matches!(event, StoreEvent::SummariesChanged | StoreEvent::PrefsChanged) {
                     cx.notify();
                 }
@@ -472,11 +476,13 @@ impl ProjectManager {
                     .tooltip(tr(cx, "agent.renameProject"))
                     .on_click(move |_, window, cx| {
                         let id = rename.workspace_id.clone();
+                        let generation = Store::global(cx).read(cx).host_generation;
                         prompt_text(
                             tr(cx, "agent.renameProject"),
                             rename.title.clone(),
                             tr(cx, "chat.save"),
                             move |title, window, cx| {
+                                if Store::global(cx).read(cx).host_generation != generation { return; }
                                 let request = json!({ "op": "workspaces.rename", "workspaceId": id, "title": title });
                                 Ide::global(cx).update(cx, |ide, cx| ide.change_workspace(request, window, cx));
                             },
@@ -512,6 +518,7 @@ pub(crate) fn archive_project(workspace: &IdeWorkspace, window: &mut Window, cx:
 }
 
 pub(crate) fn confirm_delete_projects(workspaces: Vec<IdeWorkspace>, after: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+    let generation = Store::global(cx).read(cx).host_generation;
     let after = Rc::new(after);
     let count = workspaces.len();
     let names = quoted(&workspaces.iter().map(|workspace| SharedString::from(workspace.title.clone())).collect::<Vec<_>>(), cx);
@@ -527,6 +534,7 @@ pub(crate) fn confirm_delete_projects(workspaces: Vec<IdeWorkspace>, after: impl
             .cancel_text(tr(cx, "ide.ideCancel"))
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
+                if Store::global(cx).read(cx).host_generation != generation { return true; }
                 for id in &ids {
                     let id = id.clone();
                     change_project(id, ProjectHistoryAction::Delete, window, cx);

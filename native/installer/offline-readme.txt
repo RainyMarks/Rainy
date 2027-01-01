@@ -1,8 +1,8 @@
-Rainy 5.2.0 Windows x64 完整离线发行包
+Rainy 5.3.0 Windows x64 完整离线发行包
 
 安装与升级
-1. 运行 Rainy-5.2.0-windows-x64-setup.exe 安装核心，内含原生界面和 Windows Host，不含 Node.js。新安装默认使用 Windows 原生运行，无需先安装 WSL。
-2. 完整离线交付请保留整个 offline-5.2.0 目录，包括 environment/、environment-components/、清单及 SHA256SUMS.txt。无需手动解压任何运行环境归档。安装后直接使用，无需设备码或激活码。
+1. 运行 Rainy-5.3.0-windows-x64-setup.exe 安装核心，内含原生界面和 Windows Host，不含 Node.js。新安装默认使用 Windows 原生运行，无需先安装 WSL。
+2. 完整离线交付请保留整个 offline-5.3.0 目录，包括 environment/、environment-components/、清单及 SHA256SUMS.txt。无需手动解压任何运行环境归档。安装后直接使用，无需设备码或激活码。
 3. 安装版启动时静默检查 GitHub 稳定版并后台下载核心更新；“帮助 → 检查更新”可查看状态或重试。下载完成后选择稍后或重启安装，只有确认、草稿保存与 Host 清理完成后才安装；普通退出不会安装。自动更新保留已有环境，不重新下载离线环境组件。
 4. 启动约 60 秒后，应用删除旧安装程序留在 resources 目录中的 strata-runtime、php、linux-runtime.tar.gz 及旧版工具目录文件（native-tools-*.json）。
 
@@ -14,6 +14,7 @@ Rainy 默认不带任何第三方工具，需要哪个就下载哪个，不用�
 这些组件由安装包内签名的 optional-modules.json 固定，从 GitHub 发行分片下载到 %APPDATA%\RainyAgent\modules\<id>。每个分片和完整归档都校验 SHA-256，支持断点续传。编辑某种语言而缺少工具时，状态栏会提示，点击即可打开下载页。
 
 项目与执行环境
+按 Ctrl+Shift+O 单独打开文件，按 Ctrl+O 选择项目或运行环境。可同时连接本机、WSL 和多台 SSH 服务器。退出应用或断开连接可能中断普通后台任务。
 打开文件夹作为项目，可再添加其他根目录。编辑器草稿、文件标签和布局按项目恢复，保存冲突先显示差异。
 在“设置 → 运行环境”检测已有 Python、Conda、虚拟环境、Node、PHP 和 C/C++ 编译器，再选择项目解释器。检测不安装软件包，不修改已有环境或全局 PATH。
 Windows 原生使用 Windows 路径及 PowerShell；WSL 使用该发行版中的路径及 Bash；SSH 使用服务器上的路径及 Bash。运行、调试、语言服务、终端和 Agent 命令共享所选项目环境。

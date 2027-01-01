@@ -74,6 +74,7 @@ impl Ide {
     pub fn set_execution(&mut self, execution: Value, cx: &mut Context<Self>) {
         let Some(state) = self.state.as_mut() else { return };
         state.data["execution"] = execution;
+        self.project_saves.execution_changed = true;
         cx.emit(IdeEvent::ExecutionChanged);
         self.schedule_state_save(cx);
         cx.notify();

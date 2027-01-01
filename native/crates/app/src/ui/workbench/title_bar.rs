@@ -2,7 +2,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Size, StyledExt as _, TitleBar, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size, StyledExt as _, TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rainy_carrier::{ConnectionState, ExecutionTarget};
@@ -10,7 +10,7 @@ use rainy_carrier::{ConnectionState, ExecutionTarget};
 use crate::store::{Phase, SshAutoReconnect};
 use crate::ui::agent::{self, Fit, IdeMode, Mode, ToggleSidebar, Tool};
 use crate::ui::history::ChatActions;
-use crate::ui::ide::{FindInChat, NewChat, OpenSettings, quick_open};
+use crate::ui::ide::{FindInChat, NavigateBack, NavigateForward, NewChat, OpenSettings, quick_open};
 use crate::ui::settings::Section;
 use crate::ui::{motion, tr, trf};
 
@@ -138,6 +138,7 @@ impl Workbench {
     /// menu, and the toggles of the panel on the right.
     pub(super) fn render_agent_title_bar(&self, fit: Fit, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let store = self.store.read(cx);
+        let generation = store.host_generation;
         let summary = store.selected.as_ref().and_then(|id| store.team_parent(id).or_else(|| store.summaries.iter().find(|summary| summary.id == *id))).cloned();
         let summary_swarm = summary.as_ref().is_some_and(|summary| summary.swarm.is_some() || store.has_team(&summary.id));
         let toggle = |on: bool, button: Button| button.toggled(on).selected(on).when(on, |this| this.custom(crate::theme::selected_button(cx)));
@@ -151,6 +152,15 @@ impl Workbench {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
         );
         let has_selected_chat = summary.as_ref().is_some_and(|s| rainy_protocol::team_key(&s.id).is_none());
+        let navigation = h_flex().flex_none().items_center()
+            .child(title_control(Button::new("nav-back").ghost().small().icon(IconName::ChevronLeft)
+                .tooltip_with_action(tr(cx, "agent.navigateBack"), &NavigateBack, None)
+                .disabled(!crate::ui::navigation::can_travel(false, cx))
+                .on_click(|_, window, cx| crate::ui::navigation::travel(false, window, cx))))
+            .child(title_control(Button::new("nav-forward").ghost().small().icon(IconName::ChevronRight)
+                .tooltip_with_action(tr(cx, "agent.navigateForward"), &NavigateForward, None)
+                .disabled(!crate::ui::navigation::can_travel(true, cx))
+                .on_click(|_, window, cx| crate::ui::navigation::travel(true, window, cx))));
         let chat_search = has_selected_chat.then(|| {
             Button::new("agent-chat-search")
                 .ghost()
@@ -174,7 +184,7 @@ impl Workbench {
         let title = match summary {
             Some(summary) => {
                 let title: SharedString = if summary.title.is_empty() { tr(cx, "chat.newChat") } else { summary.title.clone().into() };
-                let actions = ChatActions::of(&summary, title.clone());
+                let actions = ChatActions::of(&summary, title.clone(), generation);
                 title_control(
                     Button::new("chat-title").ghost().small().min_w_0().flex_shrink_1().max_w(px(560.)).label(title).dropdown_caret(true).dropdown_menu(
                         move |menu, _, cx| {
@@ -238,6 +248,7 @@ impl Workbench {
                         .child(div().flex_1())
                         .child(title_control(agent::mode_switch(Mode::Agent, cx))),
                 )
+                .child(navigation)
                 .child(title)
                 .child(div().flex_1())
                 .child(
@@ -267,6 +278,13 @@ impl Workbench {
             .unwrap_or_else(|| "Windows".into())
             .into();
         let current = store.target.as_ref().map(|target| target.id().to_owned());
+        let peers = store.other_targets();
+        let connected = peers.iter().filter(|host| host.online).count();
+        let mut hint = format!("{} · {target}", tr(cx, "native.switchTarget"));
+        for peer in peers.iter().filter(|h| h.connected).take(8) {
+            let status = tr(cx, if peer.online { "agent.onlineHost" } else { "agent.offlineHost" });
+            hint.push_str(&format!("\n{} · {status}",peer.target.label()));
+        }
         let handle = self.store.clone();
         let theme = cx.theme();
         let dot = match store.connection {
@@ -277,9 +295,12 @@ impl Workbench {
         let button = Button::new(id)
             .ghost()
             .xsmall()
-            .max_w(px(200.))
-            .label(target)
-            .tooltip(tr(cx, "native.switchTarget"))
+            .min_w_0().flex_shrink(1.)
+            .max_w(px(if id == "sidebar-target" { 130. } else { 200. }))
+            .child(h_flex().min_w_0().gap_1().items_center()
+                .child(div().min_w_0().truncate().child(target))
+                .when(connected > 0, |el| el.child(div().flex_none().text_color(theme.link).child(format!("+{connected}")))))
+            .tooltip(hint)
             .dropdown_menu(move |menu, _, cx| target_menu(menu, handle.clone(), current.clone(), cx));
         (dot, button)
     }

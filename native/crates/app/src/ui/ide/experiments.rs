@@ -36,6 +36,8 @@ pub struct ExperimentsView {
     loading: bool,
     starting: bool,
     show_form: bool,
+    /// A command and its cwd belong to the machine on which the user typed them.
+    form_target: String,
     apply_host_env: bool,
     name_input: Entity<InputState>,
     cmd_input: Entity<InputState>,
@@ -76,8 +78,19 @@ impl ExperimentsView {
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| match event {
                 StoreEvent::HostReconnected(_) => {
                     this.stop_tail();
+                    this.loading = false;
+                    this.starting = false;
                     this.experiments.clear();
                     this.selected = None;
+                    let target = this.store.read(cx).target_id();
+                    if target != this.form_target {
+                        this.form_target = target;
+                        this.show_form = false;
+                        this.apply_host_env = true;
+                        for input in [&this.name_input, &this.cmd_input, &this.cwd_input, &this.cuda_input, &this.log_input] {
+                            input.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                    }
                     if this.active {
                         this.refresh(cx);
                     }
@@ -101,6 +114,7 @@ impl ExperimentsView {
             }),
             cx.subscribe_in(&ide, window, |this, ide, event: &IdeEvent, window, cx| {
                 if *event == IdeEvent::WorkspaceChanged
+                    && !this.show_form
                     && let Some(ws) = &ide.read(cx).workspace
                 {
                     let path = ws.path.clone();
@@ -110,6 +124,7 @@ impl ExperimentsView {
         ];
 
         Self {
+            form_target: store.read(cx).target_id(),
             store,
             ide,
             active: false,
@@ -160,10 +175,12 @@ impl ExperimentsView {
         }
         self.loading = true;
         cx.notify();
+        let generation = self.store.read(cx).host_generation;
         let call = self.store.read(cx).call("experiments.list", json!({}));
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
+                if generation != this.store.read(cx).host_generation { return; }
                 this.loading = false;
                 if let Ok(Ok(resp)) = result.map(serde_json::from_value::<ExperimentListResponse>) {
                     this.experiments = resp.experiments;
@@ -208,13 +225,14 @@ impl ExperimentsView {
     }
 
     fn start_tail(&mut self, id: String, cx: &mut Context<Self>) {
+        let generation = self.store.read(cx).host_generation;
         self.tail_id = Some(id.clone());
         self.tail_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut tick: u32 = 0;
             loop {
                 let request = this
                     .update(cx, |this, cx| {
-                        if !this.active || this.tail_id.as_deref() != Some(id.as_str()) {
+                        if generation != this.store.read(cx).host_generation || !this.active || this.tail_id.as_deref() != Some(id.as_str()) {
                             return None;
                         }
                         if this.tail.paused {
@@ -239,7 +257,7 @@ impl ExperimentsView {
                     Some(Some(call)) => {
                         if let Ok(Ok(tail)) = call.await.map(serde_json::from_value::<ExperimentTailResult>) {
                             let _ = this.update(cx, |this, cx| {
-                                if this.tail_id.as_deref() != Some(id.as_str()) {
+                                if generation != this.store.read(cx).host_generation || this.tail_id.as_deref() != Some(id.as_str()) {
                                     return;
                                 }
                                 this.tail_offset = Some(tail.next_offset);
@@ -254,7 +272,7 @@ impl ExperimentsView {
                 tick = tick.wrapping_add(1);
                 if tick.is_multiple_of(5) {
                     let _ = this.update(cx, |this, cx| {
-                        if this.active && !this.loading {
+                        if generation == this.store.read(cx).host_generation && this.active && !this.loading {
                             this.refresh(cx);
                         }
                     });
@@ -265,6 +283,7 @@ impl ExperimentsView {
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_target = self.store.read(cx).target_id();
         self.show_form = true;
         if self.cwd_input.read(cx).value().trim().is_empty()
             && let Some(ws) = &self.ide.read(cx).workspace
@@ -276,7 +295,7 @@ impl ExperimentsView {
     }
 
     fn submit_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.starting {
+        if self.starting || !self.show_form || self.form_target != self.store.read(cx).target_id() {
             return;
         }
         let command = self.cmd_input.read(cx).value().trim().to_owned();
@@ -305,10 +324,12 @@ impl ExperimentsView {
         let payload = serde_json::to_value(&params).unwrap_or_default();
         self.starting = true;
         cx.notify();
+        let generation = self.store.read(cx).host_generation;
         let call = self.store.read(cx).call("experiments.start", payload);
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.store.read(cx).host_generation { return; }
                 this.starting = false;
                 match result.and_then(|v| {
                     serde_json::from_value::<ExperimentRecord>(v)
@@ -338,10 +359,12 @@ impl ExperimentsView {
     }
 
     fn stop_experiment(&mut self, id: String, name: String, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.store.read(cx).host_generation;
         let call = self.store.read(cx).call("experiments.stop", json!({ "id": id, "force": force }));
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
+                _ if generation != this.store.read(cx).host_generation => {}
                 Ok(value) => {
                     let record = serde_json::from_value::<ExperimentRecord>(value).ok();
                     let still_running = record.as_ref().is_some_and(|r| r.status == ExperimentStatus::Running);
@@ -367,10 +390,12 @@ impl ExperimentsView {
     }
 
     fn remove_experiment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.store.read(cx).host_generation;
         let call = self.store.read(cx).call("experiments.remove", json!({ "id": id }));
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
+                _ if generation != this.store.read(cx).host_generation => {}
                 Ok(_) => {
                     this.experiments.retain(|e| e.id != id);
                     if this.selected.as_deref() == Some(id.as_str()) {
@@ -392,6 +417,7 @@ impl ExperimentsView {
 
     fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let generation = self.store.read(cx).host_generation;
         let env_count = self.store.read(cx).current_ssh_profile().map_or(0, |p| p.env.len());
         let apply_env = self.apply_host_env;
         v_flex()
@@ -423,7 +449,9 @@ impl ExperimentsView {
                             .xsmall()
                             .loading(self.starting)
                             .label(tr(cx, "experiments.start"))
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_new(window, cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if generation == this.store.read(cx).host_generation { this.submit_new(window, cx); }
+                            })),
                     ),
             )
             .child(
@@ -488,6 +516,7 @@ impl ExperimentsView {
 impl Render for ExperimentsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let generation = self.store.read(cx).host_generation;
         let now_ms = now_epoch_ms();
         let selected_record = self
             .selected
@@ -594,6 +623,7 @@ impl Render for ExperimentsView {
                                 .label(tr(cx, "experiments.stop"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    if generation != this.store.read(cx).host_generation { return; }
                                     this.stop_experiment(id_stop.clone(), name_stop.clone(), false, window, cx);
                                 })),
                         )
@@ -604,6 +634,7 @@ impl Render for ExperimentsView {
                                 .label(tr(cx, "experiments.forceStop"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    if generation != this.store.read(cx).host_generation { return; }
                                     this.stop_experiment(id_kill.clone(), name_kill.clone(), true, window, cx);
                                 })),
                         )
@@ -617,11 +648,14 @@ impl Render for ExperimentsView {
                                 .tooltip(tr(cx, "experiments.remove"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    if generation != this.store.read(cx).host_generation { return; }
                                     this.remove_experiment(id_rm.clone(), window, cx);
                                 })),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.select(id_sel.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if generation == this.store.read(cx).host_generation { this.select(id_sel.clone(), cx); }
+                    }))
                     .into_any_element()
             })
             .collect();

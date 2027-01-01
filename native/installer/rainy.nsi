@@ -324,6 +324,8 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
     System::Call 'kernel32::GetCurrentProcessId() i .r9'
     InitPluginsDir
     File "/oname=$PLUGINSDIR\rainy-check-running.ps1" "${__FILEDIR__}\check-running.ps1"
+    ; A QA installer has its own identity and must leave the installed MCP servers alone.
+    !ifndef QA
     ; Rainy servers other agents started (`--rainy-mcp`) end when this event is set (STOP_EVENT in mcp_relay.rs), so
     ; they do not hold the installation's files. 2 = EVENT_MODIFY_STATE.
     Push $8
@@ -333,6 +335,7 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
       System::Call 'kernel32::CloseHandle(p r8)'
     ${EndIf}
     Pop $8
+    !endif
     check:
       nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\rainy-check-running.ps1" -InstallRoot "$INSTDIR\." -PreviousUserRoot "$R4\." -PreviousMachineRoot "$R5\." -InstallerPid $9 -WaitSeconds $R6'
       Pop $0

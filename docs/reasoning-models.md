@@ -1,19 +1,24 @@
 # Reasoning levels per model
 
-Rainy asks each model for reasoning the way its provider documents it: the levels the model really offers, under the
-provider's own names, in the request field that model takes, starting from the provider's default. This page is the
-source of the table in `native/crates/protocol/src/models/reasoning.rs`, which the Host builds requests from
-(`host/src/agent/llm/`) and the interface draws the composer's control and the Settings form from. Everything here was
-checked against the providers' own documentation on **2026-10-28**; re-check before adding or changing a family.
+The composer, Settings and Host share [one set of rules](../native/crates/protocol/src/models/reasoning.rs).
+The endpoint, protocol and full model ID all matter. For example, Moonshot and Alibaba Cloud expose different
+controls for `kimi-k3.1-pro`. The [Host](../native/crates/host/src/agent/llm/) encodes the selected level for
+that route. External agents supply their own model capabilities.
+
+The tables describe Rainy's behavior. **Start** is the level Rainy resolves when the chat and profile have no
+explicit choice. It usually follows the provider default. Recommendations, preset overrides and approximations
+are called out separately. An omitted parameter can behave differently from an explicit level.
+
+**Use model default** leaves the profile's thinking level unset. Rainy resolves the starting level when
+selecting a known model. An unknown model with no explicit setting sends no reasoning parameters. When
+switching models, the desktop keeps the last 128 previous selections in memory, keyed by execution target,
+chat or draft, provider and model. The current selection remains in the chat as before.
 
 ## Levels
 
-Rainy has seven levels, weakest first. They are the names the providers share, so a level means what its provider
-calls it; each model offers some of them.
-
-| Level | Wire name (most providers) | 中文 | English |
+| Level | Typical wire value | 中文 | English |
 |---|---|---|---|
-| `off` | `none`, or a thinking switch set off | 关闭 | Off |
+| `off` | `none` or a disabled switch | 关闭 | Off |
 | `minimal` | `minimal` | 极低 | Minimal |
 | `low` | `low` | 低 | Low |
 | `medium` | `medium` | 中 | Medium |
@@ -21,250 +26,252 @@ calls it; each model offers some of them.
 | `xhigh` | `xhigh` | 超高 | Extra high |
 | `max` | `max` | 最高 | Max |
 
-A model that only switches reasoning off and on offers `off` and `high`; the interface names the second 开启 (On).
-
-- **Resolution.** A requested level the model lacks moves to the nearest one it offers, the stronger one on a tie, and
-  never to `off`; `off` on a model that cannot turn reasoning off becomes its weakest level. No level in the chat or the
-  profile means the provider's default. A request outside a chat that asks for no reasoning (commit messages, the
-  project map, inline completions) gets `off` or the weakest level.
-- **Storage.** 3.x and 4.0–4.2 accept only `off`, `low`, `high` and `max` in `settings.json` (`models[].thinking`,
-  `selected.thinking`) and in chat files (`model.thinking` of header and `meta` lines). 4.3 writes the nearest of those
-  names there (`minimal` → `low`; `medium`, `xhigh` → `high`) and the level itself in a new optional `thinkingLevel`
-  when it differs. It reads `thinkingLevel` only while `thinking` still holds its nearest legacy name: an older version
-  that changes the level rewrites the object without the field it does not know (serde and 3.x's zod objects drop
-  unknown keys), so its choice wins. `xhigh` maps to `high`, not `max`, because older versions send `max` as is and
-  most providers refuse it.
+- `low … max` includes low, medium, high, xhigh and max. A switch stores “on” as `high` and displays 开启 (On).
+  Fixed reasoning models have no adjustable level. Rainy omits the control field for those models.
+- An exact match wins, followed by a provider alias, then the nearest supported non-off level (stronger on ties).
+  An unsupported `off` falls back to the weakest available level. Side requests such as commit messages and
+  inline completions also use off or the weakest level.
+- For compatibility with 3.x and 4.0–4.2, `thinking` in settings and chat files stays within off, low, high and max.
+  From 4.3 onward, Rainy stores minimal as low and medium or xhigh as high, keeping the precise value in the
+  optional `thinkingLevel` field. It honors that field only while the two values agree under this mapping.
 
 ## Where the level goes
 
-The protocol and the service decide the request field; the family decides the levels. A profile's reasoning format
-(`openai`, `deepseek`, `qwen`) decides only for a local server or a service Rainy does not know, because the form sends
-`openai` unless it is changed.
+| Protocol | Request fields |
+|---|---|
+| Chat Completions | `reasoning_effort` for named levels. Some services also take a switch or use a different field, listed below. |
+| Responses | `reasoning.effort`. Standard requests with reasoning enabled ask for `summary: auto` and include `reasoning.encrypted_content`. Direct Moonshot, MiniMax and graded StepFun requests send only the effort in `reasoning` and omit the include. |
+| Anthropic Messages | `output_config.effort` for named efforts, `thinking.type` for switches, `thinking.budget_tokens` for budget models. Claude can also carry effort in a message. |
 
-| Service | Chat Completions | Responses | Anthropic Messages |
-|---|---|---|---|
-| OpenAI, Azure OpenAI, Gemini, xAI, Cerebras, Cloudflare Workers AI, Mistral, local servers (`openai` format) | `reasoning_effort`; `none` is off | `reasoning: {effort, summary: auto}` and `include: [reasoning.encrypted_content]`; off is `{effort: none}` | — |
-| DeepSeek, Ant Ling, Kimi K2.6 | `thinking: {type: enabled \| disabled}` and, enabled, `reasoning_effort` | as above | `thinking` and `output_config.effort` (DeepSeek) |
-| Zhipu GLM | as DeepSeek, with `clear_thinking: false` (earlier turns' reasoning is sent back) | — | — |
-| Kimi K3 | `reasoning_effort` (always thinks) | as above | `output_config.effort` |
-| DashScope (Qwen, and the DeepSeek, GLM and Kimi models it hosts) | `enable_thinking` (left out for models that always think), with `reasoning_effort` or `thinking_budget` | as above (no budget field) | — |
-| Local servers with the `qwen` format (vLLM, SGLang), NVIDIA NIM | `chat_template_kwargs: {enable_thinking}`, with `reasoning_effort` | as above | — |
-| OpenRouter | `reasoning: {effort}`, `{enabled: true}` or `{max_tokens}` | as above | — |
-| Together AI | `reasoning: {enabled}`; `reasoning_effort` for gpt-oss | as above | — |
-| Anthropic (Claude) | — | — | adaptive `thinking` with `output_config.effort` (per-message effort where offered), or `budget_tokens` |
-
-Where a field cannot carry a model's grades (a thinking budget over Chat Completions outside DashScope and OpenRouter,
-or over the Responses API), the model only switches reasoning off and on. Under `reasoning_effort` an ungraded "on"
-sends `high`, which llama.cpp and Ollama read as on.
+On Chat Completions, a local or unknown endpoint can use the profile's `openai`, `deepseek` or `qwen` format.
+Budget-only models keep their budgets over Messages, DashScope Chat and OpenRouter Chat. On other routes
+Rainy retains only the available on/off states. An ungraded “on” sent as `reasoning_effort` uses `high`.
 
 ## Families
 
-Levels are listed with the wire value each sends when it differs from the level's name. "No off" means the model
-always reasons and Rainy never sends an off value to it.
+### xAI Grok
 
-### Anthropic Claude (Anthropic Messages)
-
-| Models | Levels | Default | Thinking |
-|---|---|---|---|
-| Claude Fable 5.1, Mythos 5.1, Opus 5, Sonnet 5.5 | low, medium, high, xhigh, max (no off) | high | adaptive; per-message effort (beta `mid-conversation-output-config-2026-07-01`, with `thinking-binding-controls-2026-08-01`) |
-| Claude Opus 5.5, Haiku 5.5 | low … max (no off) | **medium** | as above |
-| Claude Fable 5, Mythos 5 | low … max (no off) | high | adaptive, effort in `output_config` (no per-message effort: 400) |
-| Claude Sonnet 5 | off, low … max | high | adaptive; off is `thinking: disabled` |
-| Claude Opus 4.8, 4.7 | off, low … max | off (no `thinking` means none) | adaptive; off is `disabled` |
-| Claude Opus 4.6, Sonnet 4.6 | off, low, medium, high, max (no xhigh) | off | adaptive |
-| Claude Opus 4.5, Sonnet 4.5, Haiku 4.5 and older 4.x | off, low 2048, medium 8192, high 16384, max 32768 tokens | off | `thinking: {type: enabled, budget_tokens}` with interleaved thinking |
-
-Decisions: Opus 5.5 rejects `disabled` at every effort. Haiku 5.5 accepts `disabled` up to `high` but then refuses
-per-message effort and `block_binding`, and Sonnet 5.5's off form (`between_tools`) refuses per-message effort too;
-Opus 5 accepts `disabled` up to `high`, but Anthropic advises lowering effort instead. Rainy keeps per-message effort,
-which holds the prompt cache when the level changes, and offers no off on these models. `display: summarized` is sent
-because the default (`omitted`) streams empty thinking.
-
-### OpenAI (Chat Completions `reasoning_effort`, Responses `reasoning.effort`)
-
-| Models | Levels | Default |
+| Models | Levels | Start |
 |---|---|---|
-| gpt-6-astra, gpt-6.1-sol | low, medium, high, xhigh, max (no off) | medium |
-| gpt-6.1-terra, gpt-6-sol, gpt-6-luna, gpt-5.6 (sol, terra, luna, cyber) | off (`none`), low … max | medium |
-| gpt-5.5 | off, low, medium, high, xhigh | medium |
-| gpt-5.5-pro | medium, high, xhigh | high |
-| gpt-5.4-pro, gpt-5.2-pro | medium, high, xhigh | medium |
-| gpt-5.4 (mini, nano), gpt-5.2 | off, low, medium, high, xhigh | off |
-| gpt-5.3-codex | low, medium, high, xhigh | medium |
-| gpt-5.1 | off, low, medium, high | off |
-| gpt-5, gpt-5-mini, gpt-5-nano | minimal, low, medium, high (no off) | medium |
-| gpt-5-pro | high only | high |
-| o-series, gpt-oss | low, medium, high | medium |
-| gpt-4.1, gpt-4o, chat-latest | no reasoning control | — |
+| grok-5-beta | low, medium, high, max | medium |
+| grok-4.7, grok-4.6 | low, medium, high, xhigh | high |
+| grok-4.5, grok-build-latest | low, medium, high | high |
+| grok-4.3 | off, low, medium | low |
+| grok-4.20 reasoning and multi-agent | fixed reasoning | — |
+| grok-3, non-reasoning variants | no control | — |
 
-Not handled: OpenAI requires the Responses API for tool calls on GPT-6 Astra and 6.1 Sol and allows tools on Chat
-Completions only with `none` for GPT-5.6 and GPT-6 Sol and Luna (Azure states this as an error). Rainy's API models use
-Responses by default; a profile set to Chat Completions for these models fails on tools.
+Rainy uses the [reasoning guide](https://docs.grok.com/developers/model-capabilities/text/reasoning)
+where the [4.3 model page](https://docs.grok.com/developers/models/grok-4.3) lists extra values.
+4.5 treats xhigh as high. On 4.20 multi-agent, effort changes the number of agents.
+Rainy leaves effort unset on xAI's [deprecated Messages endpoint](https://docs.grok.com/developers/rest-api-reference/inference/legacy).
 
-### DeepSeek
+### Ant Ling and Ring (百灵)
 
-| Models | Levels | Default |
+| Models | Levels | Start |
 |---|---|---|
-| deepseek-flash (V4.1 Flash), deepseek-v4-pro, deepseek-v4-flash, other deepseek ids | off, low, high, max | high |
-| deepseek-r1 (other hosts) | always reasons, no control | — |
+| Ling 3.0 Tiny, Flash and Flash VL, 3.1 Flash, 3.2 Air and Flash, 3.3 Flash | off, on | on |
+| Ling 1T, 2.5 and 2.6 | no control | — |
+| Ring-2.6-1T | high, xhigh | high |
+| Ring-1T, Ring-2.5-1T | fixed reasoning | — |
 
-Chat Completions: `thinking: {type}` and `reasoning_effort` (DeepSeek maps minimal to low, medium and xhigh to high);
-Responses: `reasoning.effort` none/low/high/max; Anthropic format: `thinking` and `output_config.effort`. With tools,
-every earlier `reasoning_content` must be sent back (Rainy does). The DeepSeek preset keeps Rainy's own default, `max`.
+Ling uses `thinking.type` (`enabled` or `disabled`) on [Chat](https://developer.ant-ling.com/en/docs/api-reference/chat/openai/)
+and [Messages](https://developer.ant-ling.com/zh-CN/docs/api-reference/chat/anthropic/). On the official endpoint,
+Rainy limits the 3.3 Flash switch to Chat and offers no Responses controls. [Local Ling](https://huggingface.co/inclusionAI/Ling-3.3-flash)
+uses `chat_template_kwargs.enable_thinking` by default. The [Ring effort rules](https://developer.ant-ling.com/en/docs/tutorials/effort)
+remain available for saved profiles and other deployments after [retirement](https://developer.ant-ling.com/en/docs/models/deprecation/).
 
-### Qwen
+### StepFun (阶跃星辰)
 
-| Models | Levels | Default |
+| Models | Levels | Start |
 |---|---|---|
-| qwen3.8-max, qwen3.8-flash, qwen3.8-27b, qwen3.8-omni-flash | off, low, medium, xhigh | xhigh |
-| qwen3.8-2.4t-a95b | low, medium, xhigh (no off) | xhigh |
-| qwen3.5 – 3.7 (plus, flash, max, open models), qwen3-* | off, low 4096, medium 16384 tokens (`thinking_budget`), high = the model's own amount | high |
-| qwen3.7-max-preview, qwen3.7-max-2026-05-17 | low, medium, high as above (no off) | high |
-| qwen-plus, qwen-flash, qwen-turbo | as qwen3.5 | off |
-| qwq, qvq | always reason | — |
-| qwen3-coder, qwen-max, qwen2.x | no reasoning control | — |
+| step-5 | low … max | high |
+| step-5-preview, step-3.7-flash | low, medium, high | medium |
+| step-3.5-flash-2603 | low, high | high |
+| step-3.5-flash, step-3 | fixed reasoning | — |
 
-Qwen3.5–3.7 have no named grades; Rainy uses the budgets DashScope gives Qwen3.8's low and medium. DashScope refuses an
-effort together with a budget, so one of them is sent. Local servers: llama.cpp reads `reasoning_effort` (`none` turns
-thinking off, other values go to the chat template, and Qwen3.8's template refuses `high` and `max`) and
-`chat_template_kwargs.enable_thinking`; vLLM and SGLang read `chat_template_kwargs.enable_thinking` (the `qwen`
-format); Ollama reads `reasoning_effort` as on or off. Over a local server or the Responses API, budget-only models
-only switch.
+StepFun [recommends](https://platform.stepfun.ai/docs/en/guides/developer/reasoning) high for everyday Step 5
+tasks and medium for the three-level models. Rainy chooses high on the 2603 snapshot. These are starting
+points. [Chat](https://platform.stepfun.ai/docs/en/api-reference/chat/chat-completion-create),
+[Messages](https://platform.stepfun.ai/docs/en/api-reference/chat/messages-create) and
+[Responses](https://platform.stepfun.ai/docs/en/api-reference/responses/responses-create) use the named effort
+fields above. Direct StepFun Responses uses plain assistant messages and omits reasoning history and the
+prompt cache key for these graded models. The DashScope route caps Step 5 at high.
 
-### Google Gemini (OpenAI-compatible endpoint, `reasoning_effort`)
+### MiniMax
 
-| Models | Levels | Default |
+| Models | Levels | Start |
 |---|---|---|
-| gemini-4-argon, gemini-3.8-flash | low, medium, high (no off) | medium |
-| gemini-3.6-flash | minimal, low, medium, high (no off) | medium |
-| gemini-3.5-flash-lite, gemini-3.1-flash-lite | minimal … high (no off) | minimal |
-| gemini-3-flash | minimal … high (no off) | high |
-| gemini-3.1-pro and other Gemini 3 | low, medium, high (no off) | high |
-| gemini-2.5-pro | low, medium, high (no off) | dynamic; Rainy shows medium |
-| gemini-2.5-flash | off (`none`), low, medium, high | dynamic; medium |
-| gemini-2.5-flash-lite | off, low, medium, high | off |
+| MiniMax-M4, M4-Highspeed, M3.1-Flash | low … max | max |
+| MiniMax-Internal-Model (Messages and Responses) | low … max | max |
+| MiniMax-M3 | off, on | on for Chat, off for Messages and Responses |
+| MiniMax-M2 series | fixed reasoning | — |
+| DeepSeek-Flash hosted by MiniMax | off, low … max | high |
 
-Not handled: Gemini 3 and later need the thought signature of each tool call
-(`tool_calls[].extra_content.google.thought_signature`) sent back on the next request; Rainy's Chat Completions
-reader does not keep it yet.
+[MiniMax M3](https://platform.minimax.cn/docs/guides/text-models-matrix) accepts a switch without depth
+control. Chat and Messages use `thinking.type` of `adaptive` or `disabled`. For [Responses](https://platform.minimax.io/docs/api-reference/responses-create)
+Rainy encodes on as `reasoning.effort=high` and off as `none`. The provider documents the off behavior
+but gives no specific on value for M3. The other [graded models](https://platform.minimax.io/docs/guides/text-generation)
+use named effort fields.
 
 ### Moonshot Kimi
 
-| Models | Levels | Default | Field |
+| Models | Levels | Start |
+|---|---|---|
+| kimi-k3.2-flash | low … max | max |
+| kimi-k3, kimi-k3.1-pro, kimi-k3.1-pro-highspeed | low, high, max | max |
+| kimi-k2.7-code, kimi-k2-thinking, kimi-thinking-preview | fixed reasoning | — |
+| kimi-k2.5, kimi-k2.6 | off, on | on |
+| Other K2, kimi-latest, moonshot-v1 | no control | — |
+
+[K3](https://platform.kimi.com/docs/guide/use-reasoning-effort) takes only the effort field.
+[K2.5 and K2.6](https://platform.kimi.com/docs/api/chat) use `thinking.type` on Chat and Messages.
+Local Chat deployments of those two models use `chat_template_kwargs.thinking` by default.
+
+The [Kimi Code subscription endpoint](https://www.kimi.com/en/help/kimi-code/models) uses short IDs.
+On `/coding/`, `k3.2-flash`, `k3.1-pro`, `k3.1-pro-highspeed`, `k3` and `k3-256k` offer low, high (default)
+and max. `kimi-for-coding` starts at max. `kimi-for-coding-highspeed` has fixed effort. Rainy leaves out
+off because the endpoint would reject it or route the request to a different model.
+
+### DeepSeek
+
+The [official service](https://api-docs.deepseek.com/guides/thinking_mode/) offers off, low, high and max for
+DeepSeek Flash and V4 Pro. It defaults to high. The Rainy Flash preset explicitly selects max. Chat uses
+`thinking.type` and `reasoning_effort`, Messages uses `thinking.type` and `output_config.effort`, and
+Responses uses `reasoning.effort` (off is `none`). Rainy maps minimal to low and both medium and xhigh to high.
+R1 on other hosts has fixed reasoning. See the MiniMax and DashScope sections for hosted variants.
+
+### Qwen
+
+| Models | Levels | Start |
+|---|---|---|
+| Qwen4 Max and 35B-A3B | off, low, high, xhigh | high |
+| Qwen3.8, qwen3.6-flash on Chat | off, low, medium, xhigh | xhigh |
+| Qwen3.8 2.4T-A95B | low, medium, xhigh. DashScope Responses also has off | xhigh |
+| Qwen3.7 Max Preview and 2026-05-17 | low, medium, high by budget | high |
+| Other hybrid Qwen3–3.7, including 3.7 Max 2026-05-20 and 2026-06-08 | off, low, medium, high by budget | high |
+| qwen-plus, qwen-flash, qwen-turbo | same budgets | off |
+| QwQ, QVQ, Qwen3 Thinking | fixed reasoning | — |
+| Qwen3 Instruct, Qwen3 Coder, qwen-max, Qwen2 | no control | — |
+
+Rainy uses 4,096 and 16,384 tokens as its low and medium budgets. High leaves the budget to the model.
+[DashScope](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions) accepts either
+`thinking_budget` or `reasoning_effort` in a request. Qwen3.8's explicit xhigh can allow 262,144 tokens,
+while omitting both parameters can leave the limit at 131,072.
+
+### Alibaba Cloud Model Studio (DashScope / 百炼)
+
+Use the full deployment ID. [Chat](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)
+normally sends `enable_thinking` only when a model supports off. MiniMax/MiniMax-M3 uses `thinking.type`
+instead. Compare [model availability](https://help.aliyun.com/zh/model-studio/deep-thinking/) and the
+[Responses reference](https://help.aliyun.com/zh/model-studio/compatibility-with-openai-responses-api).
+
+| Deployment | Levels | Start |
+|---|---|---|
+| `kimi-k3.1-pro` | off, low, medium, high, max | max |
+| `kimi-k3` | off, low, high, max | max |
+| `kimi/kimi-k3`, `kimi/kimi-k3.1-pro` and its highspeed variant | max only | max |
+| `kimi-k2.5`, `kimi-k2.6` | off, on | off (on with the `kimi/` prefix) |
+| `stepfun/step-5`, `stepfun/step-5-preview`, `stepfun/step-3.7-flash` | low, medium, high | high for Step 5, medium for the others |
+| `antdigital/ling-3.1-flash`, `antdigital/ling-3.2-air`, `xing/xing4.1-preview` | off, on | on |
+| `glm-5.4`, `glm-5.3`, `glm-5.3-prime` | low, high, max | max |
+| `glm-5.2`, `glm-5.2-fast-preview`, `deepseek-v4-pro` | off, high, max | high for Chat and Responses, max for Messages |
+| `glm-5.1`, `glm-5` on Chat | off, high, xhigh | high |
+| `siliconflow/deepseek-v3.2`, `vanchin/deepseek-v3.2-think`, either provider's V3.1 Terminus | off, on | off |
+
+For `deepseek-v4-pro`, a saved xhigh resolves to max. Four-level V4 snapshots such as `deepseek-v4-pro-0813`
+resolve xhigh to high on Chat and max on DashScope Responses.
+
+### Anthropic Claude
+
+| Models | Levels | Start | Messages mode |
 |---|---|---|---|
-| kimi-k3, kimi-k3.1-pro | low, high, max (no off) | max | `reasoning_effort`; Responses `reasoning.effort`; Messages `output_config.effort` |
-| kimi-k2.6 | off, on | on | `thinking: {type}` |
-| kimi-k2.7-code | always reasons | — | — |
+| Opus 5.6, Sonnet 5.6, Opus 5.5, Haiku 5.5 | low … max | medium | per-message effort |
+| Fable and Mythos 5.2 and 5.1, Opus 5, Sonnet 5.5 | low … max | high | per-message effort |
+| Fable 5, Mythos 5 | low … max | high | adaptive |
+| Sonnet 5 | off, low … max | high | adaptive |
+| Opus 4.8, 4.7 | off, low … max | off | adaptive |
+| Opus and Sonnet 4.6 | off, low, medium, high, max | off | adaptive |
+| Older supported Claude 4 and 3.7 models | off, low, medium, high, max | off | budgets of 2,048, 8,192, 16,384 and 32,768 tokens, subject to the output limit |
 
-### Zhipu GLM (`thinking: {type}`, `clear_thinking: false`)
+[Anthropic](https://platform.claude.com/docs/en/build-with-claude/effort) defaults to medium for the first row.
+Rainy's Opus and Haiku 5.5 presets select high. With [per-message effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message),
+the top-level effort stays high for prompt caching and the final effort message sets the active level.
+Rainy keeps adaptive thinking on in that mode. Opus and Sonnet 5.6 reject `thinking.type=disabled`.
+Anthropic's [OpenAI compatibility endpoint](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk)
+ignores `reasoning_effort`, so Rainy exposes Claude effort on the official service only over Messages.
 
-| Models | Levels | Default |
+### OpenAI
+
+| Models | Levels | Start |
 |---|---|---|
-| glm-5.3 (flash, flashx) | low, high, max (no off) | max |
-| glm-5.2 | off, high, max | max |
-| glm-5.1, glm-5, glm-5-turbo, glm-4.5 – 4.7 | off, on | on |
+| gpt-6.3-astra | low … max on Responses, low through xhigh on Chat | medium |
+| gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol, gpt-6-astra | low … max | medium |
+| gpt-6.1-terra, gpt-6-sol, gpt-6-luna, gpt-5.6 | off, low … max | medium |
+| gpt-5.5 | off, low through xhigh | medium |
+| gpt-5.5-pro | medium, high, xhigh | high |
+| gpt-5.4-pro, gpt-5.2-pro | medium, high, xhigh | medium |
+| gpt-5.4 including mini and nano, gpt-5.2 | off, low through xhigh | off |
+| gpt-5.3-codex | low through xhigh | medium |
+| gpt-5.1 | off, low, medium, high | off |
+| gpt-5, gpt-5-mini, gpt-5-nano | minimal through high | medium |
+| gpt-5-pro | high only | high |
+| o-series, gpt-oss | low, medium, high | medium |
+| gpt-4.1, gpt-4o, gpt-5-chat, chat-latest | no control | — |
 
-### xAI Grok (`reasoning_effort`, Responses `reasoning.effort`)
+[OpenAI](https://developers.openai.com/api/docs/guides/reasoning) documents that GPT-6.2 Astra and Sol
+reject `none` and GPT-6.3 Astra can reject `max` on Chat. Use Responses for tool calls on GPT-6 Astra and
+6.1 Sol. For [models](https://developers.openai.com/api/docs/models) lacking an explicit default,
+Rainy uses the starting point of the matching family.
 
-| Models | Levels | Default |
+### Google Gemini
+
+| Models | Levels | Start |
 |---|---|---|
-| grok-4.7, grok-4.6 | low, medium, high, xhigh (no off) | high |
-| grok-4.5 | low, medium, high | high |
-| grok-4.3 | off (`none`), low, medium, high, xhigh | low |
-| grok-4.20-*-reasoning, grok-build, grok-code-fast | always reason, nothing sent | — |
-| *-non-reasoning | no reasoning | — |
+| gemini-4-neon, gemini-4-hydrogen | low through xhigh | high |
+| gemini-helium | minimal through xhigh | high |
+| gemini-4-carbon, gemini-3.8-flash | low, medium, high | medium |
+| gemini-3.6-flash | minimal through high | medium |
+| gemini-3.5-flash-lite, gemini-3.1-flash-lite | minimal through high | minimal |
+| gemini-3.1-flash-lite-image | minimal, high | minimal |
+| gemini-3-flash-preview | minimal through high | high |
+| gemini-3.1-pro-preview | low, medium, high | high |
+| gemini-3-pro-preview | low, high | high |
+| gemini-2.5-pro | low, medium, high | medium approximates dynamic thinking |
+| gemini-2.5-flash | off, low, medium, high | medium approximates dynamic thinking |
+| gemini-2.5-flash-lite | off, low, medium, high | off |
 
-Before 4.3 Rainy sent no `reasoning_effort` to xAI, because Grok 4 refused it.
+The [OpenAI-compatible endpoint](https://aistudio.google.com/docs/openai#thinking) uses `reasoning_effort`.
+[Minimal](https://aistudio.google.com/docs/thinking#thinking-levels) can still involve thinking.
+Multi-step tool calls on newer Gemini models require [thought signatures](https://aistudio.google.com/docs/thought-signatures).
+Rainy's Chat reader does not yet replay `tool_calls[].extra_content.google.thought_signature`.
+
+### Zhipu GLM
+
+| Models | Levels | Start |
+|---|---|---|
+| GLM-5.4, 5.3 including Flash | low, high, max | max |
+| GLM-5.2 | off, high, max | max |
+| GLM-5.1, 5, 4.5–4.7 | off, on | on |
+
+[GLM Chat](https://docs.z.ai/api-reference/llm/chat-completion) uses `thinking.type` and sets
+`clear_thinking=false` when on. The graded models also take `reasoning_effort`.
+[5.4 and 5.3](https://docs.z.ai/guides/capabilities/thinking-mode) always think.
 
 ### Other services
 
-| Service | What Rainy sends |
+| Service | What Rainy sends on Chat |
 |---|---|
-| OpenRouter | The underlying model's levels (by the id after `vendor/`) as `reasoning.effort`; off is `none`, budgets are `reasoning.max_tokens`. Unknown models: off, low, medium, high |
-| Together AI | Hybrid models only switch (`reasoning.enabled`); gpt-oss takes `reasoning_effort` low/medium/high |
-| Cerebras | `reasoning_effort`; qwen-3.8-27b takes off, low, medium, high (default high) |
-| NVIDIA NIM | Nemotron and other models only switch, through `chat_template_kwargs.enable_thinking` |
-| Cloudflare Workers AI | `reasoning_effort` with the family's levels |
-| Ant Ling | Ling only switches (`thinking: {type}`); Ring always reasons |
-| Mistral | mistral-small-latest, mistral-medium-3.5, mistral-large-4: off (`none`) or high; Magistral always reasons |
+| [Mistral](https://docs.mistral.ai/resources/release-notes/2026-10-29-mistral-large-4-reasoning-effort-update) | Large 4 accepts low, medium or high and defaults to high. Small Latest and Medium 3 use off or high, starting at high. Magistral has fixed reasoning. |
+| [OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) | The underlying model's levels as `reasoning.effort`, `reasoning.enabled` for on, `reasoning.max_tokens` for budgets |
+| [Together AI](https://docs.together.ai/docs/inference/chat/reasoning) | `reasoning.enabled` for switches, `reasoning_effort` for gpt-oss |
+| [Cerebras](https://inference-docs.cerebras.ai/capabilities/reasoning) | `reasoning_effort`. Qwen3.8-27B uses off, low, medium or high, starting at high |
+| [NVIDIA NIM](https://docs.nvidia.com/nim/large-language-models/1.12.0/reasoning-model.html), local Qwen format | `chat_template_kwargs.enable_thinking`. Local models with named levels also send `reasoning_effort` |
+| [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) | `reasoning_effort` with the model's levels |
 
-### Models Rainy does not know
+### Unknown models
 
-A profile with a reasoning level gets: over Chat Completions `reasoning_effort` off/low/medium/high (default medium), or
-off/low/high/max with the `deepseek` format, or an off/on switch with the `qwen` format or on a switch-only service;
-over Responses `reasoning.effort` off/low/medium/high; over Anthropic Messages a thinking budget (off, 2048, 8192,
-16384, 32768 tokens; default off). A profile without a level gets no reasoning parameter.
-
-## Ambiguities
-
-- **GPT-6 Astra's default** (medium) is stated only by OpenAI staff on the community forum, not in the docs. The
-  defaults of gpt-5.2-pro and gpt-oss, and the levels of o3-pro and gpt-5.6-cyber, are not documented; Rainy uses the
-  neighbouring models'.
-- **DeepSeek** lists `none` as an effort on its API reference but not in its thinking guide, which mentions an `ultra`
-  alias of `max` instead; Rainy turns thinking off with `thinking.type` on Chat Completions and `none` on Responses.
-  Third-party pages say xhigh maps to max; DeepSeek's own pages say high (Rainy resolves xhigh to max, as for any tie).
-- **Qwen3.8**: DashScope's pages disagree on whether `preserve_thinking` defaults on for 3.8 max and flash, and an
-  explicit `xhigh` budget (262144) differs from the unset default (131072).
-- **GLM**: the thinking guide says GLM-5.x and 4.7 think by default, the API reference that they decide per request;
-  z.ai and bigmodel.cn disagree on whether the switch starts at 4.5 or 4.6.
-- **Gemini**: the compatibility table has no columns for 3.8 Flash, 3.6 Flash and 3.1 Pro; a Google engineer wrote on
-  the forum that `none` gives minimal thinking on 3.6 Flash, while the docs say Gemini 3 cannot turn thinking off.
-- **xAI**: grok-4.5's model page lists xhigh, its reasoning guide treats xhigh as high; grok-4.3's page lists five
-  levels and the retirement guide four.
-- **Mistral**'s default effort is not documented; Rainy assumes high.
-- **Claude** facts come from Anthropic's API reference as bundled with Claude Code (cached 2026-10-06), which mirrors
-  the effort, adaptive-thinking and migration pages below.
-
-## Sources (read 2026-10-28)
-
-- Anthropic: [Effort](https://platform.claude.com/docs/en/build-with-claude/effort),
-  [Adaptive thinking](https://platform.claude.com/docs/en/build-with-claude/adaptive-thinking),
-  [Extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking),
-  [Migration guide](https://platform.claude.com/docs/en/about-claude/models/migration-guide),
-  [Models overview](https://platform.claude.com/docs/en/about-claude/models/overview).
-- OpenAI: [Reasoning models](https://developers.openai.com/api/docs/guides/reasoning),
-  [Using GPT-6](https://developers.openai.com/api/docs/guides/latest-model),
-  [Create chat completion](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create),
-  [Function calling](https://developers.openai.com/api/docs/guides/function-calling),
-  [Models](https://developers.openai.com/api/docs/models) and each model's page under it,
-  [Deprecations](https://developers.openai.com/api/docs/deprecations), `openai-python`
-  `src/openai/types/shared/reasoning_effort.py` (v3.40.0: none, minimal, low, medium, high, xhigh, max),
-  [forum: GPT-6 Astra's default](https://community.openai.com/t/what-is-the-default-level-of-reasoning-for-gpt-6-astra/1408343),
-  [Azure OpenAI reasoning models](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/reasoning).
-- DeepSeek: [Thinking mode](https://api-docs.deepseek.com/guides/thinking_mode),
-  [Create chat completion](https://api-docs.deepseek.com/api/create-chat-completion),
-  [Models & pricing](https://api-docs.deepseek.com/quick_start/pricing), [Change log](https://api-docs.deepseek.com/updates),
-  [Responses API](https://api-docs.deepseek.com/guides/responses_api),
-  [Anthropic API](https://api-docs.deepseek.com/guides/anthropic_api) (English and Chinese).
-- Qwen / Alibaba Cloud Model Studio: [深度思考](https://help.aliyun.com/zh/model-studio/deep-thinking),
-  [Deep thinking](https://www.alibabacloud.com/help/en/model-studio/deep-thinking),
-  [OpenAI 兼容 Chat](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions),
-  [OpenAI 兼容 Responses](https://help.aliyun.com/zh/model-studio/compatibility-with-openai-responses-api),
-  [文本生成模型](https://help.aliyun.com/zh/model-studio/text-generation-model/),
-  [模型价格](https://help.aliyun.com/zh/model-studio/model-pricing); model cards and chat templates of Qwen3-32B,
-  Qwen3.5-27B, Qwen3.6-27B and Qwen3.8-27B on Hugging Face.
-- Local servers: "Reasoning Outputs" on [docs.vllm.ai](https://docs.vllm.ai) (latest and stable), llama.cpp
-  (`github.com/ggml-org/llama.cpp`) `tools/server/README.md` and `common/chat.cpp`, SGLang's "Reasoning Parser" and
-  "Thinking Budget" pages, Ollama `docs/api/openai-compatibility.mdx`.
-- Google: [OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai),
-  [Gemini thinking](https://ai.google.dev/gemini-api/docs/thinking),
-  [Thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures),
-  [Gemini 3](https://ai.google.dev/gemini-api/docs/gemini-3), [Models](https://ai.google.dev/gemini-api/docs/models).
-- Moonshot: [思考模型](https://platform.kimi.com/docs/guide/use-thinking-models),
-  [推理强度](https://platform.kimi.com/docs/guide/use-reasoning-effort.md),
-  [Chat Completions](https://platform.kimi.com/docs/api/chat.md), [模型列表](https://platform.kimi.com/docs/models.md),
-  [Responses](https://platform.kimi.com/docs/api/responses.md), [Messages](https://platform.kimi.com/docs/api/messages.md).
-- Zhipu: [Thinking mode](https://docs.z.ai/guides/capabilities/thinking-mode.md),
-  [Chat completion](https://docs.z.ai/api-reference/llm/chat-completion.md), and the same pages on
-  [docs.bigmodel.cn](https://docs.bigmodel.cn).
-- xAI: [Reasoning](https://docs.x.ai/developers/model-capabilities/text/reasoning),
-  [Models](https://docs.x.ai/developers/models) and the grok-4.7, 4.6, 4.5, 4.3 and 4.20 model pages,
-  [May 15 retirement](https://docs.x.ai/developers/migration/may-15-retirement).
-- OpenRouter: [Reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens),
-  [API parameters](https://openrouter.ai/docs/api_reference/parameters).
-- Others: [Together reasoning](https://docs.together.ai/docs/inference/chat/reasoning),
-  [Cerebras reasoning](https://inference-docs.cerebras.ai/capabilities/reasoning),
-  [NVIDIA NIM reasoning models](https://docs.nvidia.com/nim/large-language-models/1.12.0/reasoning-model.html),
-  [Cloudflare OpenAI compatibility](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/),
-  [Ant Ling OpenAI API](https://developer.ant-ling.com/en/docs/api-reference/chat/openai/),
-  [Mistral reasoning](https://docs.mistral.ai/studio/conversations/reasoning).
+An unknown model without a configured level gets no reasoning parameter. With a configured level Rainy
+uses off, low, medium and high for generic Chat and Responses, starting at medium. On an unknown service
+using this fallback, off omits the field, so the server's own default applies. Chat's DeepSeek format uses
+off, low, high and max. Switch-only formats offer off and on. Unknown Messages models use the Claude
+budget choices and start at off. These fallbacks depend on what the server accepts.

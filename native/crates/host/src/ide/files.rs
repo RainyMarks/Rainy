@@ -2,6 +2,8 @@
 //! `files-search.ts`, `directories.ts`). Every path is resolved again right before it is used, so a link swapped in
 //! after a check cannot lead outside the project.
 
+mod single;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -40,6 +42,8 @@ pub struct Workspace {
     pub workspace_id: String,
     pub root: PathBuf,
     pub root_id: String,
+    /// A single-file view can resolve only this leaf and never participates in project lookup.
+    single_name: Option<String>,
 }
 
 /// Validated destination for a streamed upload (`POST /rainy/ide/upload`).
@@ -137,6 +141,7 @@ fn file_name(path: &str) -> &str {
 /// The editor's file service.
 pub struct Files {
     projects: Arc<Projects>,
+    single_files: Mutex<HashMap<String, PathBuf>>,
     deletions: Mutex<Vec<(String, Deletion)>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Directories of the files a change check observed, so they can be watched.
@@ -146,18 +151,26 @@ pub struct Files {
 }
 
 impl Files {
+    pub(super) fn is_single_id(id: &str) -> bool {
+        id.starts_with(single::PREFIX)
+    }
+
     pub fn new(
         projects: Arc<Projects>,
         on_changes_checked: impl Fn(&str, &str, Vec<PathBuf>) + Send + Sync + 'static,
         git_environment: impl Fn(&Path) -> BTreeMap<String, String> + Send + Sync + 'static,
     ) -> Self {
-        Self { projects, deletions: Mutex::default(), locks: Mutex::default(), on_changes_checked: Box::new(on_changes_checked), git_environment: Box::new(git_environment) }
+        Self {
+            projects, single_files: Mutex::default(), deletions: Mutex::default(), locks: Mutex::default(),
+            on_changes_checked: Box::new(on_changes_checked), git_environment: Box::new(git_environment),
+        }
     }
 
     /// One folder of a registered project, checked right now.
     pub fn resolve_workspace(&self, workspace_id: &str, root_id: Option<&str>) -> HostResult<Workspace> {
+        if Self::is_single_id(workspace_id) { return Err(single::outside()); }
         let root = self.projects.resolve_root(workspace_id, root_id)?;
-        Ok(Workspace { workspace_id: workspace_id.to_owned(), root: PathBuf::from(root.path), root_id: root.root_id })
+        Ok(Workspace { workspace_id: workspace_id.to_owned(), root: PathBuf::from(root.path), root_id: root.root_id, single_name: None })
     }
 
     fn lock(&self, workspace_id: &str) -> Arc<Mutex<()>> {
@@ -169,6 +182,15 @@ impl Files {
         let op = request["op"].as_str().unwrap_or_default();
         let text = |name: &str| request.get(name).and_then(Value::as_str);
         let required = |name: &str| text(name).ok_or_else(|| HostError::invalid("The IDE file request contains invalid fields."));
+        if op == "files.openSingle" {
+            if !request["workspaceId"].is_null() || !request["rootId"].is_null() {
+                return Err(single::outside());
+            }
+            return self.open_single(required("path")?);
+        }
+        if let Some(id) = text("workspaceId").filter(|id| Self::is_single_id(id)) {
+            return self.handle_single(id, op, request);
+        }
         match op {
             "directories.list" => return list_directories(text("path"), request["showHidden"].as_bool().unwrap_or(false)),
             "directories.create" => return create_directory(required("path")?),
@@ -235,9 +257,16 @@ impl Files {
     }
 
     fn observe(&self, workspace: &Workspace, path: &str, allow_root: bool, allow_outside: bool) -> HostResult<Observation> {
+        if let Some(name) = &workspace.single_name && path != name {
+            return Err(single::outside());
+        }
         let absolute = self.checked_path(workspace, path, allow_root)?;
-        let info = ifs::lstat(&absolute)?.ok_or_else(gone)?;
-        let target = ifs::resolve(&absolute)?;
+        let (info, reparse) = ifs::lstat_with_reparse(&absolute)?.ok_or_else(gone)?;
+        let target = if workspace.single_name.is_some() {
+            single::checked_target(&absolute, &info, reparse)?
+        } else {
+            ifs::resolve(&absolute)?
+        };
         let outside = !contains(&workspace.root, &target);
         if outside && !allow_outside {
             return Err(HostError::new("outside-workspace", l("所选链接指向项目之外。", "The selected link points outside the workspace.")));
@@ -354,7 +383,12 @@ impl Files {
 
     /// A regular file of a project opened for streaming its bytes to a viewer, checked against its observation.
     pub fn open_bytes(&self, workspace_id: &str, root_id: Option<&str>, path: &str) -> HostResult<(std::fs::File, u64, String)> {
-        let workspace = self.resolve_workspace(workspace_id, root_id)?;
+        let workspace = if Self::is_single_id(workspace_id) {
+            if root_id.is_some() { return Err(single::outside()); }
+            self.single_workspace(workspace_id)?
+        } else {
+            self.resolve_workspace(workspace_id, root_id)?
+        };
         let observation = self.observe(&workspace, path, false, false)?;
         let Some(target) = observation.target_info.filter(|info| info.kind == Kind::File) else {
             return Err(ifs::not_file());
@@ -497,6 +531,9 @@ impl Files {
         let Some(target) = observed.target_info.as_ref().filter(|_| observed.version == current["version"]) else {
             return Err(stale(Some(&observed.version)));
         };
+        if workspace.single_name.is_some() && std::fs::metadata(&observed.target)?.permissions().readonly() {
+            return Err(HostError::new("read-only", l("所选文件是只读的。", "The selected file is read-only.")));
+        }
         if let Err(error) = ifs::write(&observed.target, raw.as_bytes(), Intent::ReplaceIfVersion(&target.version)) {
             if error.code == "version-conflict" {
                 return Err(stale(self.observe(workspace, path, false, false).ok().map(|observation| observation.version).as_deref()));
@@ -675,7 +712,10 @@ impl Files {
                 Err(error) => return Err(error),
             }
         }
-        (self.on_changes_checked)(&workspace.workspace_id, &workspace.root_id, directories);
+        // A standalone tab polls just its file. Watching the containing directory would leak sibling activity.
+        if workspace.single_name.is_none() {
+            (self.on_changes_checked)(&workspace.workspace_id, &workspace.root_id, directories);
+        }
         Ok(Value::Array(result))
     }
 

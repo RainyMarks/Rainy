@@ -145,13 +145,39 @@ pub(super) fn external_default_selection(agent: &ExternalAgentStatus, model_id: 
         .or_else(|| agent.models.iter().find(|m| m.is_default == Some(true)).map(|m| m.id.clone()))
         .or_else(|| agent.models.first().map(|m| m.id.clone()))
         .unwrap_or_else(|| "default".to_owned());
-    let thinking = agent
-        .models
-        .iter()
-        .find(|m| m.id == model)
-        .and_then(|m| m.default_effort.clone())
-        .or_else(|| agent.default_thinking.clone());
+    let thinking = match agent.models.iter().find(|m| m.id == model) {
+        Some(info) => info.preferred_effort(agent.default_thinking.as_deref()).map(str::to_owned),
+        None => agent.default_thinking.clone(),
+    };
     ModelSelection { provider: format!("external:{}", agent.kind), model, thinking }
+}
+
+fn builtin_selection(model: &ModelSetup, previous: Option<&str>) -> ModelSelection {
+    let level = model.reasoning().choose(previous.or(model.thinking.as_deref()));
+    ModelSelection {
+        provider: model.provider.clone(),
+        model: model.model.clone(),
+        thinking: level.map(|value| value.as_str().to_owned()),
+    }
+}
+
+#[::core::prelude::v1::test]
+fn switching_models_uses_the_destination_profiles_level() {
+    let model: ModelSetup = serde_json::from_value(json!({
+        "provider": "test", "baseURL": "http://127.0.0.1:10000/v1", "model":"gpt-5.5",
+        "api":"openai-completions", "local":true, "contextWindow":16000, "thinking":"high", "thinkingLevel":"xhigh"
+    })).unwrap();
+    let destination = ModelSetup { model: "gpt-5-mini".into(), thinking: Some("minimal".into()), ..model.clone() };
+    assert_eq!(builtin_selection(&model, None).thinking.as_deref(), Some("xhigh"));
+    assert_eq!(builtin_selection(&destination, None).thinking.as_deref(), Some("minimal"));
+    let mut history = crate::store::navigation::EffortHistory::default();
+    let key = crate::store::navigation::DraftKey { target: "local".into(), session: Some("a".into()), route: Default::default(), team: false };
+    history.remember(key.clone(), builtin_selection(&model, Some("off")));
+    let previous = history.get(&key, &model.provider, &model.model);
+    assert_eq!(builtin_selection(&model, previous).thinking.as_deref(), Some("off"));
+    assert_eq!(history.get(&key, &model.provider, &destination.model), None);
+    assert_eq!(history.get(&crate::store::navigation::DraftKey { target: "other".into(), ..key.clone() }, &model.provider, &model.model), None);
+    assert_eq!(history.get(&crate::store::navigation::DraftKey { session: Some("b".into()), ..key }, &model.provider, &model.model), None);
 }
 
 pub(super) fn external_model_display(model_id: &str, agent: Option<&ExternalAgentStatus>, backend: &ExternalBackendRef, locale: Locale) -> String {
@@ -169,34 +195,18 @@ pub(super) fn external_model_display(model_id: &str, agent: Option<&ExternalAgen
     short_model_name(model_id, None)
 }
 
+fn external_level(raw: &str) -> Option<Level> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(Level::Off),
+        other => Level::parse(other),
+    }
+}
+
 fn parse_external_levels(efforts: &[String]) -> Vec<Level> {
-    let mut levels: Vec<Level> = efforts
-        .iter()
-        .filter_map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "none" | "off" => Some(Level::Off),
-            other => Level::parse(other),
-        })
-        .collect();
+    let mut levels: Vec<Level> = efforts.iter().filter_map(|raw| external_level(raw)).collect();
     levels.sort();
     levels.dedup();
     levels
-}
-
-fn resolve_external_level(levels: &[Level], requested: Option<&str>, default_level: Option<Level>) -> Option<Level> {
-    if levels.is_empty() {
-        return None;
-    }
-    let parsed = requested.and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Some(Level::Off),
-        other => Level::parse(other),
-    });
-    if let Some(level) = parsed.or(default_level) {
-        if levels.contains(&level) {
-            return Some(level);
-        }
-        return levels.iter().copied().min_by_key(|candidate| (*candidate as i32 - level as i32).abs());
-    }
-    levels.first().copied()
 }
 
 /// The model the composer sends with: the chat's, or the one new chats start with.
@@ -238,12 +248,10 @@ pub(super) fn model_state(store: &Entity<Store>, chat: Option<&Entity<ChatModel>
         let info = agent.and_then(|a| a.models.iter().find(|m| m.id == current.model));
         let levels = info.map(|m| parse_external_levels(&m.reasoning_efforts)).unwrap_or_default();
         let default_level = info
-            .and_then(|m| m.default_effort.as_deref())
-            .or_else(|| agent.and_then(|a| a.default_thinking.as_deref()))
-            .and_then(Level::parse)
-            .filter(|lvl| levels.contains(lvl))
-            .or_else(|| levels.first().copied());
-        let level = resolve_external_level(&levels, current.thinking.as_deref(), default_level);
+            .and_then(|m| m.preferred_effort(agent.and_then(|a| a.default_thinking.as_deref())))
+            .and_then(external_level);
+        let level = current.thinking.as_deref().and_then(external_level)
+            .filter(|level| levels.contains(level)).or(default_level);
         let display = external_model_display(&current.model, agent, &backend, locale);
         let badge = external_badge_label(&backend, locale);
         return Some(ModelState {
@@ -934,11 +942,7 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
             row_idx += 1;
             let provider = format!("external:{}", agent.kind);
             let selected = state.current.provider == provider && state.current.model == ext_model.id;
-            let choice = ModelSelection {
-                provider,
-                model: ext_model.id.clone(),
-                thinking: ext_model.default_effort.clone().or_else(|| state.current.thinking.clone()),
-            };
+            let choice = external_default_selection(agent, Some(&ext_model.id));
             let title = ext_model
                 .display_name
                 .as_deref()
@@ -985,11 +989,15 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
         let is_first = rows.is_empty();
         rows.push(section_header(i18n::text(locale, "external.groupBuiltIn"), is_first));
         let in_external_session = session.is_some() && active_external_kind.is_some();
+        let route = store_ref.draft_key(false);
         for model in &models {
             let idx = row_idx;
             row_idx += 1;
             let selected = active_external_kind.is_none() && model.provider == state.current.provider && model.model == state.current.model;
-            let choice = ModelSelection { provider: model.provider.clone(), model: model.model.clone(), thinking: state.current.thinking.clone() };
+            let previous = store_ref.model_efforts.get(&route, &model.provider, &model.model);
+            let choice = builtin_selection(model, previous);
+            let leaving = state.current.clone();
+            let current_route = route.clone();
             let preset = presets
                 .iter()
                 .find(|preset| preset.model.provider == model.provider && preset.model.model == model.model)
@@ -1000,11 +1008,11 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
             } else {
                 format!("{} · {}", model.model, model.provider)
             };
-            // The level this model answers with: the chat's for the chosen one, its own default for the others.
+            // The badge previews the same level the click will select.
             let tag = colored_levels
                 .then(|| {
                     let reasoning = model.reasoning();
-                    let level = if selected { state.level } else { reasoning.choose(model.thinking.as_deref()) };
+                    let level = if selected { state.level } else { reasoning.choose(choice.thinking.as_deref()) };
                     let shows = reasoning.levels().count() > 1 || reasoning.always;
                     level.filter(|_| shows).map(|level| (thinking_label(locale, level, reasoning.toggle()), crate::ui::optics::look::level_color(level, theme, &[theme.popover])))
                 })
@@ -1048,6 +1056,9 @@ fn model_list(ctx: &CardContext<'_>, cx: &App) -> AnyElement {
                             set_model(&store, None, choice.clone(), window, cx);
                             popover.update(cx, |popover, cx| popover.dismiss(window, cx));
                         } else if !selected {
+                            if !leaving.provider.starts_with("external:") {
+                                store.update(cx, |store, _| store.model_efforts.remember(current_route.clone(), leaving.clone()));
+                            }
                             set_model(&store, session.clone(), choice.clone(), window, cx);
                         }
                     })

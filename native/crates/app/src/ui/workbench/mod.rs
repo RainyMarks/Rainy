@@ -59,6 +59,7 @@ use layout::{DEFAULT_SIZES, PaneGroup, Side, SideTabBounds, Sizes};
 /// or redundant Win32 foreground/taskbar calls.
 #[derive(PartialEq, Eq)]
 struct StoreFingerprint {
+    peers: Vec<(String,bool)>,
     phase: PhaseKey,
     target_id: Option<String>,
     target_label: Option<String>,
@@ -68,6 +69,7 @@ struct StoreFingerprint {
     swapping_target: Option<SharedString>,
     ssh_reconnect: (u8, u8, u8, u64),
     selected: Option<String>,
+    selections: u64,
     selected_title: Option<String>,
     selected_has_swarm: bool,
     locale: Locale,
@@ -107,6 +109,7 @@ impl StoreFingerprint {
         let selected_has_swarm = summary.is_some_and(|s| s.swarm.is_some() || store.has_team(&s.id));
         Self {
             phase,
+            peers: store.other_targets().into_iter().filter(|peer|peer.connected).map(|peer|(peer.target.id().to_owned(),peer.online)).collect(),
             target_id,
             target_label,
             connection: store.connection,
@@ -115,6 +118,7 @@ impl StoreFingerprint {
             swapping_target: store.swapping_target.clone(),
             ssh_reconnect,
             selected: store.selected.clone(),
+            selections: store.selections,
             selected_title,
             selected_has_swarm,
             locale: store.locale(),
@@ -603,6 +607,10 @@ impl Workbench {
     /// Show a tool: in Agent mode in the panel beside the conversation; in IDE mode the editor is always there, and the
     /// terminals are in the bottom panel.
     pub fn show_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if tool == Tool::Files && self.sidebar_peek {
+            self.sidebar_peek = false;
+            cx.notify();
+        }
         if !self.agent() {
             if tool == Tool::Terminal {
                 self.bottom_visible = true;
@@ -615,6 +623,7 @@ impl Workbench {
             return;
         }
         self.tool = Some(tool);
+        self.ide.update(cx, |ide,cx| ide.set_files_visible(tool == Tool::Files, cx));
         self.dock_changes(cx);
         self.sync_panel_visibility(None, cx);
         cx.notify();
@@ -634,6 +643,7 @@ impl Workbench {
 
     pub(super) fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tool = None;
+        self.ide.update(cx, |ide,cx| ide.set_files_visible(false, cx));
         self.dock_changes(cx);
         self.sync_panel_visibility(Some(window), cx);
         self.chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
@@ -680,9 +690,15 @@ impl Workbench {
     }
 
     /// Where Agent mode's sidebar and panel go in this window.
-    fn agent_fit(&self, window: &Window) -> Fit {
+    fn agent_fit(&self, window: &Window, cx: &App) -> Fit {
         let width = f32::from(window.viewport_size().width);
-        agent::fit(width, self.layout.sidebar.then_some(self.layout.sidebar_width), self.tool.map(|_| self.layout.panel_width))
+        let ide = self.ide.read(cx);
+        let preferred = self.tool.map(|tool| {
+            if tool == Tool::Files && self.layout.panel_width <= 0. && ide.active.as_ref().is_some_and(|key| ide.single_file(key).is_some()) {
+                (width * 0.60).min(960.)
+            } else { self.layout.panel_width }
+        });
+        agent::fit(width, self.layout.sidebar.then_some(self.layout.sidebar_width), preferred)
     }
 
     /// Show or hide the sidebar of Agent mode, or the file pane of IDE mode (Ctrl+B).
@@ -695,12 +711,12 @@ impl Workbench {
         }
         if self.sidebar_peek {
             self.sidebar_peek = false;
-        } else if self.agent_fit(window).sidebar.is_some() {
+        } else if self.agent_fit(window, cx).sidebar.is_some() {
             self.layout.sidebar = false;
             self.save_layout(cx);
         } else if !self.layout.sidebar {
             self.layout.sidebar = true;
-            self.sidebar_peek = self.agent_fit(window).sidebar.is_none();
+            self.sidebar_peek = self.agent_fit(window, cx).sidebar.is_none();
             self.save_layout(cx);
         } else {
             self.sidebar_peek = true;
@@ -711,7 +727,7 @@ impl Workbench {
     /// Bring up the chat sidebar with the cursor in its search field (Ctrl+Alt+K).
     fn search_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent() {
-            if self.agent_fit(window).sidebar.is_none() {
+            if self.agent_fit(window, cx).sidebar.is_none() {
                 self.sidebar_peek = true;
             }
         } else {
@@ -791,7 +807,7 @@ impl Render for Workbench {
         let agent_mode = self.agent();
         let phase = self.render_phase(cx);
         let (body, title_bar, status_bar, toast_width) = if agent_mode {
-            let fit = self.agent_fit(window);
+            let fit = self.agent_fit(window, cx);
             let body = phase.unwrap_or_else(|| self.render_agent_body(fit, window, cx));
             (body, self.render_agent_title_bar(fit, cx).into_any_element(), None, 382.)
         } else {
@@ -988,6 +1004,9 @@ impl Render for Workbench {
                     crate::ui::navigation::open_picker(window, cx);
                 }
             }))
+            .on_action(|_: &crate::ui::ide::OpenFile, window, cx| crate::launch::choose_files(window, cx))
+            .on_action(|_: &crate::ui::ide::NavigateBack, window, cx| crate::ui::navigation::travel(false, window, cx))
+            .on_action(|_: &crate::ui::ide::NavigateForward, window, cx| crate::ui::navigation::travel(true, window, cx))
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())

@@ -7,6 +7,8 @@ mod diff;
 mod execution_cfg;
 mod files;
 mod keys;
+mod resume;
+mod single;
 mod state;
 
 use std::collections::{BTreeSet, HashMap};
@@ -17,7 +19,7 @@ use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::*;
 use rainy_protocol::{
-    FileEntry, IdeFileDocument, IdeWorkspace, IdeWorkspaceState, RpcError, WorkspaceSelection,
+    FileEntry, IdeFileDocument, IdeWorkspace, IdeWorkspaceState, RpcError, SingleFileHandle,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -136,6 +138,10 @@ pub struct Ide {
     /// A delayed restore may only select a chat if navigation has not changed since it started.
     selection_epoch: u64,
     workspace_generation: u64,
+    opening_folder: u64,
+    project_saves: state::ProjectSaves,
+    singles: HashMap<String, SingleFileHandle>,
+    resume: resume::Recovery,
     /// Lists the shown directories again a moment after the Host reports changed files.
     pub(super) relist: Option<Task<()>>,
     /// Checks open files and listings every few seconds; asking also keeps the Host watching their folders.
@@ -177,8 +183,11 @@ impl Ide {
         let ide = cx.new(|cx| {
             cx.subscribe(&store, |this: &mut Ide, _, event: &crate::store::StoreEvent, cx| match event {
                 crate::store::StoreEvent::Host { name, data } => this.on_host_event(name, data, cx),
-                crate::store::StoreEvent::SelectionChanged if this.workspace.is_some() => this.schedule_state_save(cx),
-                crate::store::StoreEvent::SummariesChanged => this.restore_session(cx),
+                crate::store::StoreEvent::SelectionChanged => this.schedule_state_save(cx),
+                crate::store::StoreEvent::SummariesChanged => {
+                    this.restore_navigation(cx);
+                    this.restore_session(cx);
+                }
                 crate::store::StoreEvent::HostReconnected(rpc) => this.on_host_reconnected(rpc, cx),
                 _ => {}
             })
@@ -205,6 +214,10 @@ impl Ide {
                 pending_session: None,
                 selection_epoch: 0,
                 workspace_generation: 0,
+                opening_folder: 0,
+                project_saves: Default::default(),
+                singles: Default::default(),
+                resume: Default::default(),
                 reveals: HashMap::new(),
                 relist: None,
                 poll: None,
@@ -241,6 +254,11 @@ impl Ide {
     pub(super) fn location(&self, key: &str) -> Map<String, Value> {
         let (root, path) = split_key(key);
         let mut fields = Map::new();
+        if let Some(file) = self.single_file(key) {
+            fields.insert("workspaceId".into(), json!(file.workspace_id));
+            fields.insert("path".into(), json!(file.path));
+            return fields;
+        }
         fields.insert("workspaceId".into(), json!(self.workspace_id()));
         if let Some(root) = root {
             fields.insert("rootId".into(), json!(root));
@@ -258,17 +276,18 @@ impl Ide {
         self.relist = None;
         self.listings.clear();
         self.expanded.clear();
-        self.recovery.clear();
-        self.reads.clear();
-        self.tabs.clear();
+        // Loose tabs belong to the execution target and outlive a project change.
+        self.recovery.retain(|key, _| self.singles.contains_key(key));
+        self.reads.retain(|key, _| self.singles.contains_key(key));
+        self.tabs.retain(|key| self.singles.contains_key(key));
         self.diff_tabs.clear();
-        self.views.clear();
+        self.views.retain(|key, _| self.singles.contains_key(key));
         self.diffs.clear();
-        self.files.clear();
-        self.closing.clear();
+        self.files.retain(|key, _| self.singles.contains_key(key));
+        self.closing.retain(|key| self.singles.contains_key(key));
         self.reveals.clear();
         self.focus_next = None;
-        self.active = None;
+        self.active = self.active.take().filter(|key| self.singles.contains_key(key)).or_else(|| self.tabs.last().cloned());
         self.layout = None;
     }
 
@@ -298,106 +317,35 @@ impl Ide {
                 });
             }
         }));
-        let since = self.store.read(cx).selections;
-        let host = self.store.read(cx).host_generation;
-        let list = self.request::<Vec<IdeWorkspace>>(json!({ "op": "workspaces.list", "includeArchived": true }), cx);
-        let selection = self.request::<WorkspaceSelection>(json!({ "op": "state.selection.read" }), cx);
-        let default_workspace = self
-            .store
-            .read(cx)
-            .current_ssh_profile()
-            .and_then(|profile| profile.default_workspace)
-            .filter(|path| !path.trim().is_empty());
-        cx.spawn_in(window, async move |this, cx| {
-            let (list, selection) = (list.await, selection.await);
-            let shown = this.update_in(cx, |this, window, cx| {
-                if this.store.read(cx).host_generation != host { return (None, false); }
-                match list {
-                    Ok(workspaces) => this.set_projects(workspaces, cx),
-                    Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
-                }
-                if this.store.read(cx).selections != since { return (None, false); }
-                let selected = selection.ok().and_then(|selection| selection.workspace_id);
-                let shown = selected
-                    .as_ref()
-                    .and_then(|id| this.workspaces.iter().find(|w| w.workspace_id == *id).cloned())
-                    .map(|workspace| this.select_task(workspace, true, window, cx));
-                cx.notify();
-                (shown, selected.is_none() && this.workspaces.is_empty())
-            });
-            if let Ok((Some(shown), _)) = shown {
-                shown.await;
-            } else if let Ok((None, true)) = shown
-                && let Some(default_path) = default_workspace
-            {
-                let open = this.update_in(cx, |this, window, cx| this.open_folder_task(default_path, window, cx));
-                if let Ok(open) = open {
-                    let _ = open.await;
-                }
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.restored = true;
-                cx.emit(IdeEvent::Restored);
-            });
-        })
-        .detach();
+        self.begin_resume(window, false, cx);
     }
 
-    /// Re-synchronize workspaces, directory listings, and open files after an in-place Host swap or SSH reconnect.
-    fn on_host_reconnected(&mut self, rpc: &rainy_carrier::RpcClient, cx: &mut Context<Self>) {
+    fn on_host_reconnected(&mut self, _rpc: &rainy_carrier::RpcClient, cx: &mut Context<Self>) {
+        let Some(handle) = self.window else { return };
+        let same = self.resume.target == self.store.read(cx).target_id();
+        if same && self.resume.host == self.store.read(cx).host_generation && self.restored {
+            // A websocket repair on the same process keeps the file handles and dirty editors alive.
+            return;
+        }
+        if same {
+            self.keep_recovery(cx);
+            self.flush_state(cx);
+        }
+        self.restored = false;
+        self.singles.clear();
         self.workspaces.clear();
         self.workspace = None;
-        self.state = None;
         self.clear_workspace_state();
         self.error = None;
         self.loading = false;
         cx.emit(IdeEvent::WorkspaceChanged);
         cx.notify();
-
-        let Some(handle) = self.window else { return };
-        let since = self.store.read(cx).selections;
-        let host = self.store.read(cx).host_generation;
-        let keep = self.store.read(cx).selected.is_some() || self.store.read(cx).draft != Default::default();
-        let list = rpc.request::<Vec<IdeWorkspace>>("ide", json!({ "op": "workspaces.list", "includeArchived": true }));
-        let selection = rpc.request::<WorkspaceSelection>("ide", json!({ "op": "state.selection.read" }));
-        let default_workspace = self
-            .store
-            .read(cx)
-            .current_ssh_profile()
-            .and_then(|profile| profile.default_workspace)
-            .filter(|path| !path.trim().is_empty());
-        cx.spawn(async move |this: WeakEntity<Ide>, cx: &mut AsyncApp| {
-            let (list, selection) = (list.await, selection.await);
-            let Some(ide) = this.upgrade() else { return };
-            let next = handle.update(cx, |_, window, cx| {
-                ide.update(cx, |this, cx| {
-                    if this.store.read(cx).host_generation != host { return (None, false); }
-                    match list {
-                        Ok(workspaces) => this.set_projects(workspaces, cx),
-                        Err(error) => this.error = Some(ide_error(this.locale(cx), &error)),
-                    }
-                    if this.store.read(cx).selections != since { return (None, false); }
-                    let selected = this.store.read(cx).draft.workspace.clone().or_else(|| selection.ok().and_then(|selection| selection.workspace_id));
-                    let chosen = selected.and_then(|id| this.workspaces.iter().find(|w| w.workspace_id == id).cloned());
-                    let shown = chosen.map(|workspace| this.select_task(workspace, !keep, window, cx));
-                    cx.notify();
-                    (shown, !keep && this.workspace.is_none() && this.workspaces.is_empty())
-                })
+        let ide = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = ide.update(cx, |this, cx| this.begin_resume(window, same, cx));
             });
-            if let Ok((Some(shown), _)) = next {
-                shown.await;
-            } else if let Ok((None, true)) = next
-                && let Some(default_path) = default_workspace
-            {
-                let open = handle.update(cx, |_, window, cx| {
-                    ide.update(cx, |this, cx| this.open_folder_task(default_path, window, cx))
-                });
-                if let Ok(open) = open {
-                    let _ = open.await;
-                }
-            }
-        })
-        .detach();
+        });
     }
 
     fn set_projects(&mut self, workspaces: Vec<IdeWorkspace>, cx: &mut Context<Self>) {
@@ -424,6 +372,8 @@ impl Ide {
     }
 
     fn open_as(&mut self, path: String, carry: bool, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.opening_folder = self.opening_folder.wrapping_add(1);
+        let opening = self.opening_folder;
         let since = self.store.read(cx).selections;
         let generation = self.store.read(cx).host_generation;
         let request = self.request::<IdeWorkspace>(json!({ "op": "workspaces.open", "path": path }), cx);
@@ -438,13 +388,16 @@ impl Ide {
                         store.projects_changed(cx);
                     });
                     this.workspaces.push(workspace.clone());
-                    if this.store.read(cx).selections != since { return None; }
+                    if this.store.read(cx).selections != since || this.opening_folder != opening { return None; }
                     let id = workspace.workspace_id.clone();
                     let task = this.select_task(workspace, false, window, cx);
                     this.open_page(id, carry, cx);
                     Some(task)
                 }
                 Err(error) => {
+                    if this.opening_folder != opening || this.store.read(cx).host_generation != generation { return None; }
+                    use gpui_kit::component::WindowExt as _;
+                    window.push_notification(crate::ui::error_notification(cx, &error),cx);
                     this.error = Some(ide_error(this.locale(cx), &error));
                     cx.notify();
                     None
@@ -494,6 +447,7 @@ impl Ide {
         self.pending_session = None;
         self.selection_epoch = self.store.read(cx).selections;
         let epoch = self.selection_epoch;
+        let focus_epoch = self.resume.focus_epoch;
         self.clear_workspace_state();
         let generation = self.workspace_generation;
         self.loading = true;
@@ -501,7 +455,7 @@ impl Ide {
         cx.emit(IdeEvent::WorkspaceChanged);
         cx.notify();
         let id = workspace.workspace_id.clone();
-        let state = self.request::<IdeWorkspaceState>(json!({ "op": "state.read", "workspaceId": id }), cx);
+        let state = self.read_project_state(id.clone(), cx);
         let selection = self.request::<Value>(json!({ "op": "state.selection.save", "workspaceId": id }), cx);
         cx.spawn_in(window, async move |this, cx| {
             let state = state.await;
@@ -511,12 +465,20 @@ impl Ide {
                     return Vec::new();
                 }
                 this.loading = false;
+                if let Err(error) = &state { this.error = Some(ide_error(this.locale(cx), error)); }
                 let mut views = HashMap::new();
+                let mut diff_tabs = BTreeSet::new();
                 let (tabs, active, expanded, recovery) = match &state {
                     Ok(state) => {
                         let data = &state.data;
-                        let keyed = |entry: &Value| entry["path"].as_str().map(|path| this.key_of_stored(path, entry["rootId"].as_str()));
+                        let keyed = |entry: &Value| {
+                            let root = entry["rootId"].as_str();
+                            if root.is_some_and(|id| id.starts_with("file:")) { return None; }
+                            entry["path"].as_str().filter(|p| !p.contains('\0')).map(|path| this.key_of_stored(path, root))
+                        };
                         let tabs: Vec<String> = data["tabs"].as_array().into_iter().flatten().filter_map(keyed).collect();
+                        diff_tabs = data["tabs"].as_array().into_iter().flatten()
+                            .filter(|entry| entry["kind"] == "diff").filter_map(keyed).collect();
                         views = data["tabs"]
                             .as_array()
                             .into_iter()
@@ -533,8 +495,8 @@ impl Ide {
                     }
                     Err(_) => (Vec::new(), None, Vec::new(), HashMap::new()),
                 };
-                this.recovery = recovery;
-                this.views = views;
+                this.recovery.extend(recovery);
+                this.views.extend(views);
                 this.state = state.ok();
                 for root in workspace.roots() {
                     this.list(file_key("", Some(&root)), window, cx);
@@ -543,8 +505,19 @@ impl Ide {
                     this.expanded.insert(path.clone());
                     this.list(path, window, cx);
                 }
-                let reads: Vec<Task<()>> = tabs.iter().map(|key| this.open_task(key.clone(), false, window, cx)).collect();
-                this.active = active.filter(|key| tabs.contains(key)).or_else(|| tabs.first().cloned());
+                let mut reads = Vec::new();
+                for key in &tabs {
+                    if diff_tabs.contains(key) && !this.recovery.contains_key(key) {
+                        if !this.tabs.contains(key) { this.tabs.push(key.clone()); }
+                        this.diff_tabs.insert(key.clone());
+                        this.load_diff(key.clone(), window, cx);
+                    } else {
+                        reads.push(this.open_task(key.clone(), false, window, cx));
+                    }
+                }
+                if this.resume.focus_epoch == focus_epoch {
+                    this.active = active.filter(|key| tabs.contains(key)).or_else(|| tabs.first().cloned()).or_else(|| this.tabs.last().cloned());
+                }
                 // A project in team mode opens the shared conversation, even after inspecting a member chat.
                 let last = this.state.as_ref().and_then(|state| state.data["lastSessionId"].as_str().map(str::to_owned));
                 let skip = (!restore || this.store.read(cx).selections != epoch) | SKIP_LAST_CHAT.swap(false, Ordering::Relaxed);
@@ -556,51 +529,6 @@ impl Ide {
             });
             for read in reads.into_iter().flatten() {
                 read.await;
-            }
-        })
-    }
-
-    /// Open launched files and folders one after another (`openLaunched`).
-    pub fn open_launched(&mut self, launched: Vec<Launched>, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn_in(window, async move |this, cx| {
-            for entry in launched {
-                if entry.directory {
-                    let Ok(opened) = this.update_in(cx, |ide, window, cx| ide.open_folder_task(entry.path.clone(), window, cx)) else { return };
-                    opened.await;
-                    continue;
-                }
-                let Ok((current, holding)) = this.read_with(cx, |ide, _| (ide.key_from_absolute(&entry.path), holding_workspace(&ide.workspaces, &entry.path)))
-                else {
-                    return;
-                };
-                let read = if let Some(key) = current {
-                    this.update_in(cx, |ide, window, cx| ide.open_task(key, true, window, cx)).ok()
-                } else if let Some((workspace, key)) = holding {
-                    let id = workspace.workspace_id.clone();
-                    let Ok(shown) = this.update_in(cx, |ide, window, cx| {
-                        let task = ide.select_task(workspace, false, window, cx);
-                        ide.open_page(id.clone(), false, cx);
-                        task
-                    }) else { return };
-                    shown.await;
-                    this.update_in(cx, |ide, window, cx| (ide.workspace_id().as_deref() == Some(id.as_str())).then(|| ide.open_task(key, true, window, cx)))
-                        .ok()
-                        .flatten()
-                } else {
-                    let Ok(opened) = this.update_in(cx, |ide, window, cx| ide.open_folder_task(parent_directory(&entry.path), window, cx)) else { return };
-                    if !opened.await {
-                        continue;
-                    }
-                    this.update_in(cx, |ide, window, cx| {
-                        let name = entry.path.rsplit(['/', '\\']).next().unwrap_or(&entry.path).to_owned();
-                        let key = ide.key_from_absolute(&entry.path).unwrap_or(name);
-                        ide.open_task(key, true, window, cx)
-                    })
-                    .ok()
-                };
-                if let Some(read) = read {
-                    read.await;
-                }
             }
         })
     }
@@ -624,6 +552,7 @@ impl Ide {
 
     /// Where the language server of a file runs, and the file as the Host and the model see it.
     pub fn language_target(&self, key: &str) -> Option<crate::store::language::Target> {
+        if self.single_file(key).is_some() { return None; }
         let workspace = self.workspace.as_ref()?;
         let (root_id, relative) = split_key(key);
         let roots = workspace.roots();
@@ -663,7 +592,7 @@ impl Ide {
             return;
         }
         let store = self.store.clone();
-        if store.read(cx).summaries.is_empty() && last.is_some() {
+        if store.read(cx).pending_summary_edits.is_some() && last.is_some() {
             return;
         }
         self.pending_session = None;
@@ -823,6 +752,7 @@ impl Ide {
         if !self.tabs.contains(&key) {
             return;
         }
+        self.resume.focus_epoch = self.resume.focus_epoch.wrapping_add(1);
         self.active = Some(key);
         cx.emit(IdeEvent::ActiveChanged);
         self.schedule_state_save(cx);

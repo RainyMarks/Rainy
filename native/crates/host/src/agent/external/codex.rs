@@ -208,6 +208,7 @@ impl CodexProcess {
         self: &Arc<Self>,
         session_id: &str,
         req: &TurnRequest,
+        advertised: Option<&ExternalModelInfo>,
         events: mpsc::UnboundedSender<ExternalEvent>,
         control: Arc<CodexTurnControl>,
         cancel: CancellationToken,
@@ -217,7 +218,7 @@ impl CodexProcess {
 
         let (sandbox_mode, approval_policy, sandbox_policy) = map_permission(&req.permission, &req.cwd);
         let model = normalize_model(req.model.as_deref());
-        let effort = normalize_effort(req.thinking.as_deref());
+        let effort = super::wire_effort(req.thinking.as_deref(), advertised, &events);
 
         let (thread_id, resumed_fallback) = self
             .ensure_thread(req.thread_id.as_deref(), &req.cwd, model.as_deref(), sandbox_mode, approval_policy, &cancel)
@@ -704,10 +705,6 @@ fn extract_thread_id(res: &Value) -> Option<String> {
 
 fn normalize_model(model: Option<&str>) -> Option<String> {
     model.map(str::trim).filter(|m| !m.is_empty() && *m != "default").map(str::to_owned)
-}
-
-fn normalize_effort(thinking: Option<&str>) -> Option<String> {
-    thinking.map(str::trim).filter(|e| !e.is_empty() && *e != "off").map(str::to_owned)
 }
 
 /// Map Rainy's chat permission mode (`read-only` / `ask` / `auto`) to Codex's sandbox & approval policy.

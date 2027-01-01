@@ -14,6 +14,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Editor, EditorMode, Enter, IndentInline, InputModeKind as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -97,6 +98,8 @@ impl EditorArea {
                     this.clear_pictures(cx);
                     this.outline.clear();
                     this.file_tail = None;
+                    this.ai_edit = None;
+                    this.pending_export = None;
                     cx.notify();
                 }
             }),
@@ -205,8 +208,10 @@ impl EditorArea {
         let ide = self.ide.read(cx);
         let theme = cx.theme().clone();
         let indicator_color = theme.primary;
-        let tabs: Vec<(String, bool, bool)> =
-            ide.tabs.iter().map(|key| (key.clone(), ide.active.as_deref() == Some(key.as_str()), ide.is_dirty(key))).collect();
+        let tabs: Vec<_> = ide.tabs.iter().map(|key| {
+            let path = ide.single_file(key).map(|handle| handle.absolute_path.clone());
+            (key.clone(), ide.active.as_deref() == Some(key.as_str()), ide.is_dirty(key), path)
+        }).collect();
         // Smooth spring-driven 2px top accent bar tracked from the measured active tab geometry.
         let view_bounds = self.tabs_scroll.bounds();
         let measured_indicator = active_index.and_then(|idx| {
@@ -232,7 +237,7 @@ impl EditorArea {
             .bg(theme.tab_bar)
             .border_b_1()
             .border_color(theme.border)
-            .children(tabs.into_iter().enumerate().map(move |(index, (key, active, dirty))| {
+            .children(tabs.into_iter().enumerate().map(move |(index, (key, active, dirty, path))| {
                 let name = SharedString::from(file_name(&key).to_owned());
                 let (activate, close) = (handle.clone(), handle.clone());
                 let (activated, closed) = (key.clone(), key.clone());
@@ -257,6 +262,7 @@ impl EditorArea {
                     .when(!active, |this| this.text_color(theme.muted_foreground).hover(|style| style.bg(theme.list_hover)))
                     .child(Icon::new(file_icon(&name)).small())
                     .child(name)
+                    .when_some(path, |tab, path| tab.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx)))
                     .when(dirty, |this| this.child(div().text_xs().text_color(theme.warning).child("●")))
                     .child(Button::new(("tab-close", index)).ghost().xsmall().icon(IconName::Close).on_click(move |_, window, cx| {
                         close_tab(close.clone(), closed.clone(), window, cx);
@@ -278,6 +284,29 @@ impl EditorArea {
             .when_some(measured_indicator, |this, (x, w)| {
                 this.child(div().absolute().top_0().left(px(x)).w(px(w)).h(px(2.)).bg(indicator_color))
             })
+    }
+
+    fn single_file_bar(&self, key: &str, cx: &App) -> Option<AnyElement> {
+        let file = self.ide.read(cx).single_file(key)?;
+        let theme = cx.theme();
+        let (reference, containing) = (key.to_owned(), key.to_owned());
+        let label = format!("{} · {}", crate::ui::navigation::location(cx), file.absolute_path);
+        let hint = label.clone();
+        Some(
+            h_flex().w_full().min_w_0().flex_shrink_0().flex_wrap().items_center().px_2().py_1().gap_1()
+                .bg(theme.sidebar).border_b_1().border_color(theme.border).text_xs()
+                .child(div().px_1().flex_shrink_0().font_medium().text_color(theme.link).child(tr(cx, "ide.ideSingleFile")))
+                .child(div().id("single-file-path").flex_1().min_w(px(66.)).mr_1().text_color(theme.muted_foreground)
+                    .whitespace_nowrap().text_ellipsis().overflow_hidden().child(label)
+                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)))
+                .child(Button::new("reference-single").ghost().xsmall().icon(Icon::new(gpui_kit::assets::IconName::SquarePen))
+                    .label(tr(cx, "ide.ideReferenceSingle"))
+                    .on_click(move |_, window, cx| crate::launch::reference_single(reference.clone(), window, cx)))
+                .child(Button::new("open-containing-folder").ghost().xsmall().icon(IconName::FolderOpen)
+                    .label(tr(cx, "ide.ideOpenContaining"))
+                    .on_click(move |_, window, cx| crate::launch::open_containing(containing.clone(), window, cx)))
+                .into_any_element(),
+        )
     }
 
     fn render_file(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -465,7 +494,8 @@ impl EditorArea {
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let ide = self.ide.read(cx);
-        let recent: Vec<_> = ide.workspaces.iter().rev().take(8).cloned().collect();
+        let recent: Vec<_> = ide.workspaces.iter().take(5).cloned().collect();
+        let files = crate::launch::recent_files(cx);
         let error = ide.error.clone();
         let handle = self.ide.clone();
         let content = v_flex()
@@ -479,10 +509,32 @@ impl EditorArea {
             .child(img("brand/rainy-mark.svg").size(px(48.)).flex_shrink_0())
             .child(div().text_xl().font_semibold().text_center().child(tr(cx, "ide.ideWelcomeTitle")))
             .child(div().w_full().max_w(px(460.)).text_sm().text_center().text_color(theme.muted_foreground).child(tr(cx, "ide.ideWelcomeDescription")))
-            .child(Button::new("welcome-open").primary().icon(IconName::FolderOpen).label(tr(cx, "ide.ideOpenFolder")).on_click(|_, window, cx| {
-                choose_folder(window, cx);
-            }))
+            .child(
+                h_flex().flex_wrap().justify_center().gap_2()
+                    .child(Button::new("welcome-file").primary().icon(IconName::File).label(tr(cx, "ide.ideOpenFile"))
+                        .tooltip_with_action(tr(cx, "ide.ideOpenFile"), &crate::ui::ide::OpenFile, None)
+                        .on_click(|_, window, cx| crate::launch::choose_files(window, cx)))
+                    .child(Button::new("welcome-open").outline().icon(IconName::FolderOpen).label(tr(cx, "ide.ideOpenFolder"))
+                        .on_click(|_, window, cx| choose_folder(window, cx))),
+            )
             .when_some(error, |this, error| this.child(div().w_full().max_w(px(520.)).text_sm().text_color(theme.danger).child(error)))
+            .when(!files.is_empty(), |this| {
+                this.child(
+                    v_flex().w_full().max_w(px(420.)).gap_0p5().pt_2()
+                        .child(div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child(tr(cx, "ide.ideRecentFiles")))
+                        .children(files.into_iter().take(4).enumerate().map(|(index, path)| {
+                            let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                            let tip = path.clone();
+                            h_flex().id(("recent-file", index)).h(px(32.)).px_2().gap_2().items_center().rounded(theme.radius)
+                                .cursor_pointer().hover(|s| s.bg(theme.list_hover))
+                                .child(Icon::new(file_icon(&name)).small().flex_shrink_0().text_color(theme.muted_foreground))
+                                .child(div().max_w(px(220.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().child(name))
+                                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(theme.muted_foreground).child(path.clone()))
+                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .on_click(move |_, window, cx| crate::launch::open_recent(path.clone(), window, cx))
+                        })),
+                )
+            })
             .when(!recent.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -534,6 +586,7 @@ impl EditorArea {
     fn open_ai_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ide = self.ide.read(cx);
         let Some(key) = ide.active.clone() else { return };
+        if ide.single_file(&key).is_some() { return; }
         let Some(file) = ide.files.get(&key) else { return };
         let Some(editor) = file.editor.clone() else { return };
         let path = split_key(&key).1.to_owned();
@@ -625,7 +678,7 @@ impl Render for EditorArea {
                 window.request_animation_frame();
             }
         }
-        let body = if self.ide.read(cx).workspace.is_none() {
+        let body = if self.ide.read(cx).tabs.is_empty() && self.ide.read(cx).workspace.is_none() {
             self.render_welcome(cx)
         } else if self.ide.read(cx).tabs.is_empty() {
             let loading = self.ide.read(cx).loading;
@@ -639,15 +692,18 @@ impl Render for EditorArea {
                 .when(!loading, |this| {
                     this.child(div().text_lg().font_semibold().text_color(theme.foreground).child(tr(cx, "ide.ideNoFileTitle")))
                         .child(div().text_sm().child(tr(cx, "ide.ideNoFile")))
+                        .child(Button::new("empty-open-file").outline().small().icon(IconName::File)
+                            .label(tr(cx, "ide.ideOpenFile")).on_click(|_, window, cx| crate::launch::choose_files(window, cx)))
                 })
                 .into_any_element()
         } else {
             let tabs = self.render_tabs(index, window, cx);
+            let single_bar = active.as_deref().and_then(|key| self.single_file_bar(key, cx));
             let content = match active {
                 Some(key) => self.render_file(key, window, cx),
                 None => div().into_any_element(),
             };
-            v_flex().size_full().child(tabs).child(div().flex_1().min_h_0().child(content)).into_any_element()
+            v_flex().size_full().child(tabs).children(single_bar).child(div().flex_1().min_h_0().child(content)).into_any_element()
         };
         div()
             .size_full()

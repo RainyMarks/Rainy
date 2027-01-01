@@ -238,11 +238,12 @@ pub fn now_iso() -> String {
 pub struct Store {
     root: PathBuf,
     lock: tokio::sync::Mutex<()>,
+    writer: Option<crate::control::ControlInput>,
 }
 
 impl Store {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root, lock: tokio::sync::Mutex::new(()) }
+    pub fn new(root: PathBuf, writer: Option<crate::control::ControlInput>) -> Self {
+        Self { root, lock: tokio::sync::Mutex::new(()), writer }
     }
 
     /// The file of a carrier project.
@@ -279,6 +280,7 @@ impl Store {
     pub async fn update(&self, project: &str, edit: impl FnOnce(&Document) -> HostResult<Option<Document>>) -> HostResult<Document> {
         let path = self.path(project)?;
         let _guard = self.lock.lock().await;
+        let _writer = crate::store::shared_write(&path, self.writer.as_ref()).await?;
         let current = Self::read_current(&path)?;
         let Some(next) = edit(&current)? else { return Ok(current) };
         next.check().map_err(HostError::other)?;
@@ -347,6 +349,29 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_hosts_update_the_latest_shared_memory_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = ["windows-local", "wsl:test"].map(|target| {
+            let store = Store::new(dir.path().to_owned(), None);
+            tokio::spawn(async move {
+                for value in 1..=6 {
+                    store.update("shared", |current| {
+                        let mut next = current.clone();
+                        next.revision += 1;
+                        next.source_watermarks.insert(target.to_owned(), value);
+                        Ok(Some(next))
+                    }).await.unwrap();
+                }
+            })
+        });
+        for task in tasks { task.await.unwrap(); }
+        let saved = Store::new(dir.path().to_owned(), None).read("shared").await.unwrap();
+        assert_eq!(saved.revision, 12);
+        assert_eq!(saved.source_watermarks["windows-local"], 6);
+        assert_eq!(saved.source_watermarks["wsl:test"], 6);
+    }
 
     #[test]
     fn redacts_and_grounds_notes() {

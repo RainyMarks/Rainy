@@ -61,6 +61,7 @@ impl ChatPane {
                     move |this, _, _, cx| {
                         if index < this.attachments.len() {
                             this.attachments.remove(index);
+                            super::drafts::changed(cx);
                         }
                         cx.notify();
                     },

@@ -309,17 +309,19 @@ impl Models {
             self.settings.set_api_key(&setup.provider, Some(stored.as_deref().unwrap_or(LOCAL_NO_KEY)))?;
         }
         let level = effective_thinking(&setup, None);
-        // An empty output limit stays automatic, so a later context change resizes it.
-        let saved = ModelSetup { thinking: level.map(|level| level.as_str().to_owned()), ..setup };
+        // Keep automatic profiles unset so they follow the model's table after a restart or update.
+        let saved = ModelSetup { thinking: setup.thinking.as_ref().and(level).map(|level| level.as_str().to_owned()), ..setup };
         let previous = data.models.iter().find(|model| model.provider == saved.provider && model.model == saved.model);
         // Re-saving the default with an unchanged form level keeps the level picked in the list.
         let kept = match (&data.selected, previous) {
             (Some(current), Some(previous)) if previous.thinking == saved.thinking && current.provider == saved.provider && current.model == saved.model && current.thinking.is_some() => {
                 effective_thinking(&saved, current.thinking.as_deref())
             }
-            _ => level,
+            _ => saved.thinking.as_ref().and(level),
         };
-        let selection = ModelSelection { provider: saved.provider.clone(), model: saved.model.clone(), thinking: kept.filter(|level| *level != Level::Off).map(|level| level.as_str().to_owned()) };
+        // None inherits the profile's level. An explicit Off must survive re-saving
+        // a profile whose default remains a higher level.
+        let selection = ModelSelection { provider: saved.provider.clone(), model: saved.model.clone(), thinking: kept.map(|level| level.as_str().to_owned()) };
         let chosen = selection.clone();
         self.settings.update(|next| {
             next.models.retain(|model| model.provider != saved.provider && Some(&model.provider) != renamed.as_ref());
@@ -361,7 +363,7 @@ impl Models {
             .into_iter()
             .find(|model| model.provider == selection.provider && model.model == selection.model)
             .ok_or_else(|| HostError::new("not-found", l("模型尚未配置。", "This model is not configured.")))?;
-        let level = effective_thinking(&setup, selection.thinking.as_deref());
+        let level = selection.thinking.as_deref().and_then(|choice| effective_thinking(&setup, Some(choice)));
         self.settings.update(|data| {
             data.selected = Some(ModelSelection { provider: setup.provider.clone(), model: setup.model.clone(), thinking: level.map(|level| level.as_str().to_owned()) });
             Ok(())
@@ -461,7 +463,7 @@ impl Models {
                 && saved.api == form.api
                 && saved.context_window == form.context_window
                 && output(saved) == output(&form)
-                && saved.thinking.as_deref() == effective_thinking(&form, None).map(Level::as_str)
+                && effective_thinking(saved, None) == effective_thinking(&form, None)
                 && (form.api.as_deref() != Some("openai-completions")
                     || (saved.thinking_format.as_deref().unwrap_or("openai") == form.thinking_format.as_deref().unwrap_or("openai")
                         && saved.max_tokens_field.as_deref().unwrap_or("max_tokens") == form.max_tokens_field.as_deref().unwrap_or("max_tokens")))
@@ -582,6 +584,25 @@ mod tests {
         assert_eq!((thinking_levels(&house), effective_thinking(&house, Some("high"))), (Vec::new(), None));
         let reasoning = ModelSetup { thinking: Some("max".into()), ..house };
         assert_eq!(effective_thinking(&reasoning, None), Some(Level::High));
+    }
+
+    #[test]
+    fn resaving_a_profile_preserves_explicit_off_and_unset_still_inherits() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(Settings::load(dir.path(), None).unwrap());
+        let network = Arc::new(Network::new(false, None));
+        let models = Models::new(settings.clone(), network.clone(), Arc::new(Llm::new(network, "test")));
+        let form = json!({
+            "provider":"local-test", "baseURL":"http://127.0.0.1:8123/v1", "model":"gpt-5.5",
+            "contextWindow":16000, "maxTokens":2048, "local":true, "thinking":"high"
+        });
+        let inherit = ModelSelection { provider: "local-test".into(), model: "gpt-5.5".into(), thinking: None };
+        models.configure(&form).unwrap();
+        models.select(&ModelSelection { thinking: Some("off".into()), ..inherit.clone() }).unwrap();
+        models.configure(&form).unwrap();
+        assert_eq!(settings.get().selected.unwrap().thinking.as_deref(), Some("off"));
+        assert_eq!(models.resolve(None).unwrap().thinking, Some(Level::Off));
+        assert_eq!(models.resolve(Some(&inherit)).unwrap().thinking, Some(Level::High));
     }
 
     #[test]

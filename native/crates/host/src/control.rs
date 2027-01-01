@@ -31,6 +31,7 @@ pub type Command = Map<String, Value>;
 struct Inner {
     replies: HashMap<String, oneshot::Sender<Reply>>,
     closed: bool,
+    shared_write: bool,
 }
 
 /// Lines from the carrier: replies settle the Host's requests at any time; commands go to [`ControlInput::commands`].
@@ -40,6 +41,11 @@ pub struct ControlInput {
 }
 
 impl ControlInput {
+    /// The capability is optional so a new Host can still run with an older carrier.
+    pub fn shared_writer(&self) -> Option<Self> {
+        self.inner.lock().unwrap().shared_write.then(|| self.clone())
+    }
+
     /// Read stdin until it closes; commands arrive on the returned receiver, which ends when the carrier is gone.
     pub fn start() -> (Self, mpsc::UnboundedReceiver<Command>) {
         let inner = Arc::new(Mutex::new(Inner::default()));
@@ -84,7 +90,12 @@ impl ControlInput {
         request.insert("id".into(), json!(id));
         send(Value::Object(request));
         match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(reply)) => Ok(reply),
+            Ok(Ok(reply)) => {
+                if kind == "credential-key" {
+                    self.inner.lock().unwrap().shared_write = reply.get("sharedWrite").and_then(Value::as_bool) == Some(true);
+                }
+                Ok(reply)
+            }
             Ok(Err(_)) => Err(anyhow!("The carrier closed the control channel")),
             Err(_) => {
                 self.inner.lock().unwrap().replies.remove(&id);

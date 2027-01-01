@@ -33,6 +33,7 @@ actions!(rainy, [SaveFile, CloseFile, OpenFolder, FindInFiles, ReplaceInFiles, S
 
 /// The key context of a Markdown tab's views and toolbar.
 pub const MARKDOWN_TAB: &str = "MarkdownTab";
+const CHAT_NAVIGATION: &str = "Workbench && !Terminal && !MarkdownTab && !(mode == editor)";
 
 actions!(rainy, [ZoomIn, ZoomOut, ZoomReset]);
 
@@ -54,6 +55,9 @@ fn key_bindings() -> Vec<KeyBinding> {
         // The 3.x keys, plus the usual Ctrl+P and Ctrl+O.
         KeyBinding::new("ctrl-alt-o", OpenFolder, None),
         KeyBinding::new("ctrl-o", OpenFolder, None),
+        KeyBinding::new("ctrl-shift-o", OpenFile, Some("Workbench && !Terminal")),
+        KeyBinding::new("alt-left", NavigateBack, Some(CHAT_NAVIGATION)),
+        KeyBinding::new("alt-right", NavigateForward, Some(CHAT_NAVIGATION)),
         KeyBinding::new("ctrl-shift-f", FindInFiles, None),
         KeyBinding::new("ctrl-shift-h", ReplaceInFiles, None),
         KeyBinding::new("ctrl-shift-e", ShowExplorer, None),
@@ -106,7 +110,7 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-actions!(rainy, [NewProjectChat]);
+actions!(rainy, [NewProjectChat, OpenFile, NavigateBack, NavigateForward]);
 
 /// Choose a folder and open it as a project (3.x "open Windows folder"): Windows' own picker, its path mapped into WSL
 /// with `wslpath` on a WSL host; on an SSH server, whose folders the Windows picker cannot reach, the in-app browser.
@@ -244,14 +248,26 @@ mod tests {
     }
 
     #[test]
+    fn conversation_navigation_leaves_editors_and_terminals_alone() {
+        for (key, action) in [("alt-left", "rainy::NavigateBack"), ("alt-right", "rainy::NavigateForward")] {
+            assert_eq!(resolve(key, &["Root", "Workbench", "ChatPane", "Input mode=textarea"]), (vec![action], false));
+            for child in ["Terminal", "Input mode=editor", "MarkdownTab"] {
+                assert_eq!(resolve(key, &["Root", "Workbench", child]), (vec![], false));
+            }
+        }
+    }
+
+    #[test]
     fn chat_keys_leave_the_terminal_its_own() {
         let composer = ["Root", "Workbench", "Input mode=textarea"];
         let terminal = ["Root", "Workbench", "Terminal"];
         assert_eq!(resolve("ctrl-n", &composer), (vec!["rainy::NewChat"], false));
         assert_eq!(resolve("ctrl-shift-n", &composer), (vec!["rainy::NewProjectChat"], false));
+        assert_eq!(resolve("ctrl-shift-o", &composer), (vec!["rainy::OpenFile"], false));
         assert_eq!(resolve("ctrl-b", &["Root", "Workbench", "Input mode=editor"]), (vec!["rainy::ToggleSidebar"], false));
         assert_eq!(resolve("ctrl-n", &terminal), (vec![], false));
         assert_eq!(resolve("ctrl-shift-n", &terminal), (vec![], false));
+        assert_eq!(resolve("ctrl-shift-o", &terminal), (vec![], false));
         assert_eq!(resolve("ctrl-b", &terminal), (vec![], false));
         assert_eq!(resolve("ctrl-shift-a", &terminal), (vec!["rainy::ToggleMode"], false));
         assert_eq!(resolve("ctrl-shift-a", &composer).0.first(), Some(&"rainy::ToggleMode"));

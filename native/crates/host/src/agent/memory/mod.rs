@@ -116,7 +116,8 @@ pub struct ProjectMemory {
 
 impl ProjectMemory {
     pub fn new(deps: Deps) -> Arc<Self> {
-        Arc::new(Self { store: Store::new(deps.root.clone()), deps, work: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) })
+        let store = Store::new(deps.root.clone(), deps.registry.writer.clone());
+        Arc::new(Self { store, deps, work: Mutex::new(HashMap::new()), closed: AtomicBool::new(false) })
     }
 
     async fn project_of(&self, workspace_id: &str) -> HostResult<String> {

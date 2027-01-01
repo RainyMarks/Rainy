@@ -16,7 +16,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::store::execution::{Execution, ExecutionEvent};
+use crate::store::execution::{Execution, ExecutionScope};
 
 // Shortcuts the window binds that a shell needs as control characters.
 actions!(terminal, [SendCtrlS, SendCtrlW, SendCtrlO]);
@@ -164,6 +164,7 @@ const SCROLLBAR_WIDTH: f32 = 8.;
 
 pub struct TerminalView {
     pub id: String,
+    scope: ExecutionScope,
     term: Term<Replies>,
     processor: Processor,
     replies: Replies,
@@ -182,30 +183,17 @@ pub struct TerminalView {
     /// Scheduled trailing repaint task when output arrived inside the throttle window.
     pending_notify: Option<Task<()>>,
     focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl TerminalView {
-    pub fn new(id: String, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(id: String, scope: ExecutionScope, cx: &mut Context<Self>) -> Self {
         let replies = Replies::default();
         let size = GridSize { cols: 100, rows: 24 };
         let config = Config { scrolling_history: 5000, ..Config::default() };
         let term = Term::new(config, &size, replies.clone());
-        let watched = id.clone();
-        let subscriptions = vec![cx.subscribe(&Execution::global(cx), move |this: &mut Self, _, event: &ExecutionEvent, cx| {
-            if let ExecutionEvent::Output { operation, stream, text } = event
-                && *operation == watched
-            {
-                match stream.as_str() {
-                    "terminal" => this.feed(text, cx),
-                    // A run without a pseudo-terminal writes plain lines; the grid needs carriage returns too.
-                    "stdout" | "stderr" => this.feed(&text.replace("\r\n", "\n").replace('\n', "\r\n"), cx),
-                    _ => {}
-                }
-            }
-        })];
         Self {
             id,
+            scope,
             term,
             processor: Processor::new(),
             replies,
@@ -220,7 +208,15 @@ impl TerminalView {
             last_notify: None,
             pending_notify: None,
             focus: cx.focus_handle(),
-            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn output(&mut self, stream: &str, text: &str, cx: &mut Context<Self>) {
+        match stream {
+            "terminal" => self.feed(text, cx),
+            // A run without a pseudo-terminal writes plain lines; the grid needs carriage returns too.
+            "stdout" | "stderr" => self.feed(&text.replace("\r\n", "\n").replace('\n', "\r\n"), cx),
+            _ => {}
         }
     }
 
@@ -264,7 +260,10 @@ impl TerminalView {
     }
 
     fn write(&self, data: &str, cx: &App) {
-        Execution::global(cx).read(cx).input(&self.id, data, cx);
+        let execution = Execution::global(cx).read(cx);
+        if execution.scope.as_ref() == Some(&self.scope) {
+            execution.input(&self.id, data, cx);
+        }
     }
 
     /// Typed input goes to the shell, and the view returns to the live screen.
@@ -285,7 +284,10 @@ impl TerminalView {
         if size != self.size {
             self.size = size;
             self.term.resize(size);
-            Execution::global(cx).read(cx).resize(&self.id, cols as u16, rows as u16, cx);
+            let execution = Execution::global(cx).read(cx);
+            if execution.scope.as_ref() == Some(&self.scope) {
+                execution.resize(&self.id, cols as u16, rows as u16, cx);
+            }
             cx.notify();
         }
     }

@@ -80,6 +80,8 @@ pub fn ask_ai(text: String, window: &mut Window, cx: &mut App) {
     let store = Store::global(cx);
     let workspace = store.read(cx).draft.workspace.clone();
     let (session, since) = (store.read(cx).selected.clone(), store.read(cx).selections);
+    let Some(rpc) = store.read(cx).rpc.clone() else { return };
+    let create = session.is_none().then(|| store.update(cx, |store,cx| store.create_chat(workspace,cx)));
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
         let failed = |error: rainy_protocol::RpcError, cx: &mut gpui_kit::AsyncApp| {
@@ -89,9 +91,9 @@ pub fn ask_ai(text: String, window: &mut Window, cx: &mut App) {
                 window.push_notification(gpui_kit::component::notification::Notification::error(text), cx)
             });
         };
-        let session = match session {
-            Some(id) => id,
-            None => match store.update(cx, |store, cx| store.create_chat(workspace, cx)).await {
+        let session = match (session,create) {
+            (Some(id),_) => id,
+            (None, Some(call)) => match call.await {
                 Ok(id) => {
                     store.update(cx, |store, cx| {
                         if store.selections == since {
@@ -102,8 +104,9 @@ pub fn ask_ai(text: String, window: &mut Window, cx: &mut App) {
                 }
                 Err(error) => return failed(error, cx),
             },
+            (None,None) => return,
         };
-        let call = store.read_with(cx, |store, _| store.call("chat.send", serde_json::json!({ "sessionId": session, "text": text, "mode": "queue" })));
+        let call = rpc.call("chat.send", serde_json::json!({ "sessionId": session, "text": text, "mode": "queue" }));
         if let Err(error) = call.await {
             failed(error, cx);
         }

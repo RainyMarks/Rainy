@@ -13,7 +13,7 @@
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.2.0-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.3.0-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -115,8 +115,10 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 - 打开就是 **Agent 模式**：和 AI 的对话在窗口正中，输入框是一条细长的条，模型、权限和上下文占用排在它右下方；输入框旁显示工作位置。发送第一条消息前，可以选择项目或「无项目」。
 - 对话里，读文件、跑命令这些步骤和“已思考”一样是一行浅色文字，不抢正文；点一下才展开命令输出和改动。
 - 点侧栏的**项目名**进入首页，查看目录、输入框和最多五条对话，置顶对话排在前面。点项目旁的「＋」在该项目新建独立对话。**Ctrl+Shift+N** 在编辑器当前打开的项目里新建对话。
-- 有操作等待批准时，侧栏会显示「待处理」。「已置顶」和「最近对话」汇集不同项目的会话，点标题即可继续。**Ctrl+Alt+K** 搜索项目名、路径和对话标题，输入至少两个字符还可搜索消息正文。**Ctrl+B** 显示或隐藏侧栏。
-- 切换对话后，可从「草稿」找回未发送的文字和图片。后台最多保留 24 份草稿，只存在内存中。关闭 Rainy 或安装更新前，请另存重要内容。
+- **在同一窗口里使用多台机器。** 侧栏按「待处理」「运行中」「已置顶」和「最近对话」汇总本机、WSL 和 SSH 会话。点会话标题回到原环境，点项目旁的「＋」直接在那里新建。切换时，已连接环境的任务、终端和端口转发继续运行。
+- **Ctrl+Alt+K** 跨环境搜索主机名、项目名、路径和对话标题。输入至少两个字符还可在当前环境检索消息正文。**Ctrl+B** 显示或隐藏侧栏。
+- **直接打开文件**。按 **Ctrl+Shift+O** 选文件，按 **Ctrl+O** 查看最近文件、打开文件夹或选项目。只打开文档时，Rainy 不会把所在文件夹加入项目列表。切换项目时，单文件标签仍保留。
+- **重启后继续工作**。Rainy 按运行环境恢复可用的对话、草稿和打开的文件。除了当前草稿，还能保留最多 24 份后台草稿，文字和图片可从「草稿」找回。本机[恢复数据](docs/desktop.zh.md#files-and-startup-recovery)由 Windows DPAPI 保护。
 - 标题栏右侧的按钮打开**文件**（文件树和编辑器）、**终端**和本对话的**变更**，面板默认在对话左边，和 IDE 模式一样是“文件树、编辑器、对话”的顺序；面板标题上的按钮可以把它换到右边，Rainy 会记住。点工具卡片里的文件或审查一处改动，文件面板会自己打开。窗口变窄时侧边栏和面板先让位，对话始终保持能读的宽度。
 - 标题栏左边的两个按钮随时在 Agent 模式和 **IDE 模式**（文件、编辑器和 AI 面板并排的经典布局）之间切换，也可以按 **Ctrl+Shift+A**。切换不打断任何事：选中的对话、草稿、正在运行的任务、打开的文件和终端都原样保留；这台电脑会记住你的选择。
 - 在原生窗口用 **Ctrl++** 或 **Ctrl+=** 放大，**Ctrl+-** 缩小，**Ctrl+0** 恢复原始比例。每台电脑单独记住比例，文档预览保留自己的快捷键。
@@ -144,9 +146,10 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 <a id="ssh"></a>
 ### SSH 远程开发：服务器上的项目，本地般的体验
 
-- 从 `~/.ssh/config`（支持 `Include` 指令）里选主机，或直接填写 `user@host`，断线后自动原地重连。
-- AI、终端、运行调试和语言服务都在服务器上处理文件，界面留在这台电脑上。
-- **科研工作台**：每台主机独立配置（持久化 `RAINY_HOME`、常用目录书签、预设环境变量与主机备注）、断线不断跑的**后台实验**（`CUDA_VISIBLE_DEVICES` 与实时日志跟踪）、自动发现监听端口的一键 **`-L` 端口转发**、状态栏实时 **GPU / cgroup 资源监控**，以及文件树直接上传下载（单文件最高 512 MB）。
+- 按 **Ctrl+O**，在左栏选择 `~/.ssh/config`（支持 `Include`）中已有的主机，在右栏点「连接」或选择一条历史记录。也可在设置中添加 `user@host`。仅查看「上次记录」不会发起 SSH 连接。
+- AI、终端、运行调试和语言服务都在对应服务器上处理文件。切回 Windows 不会停止服务器上的工作。要释放空闲连接，在 **Ctrl+O** 中选择后台环境并点「断开连接」。有任务在运行时，Rainy 会拒绝断开。
+- **科研工作台**支持每台主机独立设置持久化 `RAINY_HOME`、目录书签、环境变量和备注。可查看 GPU 与 cgroup 资源、建立 `-L` 端口转发、在文件树上传下载文件（单文件最高 512 MB）。
+- **训练跨重启运行。** 退出 Rainy 或 SSH 实际断线可能中断普通任务。长任务请在「实验 → 新建实验」中启动，可指定 `CUDA_VISIBLE_DEVICES`、记录日志并在重连后查看。
 - 使用 Windows 自带的 OpenSSH 客户端，密钥、ssh-agent 和 ProxyJump 照常可用。
 - 首次连接只需传输约 10 MB 的应用层，安装在服务器的 `~/.rainy-agent`。聊天、终端和脚本可以直接用。需要代码补全、格式化或调试时，在**设置 → 工具 → Linux 编程工具**里安装。
 
@@ -164,7 +167,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 
 - 打开 .md 就是排好版的样子，直接在上面写；**Ctrl+/** 随时切到源码。保存时只改动过的行，其余写法原样保留。
 - 侧栏**大纲**跟着阅读位置走，点标题即跳转；**Ctrl+F / Ctrl+H** 在文档里查找替换；按住 Ctrl 单击打开链接。
-- 截图直接粘贴、图片拖进来，自动存进旁边的 `assets` 文件夹并写好相对路径。
+- 在项目里粘贴截图或拖入图片，Rainy 会把图片存进旁边的 `assets` 文件夹并写好相对路径。单独打开的文档需先保存修改并点「打开所在文件夹」。
 - 公式和 **Mermaid** 图表平时只显示渲染结果，点一下才显示源码；YAML 前言单独显示，不会被排成标题。
 - Typora 的快捷键：Ctrl+1–6 标题、Ctrl+T 表格、Ctrl+Shift+K 代码块、Ctrl+Shift+M 公式；**F8 专注模式**、**F9 打字机模式**；状态栏显示字数。
 - 一键**导出 PDF / HTML**，图片、公式和图表都嵌进文件，发给别人直接能看。
@@ -190,7 +193,7 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 | 功能 | 说明 |
 |---|---|
 | **资源管理器集成** | 可选，默认关闭：打开后右键文件或文件夹“通过 Rainy 打开”；.md 和代码等文本文件的“打开方式”里有 Rainy，也能设为默认应用。 |
-| **三种执行环境** | 默认 Windows 原生；需要 Linux 时切到 WSL2 或一台 SSH 服务器。 |
+| **三种执行环境** | 默认使用 Windows。可同时连接 WSL2 和多台 SSH 服务器。 |
 | **文件关系** | IDE 侧边栏显示编辑器里当前文件引用了哪些文件、被哪些文件引用、用了哪些依赖包，点一个文件就跳过去。 |
 | **项目记忆** | 开启后在空闲时整理项目要点，新对话开始时自动带上。 |
 | **上下文管理** | 实时显示上下文占用；快满时先移出旧的工具输出，再留索引供模型查回原文；Claude 走官方接口时只上传新增内容（message threads），提示词缓存保留一小时。 |
@@ -203,10 +206,10 @@ Word、Excel、PPT、PDF、Markdown、图片和音视频直接打开，写论文
 ## 快速开始
 
 1. 下载并安装[最新版 Windows x64 安装包](https://github.com/RainyMarks/Rainy/releases/latest)，无需激活码。
-2. 想直接提问，按 **Ctrl+N** 新建无项目对话。想处理文件，按 **Ctrl+O** 选择已有项目或「打开文件夹」。
+2. 想直接提问，按 **Ctrl+N** 新建无项目对话。想处理文件，按 **Ctrl+O** 打开文件、文件夹或已有项目。
 3. 在 **设置 → 模型** 连接一个模型（见[连接模型](#connect-a-model)），然后在窗口中间的输入框里提问（IDE 模式下是右侧的 AI 面板）。
 
-连接 Linux 服务器：先确认终端里能用 `ssh` 登录，再到 **设置 → 运行环境 → SSH 远程开发** 选择主机并点击 **切换到此主机**，最后按 **Ctrl+O**，选择「打开文件夹」浏览服务器目录。详见[桌面指南](docs/desktop.zh.md#ssh-remote-development)。
+连接 Linux 服务器时，先确认终端里能用 `ssh` 登录。已配置的主机可从 **Ctrl+O** 连接，其他主机可在 **设置 → 运行环境 → SSH 远程开发** 添加。进入该环境后按 **Ctrl+O**，选择「打开文件夹」浏览服务器目录。单独打开远程文件时，按 **Ctrl+Shift+O** 输入服务器上的绝对路径。详见[桌面指南](docs/desktop.zh.md#ssh-remote-development)。
 
 Rainy 会在后台下载稳定版更新，下载完成后可选择 **稍后** 或 **重启安装**。
 
@@ -250,7 +253,11 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 
 长对话会保留完整记录。上下文快满时，先把较早的工具输出移出上下文；还不够时，把较早的一段对话收成检查点。什么都不会删：模型可以用 `recall` 工具原样查回之前的任何消息、命令输出或粘贴的文档。**设置 → 通用 → 上下文快满时**可以选择怎么收：检索原文（默认，只留索引，不额外请求）或写摘要（让模型写一份摘要）。用 Anthropic 官方接口时，Claude 的对话每次只发送上次回复之后新增的内容（Anthropic 的 message threads），长对话开始回答更快。
 
-输入框下方的模型按钮显示模型名和推理强度（外部 Agent 剩余额度低于 20% 时同时显示额度），点开是推理强度卡片：每个模型只列出它官方支持的档位（如 GPT 的低到最高、DeepSeek 的关闭到最高、Claude 的自适应思考档位）并标注官方默认档，开启光学质感后切换为星光滑块；点模型名可以换模型。各模型的档位和请求参数见[推理强度说明](docs/reasoning-models.md)。
+点输入框下方的模型按钮，选择**推理强度**（思考程度）。新对话可在首次发送前选档，已有对话可单独调整。新设置从下一次模型请求开始生效，已经发出的请求继续使用原设置。开启光学质感后可用星光滑块。外部 Agent 额度低于 20% 时，按钮也会显示剩余额度。
+
+Rainy 按服务地址、协议和完整模型 ID 显示档位。比如 Step 5 直连有五档，百炼托管的 Step 5 有三档，MiniMax M3 只有开关。Grok、百灵、Kimi 等型号的差异见[推理强度说明](docs/reasoning-models.md)。外部 Agent 使用当前环境中 CLI 报告的档位。
+
+在**设置 → 模型 → 兼容与推理**里，选「跟随模型默认」会使用对应型号的起始档位。也可以指定一个固定档位。运行期间在同一会话切回之前用过的模型，Rainy 会恢复该模型上次的选择。不同会话和不同机器的选择互相独立。
 
 所选的 Windows、WSL 或 SSH 环境必须能访问模型服务。通过中转使用 Claude 时，协议保持 `anthropic-messages`，模型 ID 填 Claude 的模型名（如 `claude-opus-5-5`）。想用自己电脑上的模型，先自己运行 llama.cpp、Ollama 这类提供 OpenAI 兼容接口的本地服务，再在 **设置 → 模型 → 自定义模型 → 本地模型** 里填它的地址。
 
@@ -265,11 +272,11 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.2.0 新变化
+## 5.3.0 新变化
 
-- **打开项目，继续对话。** 按 **Ctrl+O** 打开项目，在首页输入新任务或选择历史对话。原有项目和会话沿用原来的 ID 和目录。
-- **选择工作位置。** 按 **Ctrl+N** 新建无项目对话，每次使用独立目录。独立目录不提供工具沙盒隔离。按 **Ctrl+Shift+N** 在编辑器当前项目里新建，点「＋」则在指定项目里新建。
-- **草稿分开保存。** 切换项目时，未发送的内容留在原处。要把正在编辑的文字和图片带到另一个项目，请在发送前用输入框旁的位置选择器切换。
+- **单文件与启动恢复。** 按 Ctrl+Shift+O 打开文件，无需添加项目。下次启动时继续上次的工作，恢复编辑器标签和草稿。
+- **跨环境工作。** 在同一侧栏切换本机、WSL 和多台 SSH 服务器上的项目与会话。切换时，已连接的后台任务继续运行。
+- **按模型调节思考程度。** 支持 Grok、百灵、Step、MiniMax、Kimi 等模型，按接口显示可用档位，也可跟随模型默认。
 
 [观看 5.1.0 发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -352,10 +359,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.2.0/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.3.0/environment-components
 ```
 
-只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.2.0` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
+只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.3.0` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
 
 日常开发时，`pnpm run build` 将文档预览页构建到 `dist/renderer`；原生界面和 Host 在 `native/` 里，用 `cd native && cargo build -p rainy -p rainy-host` 一并构建（把 `rainy-host.exe` 拷入 `tmp/dev-resources/windows-host/`），再用 `bash native/scripts/run-ui.sh` 以临时数据目录 `tmp/ui-data` 启动窗口。开发者可从[架构](docs/architecture.md)和 [AGENTS.md](AGENTS.md) 开始。
 

@@ -24,6 +24,7 @@ use crate::ui::{format_bytes, tr, trf};
 enum Row {
     /// `path` is the folder's own path on the Host, shown as the tooltip.
     Root { key: String, title: SharedString, path: SharedString },
+    Single { key: String, path: SharedString },
     Entry { key: String, entry: FileEntry, depth: usize, open: bool },
     Message { text: SharedString, depth: usize },
 }
@@ -37,8 +38,9 @@ pub struct FileTree {
 
 impl FileTree {
     pub fn new(ide: Entity<Ide>, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![cx.subscribe(&ide, |this, _, event: &IdeEvent, cx| match event {
+        let subscriptions = vec![cx.subscribe(&ide, |this, ide, event: &IdeEvent, cx| match event {
             IdeEvent::WorkspaceChanged | IdeEvent::FilesChanged => this.rebuild(cx),
+            IdeEvent::ActiveChanged if ide.read(cx).workspace.is_none() => this.rebuild(cx),
             IdeEvent::ActiveChanged => cx.notify(),
             _ => {}
         })];
@@ -60,6 +62,12 @@ impl FileTree {
                 }
                 Self::push_children(ide, &key, usize::from(several), &mut rows);
             }
+        } else {
+            // A file-only window lists just the open tabs. There is no permission to enumerate a parent.
+            rows.extend(ide.tabs.iter().filter_map(|key| {
+                let single = ide.single_file(key)?;
+                Some(Row::Single { key: key.clone(), path: single.absolute_path.clone().into() })
+            }));
         }
         self.rows = Rc::new(rows);
         cx.notify();
@@ -374,6 +382,19 @@ impl Render for FileTree {
                 .map(|index| {
                     let ide = ide_handle.clone();
                     match &rows[index] {
+                        Row::Single { key, path } => {
+                            let selected = active.as_ref() == Some(key);
+                            let key = key.clone();
+                            let path = path.clone();
+                            h_flex().id(index).w_full().h(px(28.)).px_3().gap_2().items_center().text_sm().cursor_pointer()
+                                .when(selected, |this| this.bg(theme.list_active))
+                                .when(!selected, |this| this.hover(|style| style.bg(theme.list_hover)))
+                                .child(Icon::new(file_icon(file_name(&key))).small().flex_none())
+                                .child(div().flex_1().min_w_0().truncate().child(file_name(&key).to_owned()))
+                                .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+                                .on_click(move |_, _, cx| ide.update(cx, |ide, cx| ide.activate(key.clone(), cx)))
+                                .into_any_element()
+                        }
                         Row::Root { key, title, path } => {
                             let root_id = split_key(key).0.map(str::to_owned);
                             let key = key.clone();
@@ -524,7 +545,10 @@ impl Render for FileTree {
                         ))
                     })
                     .when(!has_workspace, |this| {
-                        this.child(Button::new("tree-open").ghost().xsmall().icon(IconName::FolderOpen).tooltip(tr(cx, "ide.ideOpenFolder")).on_click(
+                        this.child(Button::new("tree-open-file").ghost().xsmall().icon(IconName::File).tooltip(tr(cx, "ide.ideOpenFile")).on_click(
+                            |_, window, cx| crate::launch::choose_files(window, cx),
+                        ))
+                        .child(Button::new("tree-open").ghost().xsmall().icon(IconName::FolderOpen).tooltip(tr(cx, "ide.ideOpenFolder")).on_click(
                             |_, window, cx| choose_folder(window, cx),
                         ))
                     }),

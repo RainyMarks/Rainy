@@ -15,6 +15,7 @@ use rainy_carrier::{ExecutionTarget, ssh, targets};
 
 use crate::boot::RuntimeChoice;
 use crate::store::{RuntimePrompt, Store};
+use crate::store::pool::{self, Destination};
 use crate::ui::settings::Section;
 use crate::ui::{tr, trf};
 
@@ -23,10 +24,25 @@ use super::WorkbenchHandle;
 /// The execution environments to switch to, grouped into Local/WSL and SSH remote hosts.
 /// Choosing a target hot-swaps in place without restarting the application.
 pub(super) fn target_menu(mut menu: PopupMenu, store: Entity<Store>, current: Option<String>, cx: &App) -> PopupMenu {
+    let background = store.read(cx).other_targets();
+    let live: Vec<_> = background.iter().filter(|host| host.connected).collect();
+    if !live.is_empty() {
+        menu = menu.label(tr(cx, "agent.onlineHost"));
+        for host in &live {
+            let (open, close) = (host.target.clone(), host.target.id().to_owned());
+            let status = if host.online { "agent.onlineHost" } else { "agent.offlineHost" };
+            menu = menu.item(PopupMenuItem::new(format!("{} · {}", open.label(), tr(cx, status)))
+                .on_click(move |_,window,cx| crate::ui::navigation::visit(open.clone(),Destination::Home,window,cx)))
+                .item(PopupMenuItem::new(format!("{} · {}", tr(cx,"agent.disconnectHost"),host.target.label()))
+                    .on_click(move |_,window,cx| pool::disconnect(&close,window,cx)));
+        }
+        menu = menu.separator();
+    }
     let mut local_choices = vec![ExecutionTarget::windows()];
     local_choices.extend(targets::wsl_distributions());
     menu = menu.label(tr(cx, "ssh.menuLocalGroup"));
     for choice in local_choices {
+        if live.iter().any(|host| host.target.id() == choice.id()) { continue; }
         let checked = current.as_deref() == Some(choice.id());
         let store = store.clone();
         menu = menu.item(PopupMenuItem::new(choice.label().to_owned()).checked(checked).on_click(move |_, window, cx| {
@@ -41,6 +57,7 @@ pub(super) fn target_menu(mut menu: PopupMenu, store: Entity<Store>, current: Op
     menu = menu.separator().label(tr(cx, "ssh.menuSshGroup"));
     for host in ssh_hosts {
         let choice = host.target;
+        if live.iter().any(|host| host.target.id() == choice.id()) { continue; }
         let checked = current.as_deref() == Some(choice.id());
         let alias = match &choice {
             ExecutionTarget::Ssh { destination, .. } => destination.as_str(),
@@ -155,21 +172,9 @@ pub(super) fn runtime_download_failed(prompt: RuntimePrompt, window: &mut Window
     });
 }
 
-/// Ask, then hot-swap the execution environment in place without restarting.
+/// Active connections switch in place. A new SSH connection retains its confirmation.
 pub(crate) fn confirm_switch(store: Entity<Store>, target: ExecutionTarget, window: &mut Window, cx: &mut App) {
-    let label = target.label().to_owned();
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let (store, target) = (store.clone(), target.clone());
-        alert
-            .title(tr(cx, "native.switchTarget"))
-            .description(trf(cx, "ssh.swapConfirm", &[("target", &label)]))
-            .ok_text(tr(cx, "native.switch"))
-            .cancel_text(tr(cx, "chat.cancel"))
-            .show_cancel(true)
-            .on_ok(move |_, window, cx| {
-                let handle = window.window_handle();
-                store.update(cx, |store, cx| store.switch_target(target.clone(), handle, cx));
-                true
-            })
-    });
+    if store.read(cx).target.as_ref().is_none_or(|current| current.id() != target.id()) {
+        crate::ui::navigation::visit(target, Destination::Home, window, cx);
+    }
 }

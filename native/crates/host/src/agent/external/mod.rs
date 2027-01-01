@@ -134,6 +134,34 @@ pub struct TurnRequest {
     pub permission: String,
 }
 
+fn advertised_model<'a>(models: &'a [ExternalModelInfo], requested: Option<&str>) -> Option<&'a ExternalModelInfo> {
+    match requested.map(str::trim).filter(|id| !id.is_empty() && *id != "default") {
+        Some(id) => models.iter().find(|m| m.id == id),
+        None => models.iter().find(|m| m.is_default == Some(true)),
+    }
+}
+
+/// "off" and "none" cannot be used interchangeably on the wire. An unprobed CLI
+/// can still use a configured nonempty effort, but disabling requires explicit support.
+fn wire_effort(requested: Option<&str>, model: Option<&ExternalModelInfo>, events: &mpsc::UnboundedSender<ExternalEvent>) -> Option<String> {
+    let requested = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(info) = model {
+        if let Some(value) = info.supported_effort(requested) {
+            return Some(value.to_owned());
+        }
+    } else if !requested.eq_ignore_ascii_case("none") && !requested.eq_ignore_ascii_case("off") {
+        return Some(requested.to_owned());
+    }
+    let _ = events.send(ExternalEvent::Notice {
+        code: "external-effort-unavailable".into(),
+        text: l(
+            "当前外部模型没有声明支持所选思考程度，已保留外部 Agent 自身的设置。",
+            "The external model did not advertise the selected reasoning level. Its own setting was retained.",
+        ),
+    });
+    None
+}
+
 /// Normalized streaming & lifecycle event produced by any external agent driver.
 #[derive(Debug)]
 pub enum ExternalEvent {
@@ -911,6 +939,9 @@ impl ExternalManager {
         let (binary, args) = self.resolve_launch(&req.backend)?;
         let key = ProcessKey { kind: kind.clone(), binary: binary.clone(), cwd: req.cwd.clone() };
         let (tx, rx) = mpsc::unbounded_channel();
+        let advertised = self.known_models.lock().ok().and_then(|catalog| {
+            advertised_model(catalog.get(&kind)?, req.model.as_deref()).cloned()
+        });
 
         if kind == "codex" {
             let process = self.get_or_spawn_codex(key, &args).await?;
@@ -918,7 +949,7 @@ impl ExternalManager {
             let handle = ExternalTurnHandle { inner: TurnControl::Codex(control.clone()) };
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
-                if let Err(err) = process.run_turn(&session_id, &req, tx.clone(), control, cancel).await {
+                if let Err(err) = process.run_turn(&session_id, &req, advertised.as_ref(), tx.clone(), control, cancel).await {
                     let _ = tx.send(ExternalEvent::TurnFinished {
                         stop_reason: if err.code == "aborted" { "aborted".into() } else { "error".into() },
                         error: (err.code != "aborted").then_some(err.message),
@@ -933,7 +964,7 @@ impl ExternalManager {
             let control = Arc::new(AcpTurnControl::new(process.rpc.clone()));
             let handle = ExternalTurnHandle { inner: TurnControl::Acp(control.clone()) };
             tokio::spawn(async move {
-                if let Err(err) = process.run_turn(&req, tx.clone(), control, cancel).await {
+                if let Err(err) = process.run_turn(&req, advertised.as_ref(), tx.clone(), control, cancel).await {
                     let _ = tx.send(ExternalEvent::TurnFinished {
                         stop_reason: if err.code == "aborted" { "aborted".into() } else { "error".into() },
                         error: (err.code != "aborted").then_some(err.message),
@@ -1786,6 +1817,32 @@ pub fn external_provider_id(kind: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_only_the_requested_models_advertised_off_spelling() {
+        let (events, mut replies) = mpsc::unbounded_channel();
+        let models = [
+            ExternalModelInfo {
+                id: "a".into(), is_default: Some(true), default_effort: Some("high".into()),
+                reasoning_efforts: vec!["none".into(), "low".into(), "high".into()], ..Default::default()
+            },
+            ExternalModelInfo {
+                id: "b".into(), reasoning_efforts: vec!["off".into(), "max".into()], ..Default::default()
+            },
+            ExternalModelInfo {
+                id: "c".into(), reasoning_efforts: vec!["low".into(), "high".into()], ..Default::default()
+            },
+        ];
+        assert_eq!(models[0].preferred_effort(Some("low")), Some("low"));
+        assert_eq!(models[0].preferred_effort(Some("max")), Some("high"));
+        assert_eq!(wire_effort(Some("off"), advertised_model(&models, None), &events).as_deref(), Some("none"));
+        assert_eq!(wire_effort(Some("none"), advertised_model(&models, Some("b")), &events).as_deref(), Some("off"));
+        assert!(replies.try_recv().is_err());
+        for id in ["c", "missing"] {
+            assert!(wire_effort(Some("off"), advertised_model(&models, Some(id)), &events).is_none());
+            assert!(matches!(replies.try_recv(), Ok(ExternalEvent::Notice { .. })));
+        }
+    }
 
     #[tokio::test]
     async fn probe_rejects_invalid_kind_binary_and_args() {

@@ -102,6 +102,28 @@ pub fn write(path: &Path, state: &WindowState) -> Result<()> {
     crate::fs_util::write_atomic(path, serialize(state).as_bytes(), false).with_context(|| format!("Writing {}", path.display()))
 }
 
+/// Recovery can include unsent messages and unsaved buffers. Keep it local to this account and
+/// execution target, outside the Host's chat and project registries.
+pub fn recovery_path(profile: &Path, target: &str) -> std::path::PathBuf {
+    let digest = ring::digest::digest(&ring::digest::SHA256, target.as_bytes());
+    profile.join("recovery-v1").join(format!("{}.bin", crate::text::hex(digest.as_ref())))
+}
+
+pub fn save_recovery(path: &Path, bytes: &[u8]) -> Result<()> {
+    use crate::credential::{Dpapi, Protector as _};
+    anyhow::ensure!(bytes.len() <= 96 * 1024 * 1024, "Recovery data exceeds the size limit");
+    let encrypted = Dpapi.protect(bytes)?;
+    crate::fs_util::write_atomic(path, &encrypted, true)?;
+    Ok(())
+}
+
+pub fn load_recovery(path: &Path) -> Result<Option<Vec<u8>>> {
+    use crate::credential::{Dpapi, Protector as _};
+    if !path.try_exists()? { return Ok(None); }
+    anyhow::ensure!(std::fs::metadata(path)?.len() <= 100 * 1024 * 1024, "Recovery file exceeds the size limit");
+    Ok(Some(Dpapi.unprotect(&std::fs::read(path)?)?))
+}
+
 /// The smallest window on one display: the designed minimum, or the whole work area when that is smaller, as on a
 /// 1366×768 screen at 125% scaling or a 2560×1600 screen at 225%.
 pub fn minimum_for(area: Rect, minimum: Size) -> Size {

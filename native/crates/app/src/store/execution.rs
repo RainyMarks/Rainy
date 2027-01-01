@@ -2,7 +2,7 @@
 //! keeps their output as numbered events; this side reads the events after the cursor whenever an `ide.hint` of kind
 //! `execution` arrives. A paused debug session's threads, stack, scopes and variables are read here too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use gpui_kit::*;
 use rainy_protocol::RpcError;
@@ -206,10 +206,10 @@ impl OperationKind {
 #[derive(Debug, Clone)]
 pub enum ExecutionEvent {
     /// Text a process wrote; `stream` is `terminal` for pseudo-terminals.
-    Output { operation: String, stream: String, text: String },
+    Output { generation: u64, operation: String, stream: String, text: String },
     TerminalsChanged,
     /// A run or debug session started here; the panel shows it.
-    Started(String),
+    Started { generation: u64, id: String },
     /// The paused debug session's stack, scopes or variables changed.
     DebugChanged,
 }
@@ -229,9 +229,55 @@ pub struct Pause {
     pub watches: HashMap<String, Result<String, String>>,
 }
 
+/// Workspace IDs may be shared by Windows and WSL. A restarted Host also gets a new
+/// wire ID, since its operation IDs and output cursors have no relation to the old ones.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ExecutionScope {
+    wire: u64,
+    workspace: String,
+}
+
+/// The terminal panel retains the matching grids while these entries exist. Eviction
+/// only drops UI state: the next visit starts with the Host's bounded output history.
+#[derive(Default)]
+struct Snapshot {
+    cursor: u64,
+    truncated: bool,
+    terminals: Vec<TerminalInfo>,
+    runs: Vec<RunInfo>,
+    debugs: Vec<DebugInfo>,
+    debug_id: Option<String>,
+}
+
+impl Snapshot {
+    fn operations(&self) -> usize {
+        self.terminals.len() + self.runs.len() + self.debugs.len()
+    }
+}
+
+#[derive(Default)]
+struct Background(VecDeque<(ExecutionScope, Snapshot)>);
+
+impl Background {
+    const MAX_GRIDS: usize = 16;
+
+    fn exchange(&mut self, previous: Option<ExecutionScope>, state: Snapshot, next: Option<&ExecutionScope>) -> Snapshot {
+        let restored = self.0.iter().position(|(key, _)| Some(key) == next)
+            .and_then(|index| self.0.remove(index)).map(|(_, snapshot)| snapshot).unwrap_or_default();
+        if let Some(previous) = previous && state.operations() != 0 {
+            self.0.push_back((previous, state));
+            while self.0.iter().map(|(_, snapshot)| snapshot.operations()).sum::<usize>() > Self::MAX_GRIDS {
+                self.0.pop_front();
+            }
+        }
+        restored
+    }
+}
+
 pub struct Execution {
     store: Entity<Store>,
-    workspace_id: Option<String>,
+    pub(crate) scope: Option<ExecutionScope>,
+    background: Background,
     cursor: u64,
     /// True when the Host reported that buffered execution events were dropped before this client caught up.
     pub truncated: bool,
@@ -266,19 +312,9 @@ impl Execution {
         let execution = cx.new(|cx| {
             cx.subscribe(&ide, |this: &mut Execution, ide, event: &IdeEvent, cx| {
                 if *event == IdeEvent::WorkspaceChanged {
-                    this.workspace_id = ide.read(cx).workspace.as_ref().map(|workspace| workspace.workspace_id.clone());
-                    this.cursor = 0;
-                    this.truncated = false;
-                    this.poll_guard.reset_workspace();
-                    this.terminals.clear();
-                    this.runs.clear();
-                    this.debugs.clear();
-                    this.debug_id = None;
-                    this.pause = None;
-                    this.epoch += 1;
-                    cx.emit(ExecutionEvent::TerminalsChanged);
-                    cx.emit(ExecutionEvent::DebugChanged);
-                    this.poll(cx);
+                    let wire = this.store.read(cx).wire_id();
+                    let scope = ide.read(cx).workspace.as_ref().map(|w| ExecutionScope { wire, workspace: w.workspace_id.clone() });
+                    this.bind(scope, cx);
                 }
             })
             .detach();
@@ -286,42 +322,26 @@ impl Execution {
                 StoreEvent::Host { name, data }
                     if name == "ide.hint"
                         && data.get("kind").and_then(Value::as_str) == Some("execution")
-                        && data.get("workspaceId").and_then(Value::as_str) == this.workspace_id.as_deref() =>
+                        && this.scope.as_ref().is_some_and(|s| data.get("workspaceId").and_then(Value::as_str) == Some(&s.workspace)) =>
                 {
                     this.poll(cx);
                 }
                 StoreEvent::HostReconnected(_) => {
-                    this.cursor = 0;
-                    this.truncated = false;
-                    this.poll_guard.reset_workspace();
-                    this.debug_id = None;
-                    this.pause = None;
-                    this.epoch += 1;
-                    for term in &mut this.terminals {
-                        if term.running() {
-                            term.phase = "exited".into();
-                        }
+                    if this.on_current_host(cx) {
+                        // A transport repair on the same process preserves its cursor.
+                        this.poll(cx);
+                    } else {
+                        // IDE restoration will bind the correct project on the new Host.
+                        this.bind(None, cx);
                     }
-                    for run in &mut this.runs {
-                        if run.running() {
-                            run.phase = "exited".into();
-                        }
-                    }
-                    for debug in &mut this.debugs {
-                        if debug.running() {
-                            debug.phase = "terminated".into();
-                        }
-                    }
-                    cx.emit(ExecutionEvent::TerminalsChanged);
-                    cx.emit(ExecutionEvent::DebugChanged);
-                    this.poll(cx);
                 }
                 _ => {}
             })
             .detach();
             Execution {
                 store,
-                workspace_id: None,
+                scope: None,
+                background: Background::default(),
                 cursor: 0,
                 truncated: false,
                 terminals: Vec::new(),
@@ -337,10 +357,57 @@ impl Execution {
         execution
     }
 
+    fn bind(&mut self, next: Option<ExecutionScope>, cx: &mut Context<Self>) {
+        if self.scope == next {
+            self.poll(cx);
+            return;
+        }
+        let state = Snapshot {
+            cursor: self.cursor, truncated: self.truncated,
+            terminals: std::mem::take(&mut self.terminals),
+            runs: std::mem::take(&mut self.runs),
+            debugs: std::mem::take(&mut self.debugs),
+            debug_id: self.debug_id.take(),
+        };
+        let restored = self.background.exchange(self.scope.take(), state, next.as_ref());
+        self.scope = next;
+        self.cursor = restored.cursor;
+        self.truncated = restored.truncated;
+        self.terminals = restored.terminals;
+        self.runs = restored.runs;
+        self.debugs = restored.debugs;
+        self.debug_id = restored.debug_id;
+        self.pause = None;
+        self.epoch += 1;
+        self.poll_guard.reset_workspace();
+        cx.emit(ExecutionEvent::TerminalsChanged);
+        cx.emit(ExecutionEvent::DebugChanged);
+        cx.notify();
+        self.poll(cx);
+    }
+
+    pub(crate) fn parked(&self, key: &ExecutionScope) -> bool {
+        self.background.0.iter().any(|(scope, _)| scope == key)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.poll_guard.generation
+    }
+
+    fn on_current_host(&self, cx: &App) -> bool {
+        self.scope.as_ref().is_some_and(|scope| scope.wire == self.store.read(cx).wire_id())
+    }
+
+    pub(crate) fn current(&self, generation: u64, cx: &App) -> bool {
+        self.generation() == generation && self.on_current_host(cx)
+    }
+
     fn request(&self, mut params: Value, cx: &App) -> Option<impl Future<Output = Result<Value, RpcError>> + use<>> {
-        let workspace = self.workspace_id.clone()?;
-        params["workspaceId"] = json!(workspace);
-        Some(self.store.read(cx).call("ide", params))
+        let scope = self.scope.as_ref()?;
+        let store = self.store.read(cx);
+        if store.wire_id() != scope.wire { return None; }
+        params["workspaceId"] = json!(scope.workspace);
+        Some(store.call("ide", params))
     }
 
     fn decoded<T: serde::de::DeserializeOwned + Send + 'static>(&self, params: Value, cx: &App) -> Task<Result<T, RpcError>> {
@@ -399,7 +466,6 @@ impl Execution {
         }
         let Some(call) = self.request(json!({ "op": "execution.poll", "cursor": self.cursor }), cx) else { return };
         let Some(generation) = self.poll_guard.begin() else { return };
-        let workspace = self.workspace_id.clone();
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let result = call.await;
             let _ = this.update(cx, |this, cx| {
@@ -408,19 +474,12 @@ impl Execution {
                 if !accepted {
                     return;
                 }
-                if this.workspace_id == workspace
+                if this.on_current_host(cx)
                     && let Ok(Ok(poll)) = result.map(serde_json::from_value::<Poll>)
                 {
                     this.cursor = poll.cursor;
                     if poll.truncated {
                         this.truncated = true;
-                    }
-                    for event in poll.events {
-                        if event.kind == "output"
-                            && let (Some(operation), Some(stream), Some(text)) = (event.operation_id, event.stream, event.text)
-                        {
-                            cx.emit(ExecutionEvent::Output { operation, stream, text });
-                        }
                     }
                     let listed = poll.status.terminals != this.terminals || poll.status.runs != this.runs || poll.status.debug_sessions != this.debugs;
                     this.terminals = poll.status.terminals;
@@ -428,6 +487,15 @@ impl Execution {
                     this.debugs = poll.status.debug_sessions;
                     if listed {
                         cx.emit(ExecutionEvent::TerminalsChanged);
+                    }
+                    // A returning project can have started and finished while hidden. Make
+                    // sure its tabs exist before delivering the first batch of backlogged text.
+                    for event in poll.events {
+                        if event.kind == "output"
+                            && let (Some(operation), Some(stream), Some(text)) = (event.operation_id, event.stream, event.text)
+                        {
+                            cx.emit(ExecutionEvent::Output { generation, operation, stream, text });
+                        }
                     }
                     if this.debug_id.as_ref().is_none_or(|id| !this.debugs.iter().any(|debug| debug.id == *id)) {
                         this.debug_id = this.debugs.last().map(|debug| debug.id.clone());
@@ -445,11 +513,13 @@ impl Execution {
 
     /// Start a terminal in the project's primary folder.
     pub fn start_terminal(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) -> Task<Result<String, RpcError>> {
+        let generation = self.generation();
         let start = self.decoded::<TerminalInfo>(json!({ "op": "terminal.start", "cols": cols, "rows": rows }), cx);
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let terminal = start.await?;
             let id = terminal.id.clone();
             let _ = this.update(cx, |this, cx| {
+                if !this.current(generation, cx) { return; }
                 this.terminals.retain(|known| known.id != terminal.id);
                 this.terminals.push(terminal);
                 cx.emit(ExecutionEvent::TerminalsChanged);
@@ -461,15 +531,17 @@ impl Execution {
 
     /// Run a program (`run.start`).
     pub fn run(&mut self, configuration: Value, cx: &mut Context<Self>) -> Task<Result<String, RpcError>> {
+        let generation = self.generation();
         let start = self.decoded::<RunInfo>(json!({ "op": "run.start", "configuration": configuration, "cols": 100, "rows": 24 }), cx);
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let run = start.await?;
             let id = run.id.clone();
             let _ = this.update(cx, |this, cx| {
+                if !this.current(generation, cx) { return; }
                 this.runs.retain(|known| known.id != run.id);
                 this.runs.push(run);
                 cx.emit(ExecutionEvent::TerminalsChanged);
-                cx.emit(ExecutionEvent::Started(id.clone()));
+                cx.emit(ExecutionEvent::Started { generation, id: id.clone() });
                 this.poll(cx);
             });
             Ok(id)
@@ -478,6 +550,7 @@ impl Execution {
 
     /// Debug a program (`debug.start`) with the breakpoints of its folder.
     pub fn start_debug(&mut self, configuration: Value, breakpoints: Value, cx: &mut Context<Self>) -> Task<Result<String, RpcError>> {
+        let generation = self.generation();
         let start = self.decoded::<DebugInfo>(
             json!({ "op": "debug.start", "configuration": configuration, "breakpoints": breakpoints, "cols": 100, "rows": 24 }),
             cx,
@@ -486,13 +559,14 @@ impl Execution {
             let debug = start.await?;
             let id = debug.id.clone();
             let _ = this.update(cx, |this, cx| {
+                if !this.current(generation, cx) { return; }
                 this.debugs.retain(|known| known.id != debug.id);
                 this.debugs.push(debug);
                 this.debug_id = Some(id.clone());
                 this.pause = None;
                 this.epoch += 1;
                 cx.emit(ExecutionEvent::TerminalsChanged);
-                cx.emit(ExecutionEvent::Started(id.clone()));
+                cx.emit(ExecutionEvent::Started { generation, id: id.clone() });
                 cx.emit(ExecutionEvent::DebugChanged);
                 this.poll(cx);
             });
@@ -510,11 +584,13 @@ impl Execution {
     }
 
     pub fn input(&self, id: &str, data: &str, cx: &App) {
+        if !self.running(id) { return; }
         let (op, _, _, field) = self.kind_of(id).ops();
         self.send(json!({ "op": op, field: id, "data": data }), cx);
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16, cx: &App) {
+        if !self.running(id) { return; }
         let kind = self.kind_of(id);
         // A run without a pseudo-terminal has no size.
         if kind == OperationKind::Run && self.runs.iter().any(|run| run.id == id && !run.spec.terminal) {
@@ -525,6 +601,7 @@ impl Execution {
     }
 
     pub fn stop(&self, id: &str, cx: &App) {
+        if !self.running(id) { return; }
         let (_, _, op, field) = self.kind_of(id).ops();
         self.send(json!({ "op": op, field: id }), cx);
     }
@@ -552,8 +629,8 @@ impl Execution {
             Some(_) => None,
             None => Some(self.decoded::<Vec<DebugThread>>(json!({ "op": "debug.threads", "debugId": debug.id }), cx)),
         };
-        let Some(workspace) = self.workspace_id.clone() else { return };
-        let store = self.store.clone();
+        let generation = self.generation();
+        let epoch = self.epoch;
         let action = action.to_owned();
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let thread = match (thread, threads) {
@@ -562,11 +639,14 @@ impl Execution {
                 (None, None) => None,
             };
             let Some(thread) = thread else { return };
-            let call = store.read_with(cx, |store, _| {
-                store.call("ide", json!({ "op": "debug.control", "workspaceId": workspace, "debugId": debug.id, "action": action, "threadId": thread }))
-            });
+            let Ok(Some(call)) = this.read_with(cx, |this, cx| {
+                if !this.current(generation, cx) || this.epoch != epoch { return None; }
+                this.request(json!({ "op": "debug.control", "debugId": debug.id, "action": action, "threadId": thread }), cx)
+            }) else { return };
             let _ = call.await;
-            let _ = this.update(cx, |this, cx| this.poll(cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.current(generation, cx) { this.poll(cx); }
+            });
         })
         .detach();
         cx.notify();
@@ -597,7 +677,7 @@ impl Execution {
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let Ok(threads) = threads.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.epoch != epoch {
+                if this.epoch != epoch || !this.on_current_host(cx) {
                     return;
                 }
                 let thread = threads.iter().find(|thread| Some(thread.id) == debug.thread_id).or(threads.first()).map(|thread| thread.id);
@@ -629,7 +709,7 @@ impl Execution {
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let Ok(frames) = stack.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.epoch != epoch {
+                if this.epoch != epoch || !this.on_current_host(cx) {
                     return;
                 }
                 let top = frames.first().cloned();
@@ -678,7 +758,7 @@ impl Execution {
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let Ok(scopes) = scopes.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.epoch != epoch {
+                if this.epoch != epoch || !this.on_current_host(cx) {
                     return;
                 }
                 let eager: Vec<i64> = scopes.iter().filter(|scope| !scope.expensive && scope.variables_reference > 0).map(|scope| scope.variables_reference).collect();
@@ -709,7 +789,7 @@ impl Execution {
         cx.spawn(async move |this: WeakEntity<Execution>, cx: &mut AsyncApp| {
             let Ok(variables) = read.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.epoch != epoch {
+                if this.epoch != epoch || !this.on_current_host(cx) {
                     return;
                 }
                 if let Some(pause) = this.pause.as_mut() {
@@ -745,7 +825,7 @@ impl Execution {
             let result = read.await.map(|evaluation| evaluation.result).map_err(|error| crate::i18n::error_text(locale, &error));
             if context == "watch" {
                 let _ = this.update(cx, |this, cx| {
-                    if this.epoch == epoch
+                    if this.epoch == epoch && this.on_current_host(cx)
                         && let Some(pause) = this.pause.as_mut()
                     {
                         pause.watches.insert(expression, result.clone());
@@ -796,7 +876,47 @@ impl PollGuard {
 mod tests {
     use ::core::prelude::v1::test;
 
-    use super::PollGuard;
+    use super::{Background, ExecutionScope, PollGuard, Snapshot, TerminalInfo};
+
+    fn scope(wire: u64, workspace: &str) -> ExecutionScope {
+        ExecutionScope { wire, workspace: workspace.to_owned() }
+    }
+
+    fn state(cursor: u64, count: usize) -> Snapshot {
+        Snapshot {
+            cursor,
+            terminals: (0..count).map(|i| TerminalInfo {
+                id: i.to_string(), cwd: "work".into(), phase: "running".into(), error: None,
+            }).collect(),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn switching_hosts_keeps_distinct_cursors_for_shared_workspace_ids() {
+        let mut cache = Background::default();
+        let windows = scope(1, "same");
+        let wsl = scope(2, "same");
+        let ssh = scope(3, "other");
+        assert_eq!(cache.exchange(Some(windows.clone()), state(7, 1), None).cursor, 0);
+        assert_eq!(cache.exchange(None, Snapshot::default(), Some(&wsl)).cursor, 0);
+        cache.exchange(Some(wsl.clone()), state(11, 2), Some(&ssh));
+        let local = cache.exchange(Some(ssh), state(19, 1), Some(&windows));
+        assert_eq!((local.cursor, local.operations()), (7, 1));
+        let linux = cache.exchange(Some(windows), local, Some(&wsl));
+        assert_eq!((linux.cursor, linux.operations()), (11, 2));
+        assert_eq!(cache.exchange(Some(wsl), linux, Some(&scope(4, "same"))).cursor, 0);
+    }
+
+    #[test]
+    fn only_background_grids_are_evicted_and_the_oldest_replays_from_zero() {
+        let mut cache = Background::default();
+        cache.exchange(Some(scope(1, "a")), state(7, 1), None);
+        cache.exchange(Some(scope(2, "b")), state(9, Background::MAX_GRIDS), None);
+        assert_eq!(cache.0.len(), 1);
+        assert_eq!(cache.exchange(None, Snapshot::default(), Some(&scope(1, "a"))).cursor, 0);
+        assert_eq!(cache.exchange(None, Snapshot::default(), Some(&scope(2, "b"))).cursor, 9);
+    }
 
     #[test]
     fn workspace_switch_drops_stale_poll_without_wedging_new_workspace() {

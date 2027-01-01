@@ -1,6 +1,6 @@
 //! Files and folders handed to Rainy (3.x `launchQueue`, `deliverLaunch` and `openLaunched`): from its own command line
 //! and from later launches, which the single-instance pipe hands to this process. They wait until the Host is ready
-//! and the IDE has shown its last project again, then open there.
+//! and take priority over the previous window's selection.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,69 @@ pub fn init(argv: &[OsString], cx: &mut App) {
     cx.set_global(Launches { queue, delivering: false });
 }
 
+pub fn pending(cx: &App) -> bool {
+    cx.try_global::<Launches>().is_some_and(|l| l.delivering || !l.queue.is_empty())
+}
+
+pub fn recent_files(cx: &App) -> Vec<String> {
+    Ide::global(cx).read(cx).recent_files()
+}
+
+pub fn forget_recent(path: &str, cx: &mut App) {
+    Ide::global(cx).update(cx, |ide, cx| ide.forget_recent(path, cx));
+    cx.refresh_windows();
+}
+
+pub fn open_recent(path: String, window: &mut Window, cx: &mut App) {
+    Ide::global(cx).update(cx, |ide, cx| {
+        ide.open_launched(vec![Launched { path, directory: false }], window, cx).detach();
+    });
+}
+
+pub fn open_containing(key: String, window: &mut Window, cx: &mut App) {
+    Ide::global(cx).update(cx, |ide, cx| ide.promote_single(key, window, cx));
+}
+
+/// A reference is visible, editable input. It never sends anything or changes a saved conversation.
+pub fn reference_single(key: String, window: &mut Window, cx: &mut App) {
+    let Some(path) = Ide::global(cx).read(cx).single_file(&key).map(|h| h.absolute_path.clone()) else { return };
+    if Ide::global(cx).read(cx).is_dirty(&key) {
+        use gpui_kit::component::notification::Notification;
+        window.push_notification(Notification::info(tr(cx, "ide.ideReferenceDisk")),cx);
+    }
+    let store = Store::global(cx);
+    store.update(cx, |s, cx| s.fresh_draft(None, false, cx));
+    let epoch = store.read(cx).selections;
+    window.defer(cx, move |window, cx| {
+        if store.read(cx).selections != epoch { return; }
+        crate::ui::insert_into_composer(format!("@{} ", crate::ui::composer::quote_path(&path)), window, cx);
+        window.dispatch_action(Box::new(crate::ui::ide::ShowChat), cx);
+    });
+}
+
+pub fn choose_files(window: &mut Window, cx: &mut App) {
+    let store = Store::global(cx);
+    let generation = store.read(cx).host_generation;
+    if store.read(cx).is_ssh() {
+        crate::ui::prompt::prompt_text(tr(cx, "ide.ideRemoteFile"), String::new(), tr(cx, "ide.ideOpenFile"),
+            move |path, window, cx| {
+                if Store::global(cx).read(cx).host_generation == generation { open_recent(path, window, cx); }
+            }, window, cx);
+        return;
+    }
+    let choice = cx.prompt_for_paths(PathPromptOptions {
+        files: true, directories: false, multiple: true, prompt: Some(tr(cx, "ide.ideOpenFile")),
+    });
+    window.spawn(cx, async move |cx| {
+        let Ok(Ok(Some(paths))) = choice.await else { return };
+        let _ = cx.update(|window, cx| {
+            if Store::global(cx).read(cx).host_generation != generation { return; }
+            cx.global_mut::<Launches>().queue.extend(paths);
+            deliver(window, cx);
+        });
+    }).detach();
+}
+
 /// Bring the window to the front for each later launch and queue its paths; open what is queued once the IDE has
 /// restored its last project.
 pub fn listen(forwarded: Option<Forwarded>, window: AnyWindowHandle, cx: &mut App) {
@@ -108,6 +171,7 @@ fn deliver(window: &mut Window, cx: &mut App) {
 
 /// One batch: refused on an SSH server; missing paths are reported; on WSL the paths are mapped with one `wslpath` call.
 async fn open(queued: Vec<PathBuf>, target: ExecutionTarget, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
+    let host = cx.update(|_,cx| Store::global(cx).read(cx).host_generation)?;
     if matches!(target, ExecutionTarget::Ssh { .. }) {
         let listed = list(&queued);
         cx.update(|window, cx| {
@@ -133,7 +197,10 @@ async fn open(queued: Vec<PathBuf>, target: ExecutionTarget, cx: &mut AsyncWindo
     };
     let launched: Vec<Launched> =
         entries.iter().zip(host_paths).map(|(entry, path)| Launched { path, directory: entry.kind == LaunchKind::Directory }).collect();
-    let opened = cx.update(|window, cx| Ide::global(cx).update(cx, |ide, cx| ide.open_launched(launched, window, cx)))?;
+    let opened = cx.update(|window, cx| {
+        if Store::global(cx).read(cx).host_generation != host { return Task::ready(()); }
+        Ide::global(cx).update(cx, |ide, cx| ide.open_launched(launched, window, cx))
+    })?;
     opened.await;
     Ok(())
 }

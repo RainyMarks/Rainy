@@ -532,7 +532,8 @@ impl Workbench {
         };
         let left = self.layout.panel_left;
         let ide = self.ide.read(cx);
-        let tree = tool == Tool::Files && ide.workspace.is_some() && self.tool_tree.unwrap_or(width >= 560. || ide.tabs.is_empty());
+        let single = ide.active.as_ref().is_some_and(|key| ide.single_file(key).is_some());
+        let tree = tool == Tool::Files && self.tool_tree.unwrap_or(ide.workspace.is_some() && !single && (width >= 560. || ide.tabs.is_empty()));
         let tree_toggle = (tool == Tool::Files).then(|| {
             Button::new("tool-tree")
                 .ghost()

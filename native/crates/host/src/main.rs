@@ -117,6 +117,7 @@ async fn start() -> Result<()> {
         return serve_run(env, control, commands).await;
     }
     store::create_private_dir(&env.home).context("The Host home cannot be created")?;
+    let _writer = store::own_home(&env.home).await?;
     store::create_private_dir(&env.tmp).context("The Host's temporary folder cannot be created")?;
 
     let seal = credential_key(&control).await?.map(|bytes| credentials::Seal::new(&bytes)).transpose()?;
@@ -127,7 +128,7 @@ async fn start() -> Result<()> {
     network.configure(settings.get().proxy);
 
     let projects = Arc::new(Projects::load(env.home.join("projects.json"))?);
-    let registry = Arc::new(Registry::new(env.carrier_state_root.clone(), env.target_id.clone()));
+    let registry = Arc::new(Registry::new(env.carrier_state_root.clone(), env.target_id.clone()).with_carrier(&control));
     let activity = Arc::new(Activity::default());
     let rpc = Arc::new(RpcHub::default());
     let (info_env, label) = (env.clone(), env.target_label.clone().unwrap_or_else(|| env.kind().to_owned()));
