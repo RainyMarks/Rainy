@@ -1,6 +1,5 @@
 //! Permission evaluation, user approval waits, declarative lifecycle hooks, and post-edit snapshot refresh for [`Session`].
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rainy_protocol::chat::{PendingApproval, ResultContent};
@@ -58,7 +57,6 @@ impl Session {
     pub(super) fn subagent_refusal(&self, name: &str, args: &Value) -> Option<String> {
         let chat = self.chat();
         let rules = chat.workspace_id.as_deref().map(|workspace| self.services.settings.permission_rules(workspace)).unwrap_or_default();
-        let read_only_tools = self.services.mcp.read_only_tools();
         let roots = || self.canonical_roots(&chat);
         let spill_dir = self.services.env.home.join("spill").join(&self.id);
         let decision = decide(&permissions::Input {
@@ -68,7 +66,7 @@ impl Session {
             cwd: Path::new(&chat.cwd),
             roots: &roots,
             rules: &rules,
-            read_only_tools: &read_only_tools,
+            mcp_read_only: false,
             can_remember: false,
             windows: self.services.env.windows,
             spill_dir: Some(&spill_dir),
@@ -82,17 +80,12 @@ impl Session {
         }
     }
 
-    pub(super) async fn before_tool(&self, mcp_tools: &HashSet<String>, id: &str, name: &str, args: &Value, cancel: &CancellationToken) -> Option<Blocked> {
+    pub(super) async fn before_tool(&self, id: &str, name: &str, args: &Value, cancel: &CancellationToken, mcp_read_only: bool) -> Option<Blocked> {
         if self.inner.lock().unwrap().stop_after_step {
             return Some(Blocked { reason: "Skipped: the user refused an earlier tool call in this step.".into(), terminate: true });
         }
-        // The tool list is fixed for the run; an MCP tool turned off or disconnected since then is refused here.
-        if mcp_tools.contains(name) && !self.services.mcp.allows(name) {
-            return Some(Blocked { reason: "This MCP tool was turned off in Settings or its server disconnected. Do not call it again.".into(), terminate: false });
-        }
         let chat = self.chat();
         let rules = chat.workspace_id.as_deref().map(|workspace| self.services.settings.permission_rules(workspace)).unwrap_or_default();
-        let read_only_tools = self.services.mcp.read_only_tools();
         let roots = || self.canonical_roots(&chat);
         let spill_dir = self.services.env.home.join("spill").join(&self.id);
         let decision = decide(&permissions::Input {
@@ -102,7 +95,7 @@ impl Session {
             cwd: Path::new(&chat.cwd),
             roots: &roots,
             rules: &rules,
-            read_only_tools: &read_only_tools,
+            mcp_read_only,
             can_remember: chat.workspace_id.is_some(),
             windows: self.services.env.windows,
             spill_dir: Some(&spill_dir),

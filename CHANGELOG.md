@@ -4,6 +4,12 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.3.1 · 2027-01-02
+
+- **Read large files in pages.** The built-in agent uses the active tool budget for each page and keeps line numbers and the next offset. Explicit line ranges retain the existing line and size limits.
+- **Reuse long chat history.** Rainy reuses unchanged messages and tool definitions when preparing requests. Stream parsing scans newly arrived bytes once. Tool validation errors identify the fields to correct without repeating the full input.
+- **Keep MCP context relevant.** Turn off every tool on a server and its instructions leave the next turn's prompt. Built-in tools skip the MCP inventory. MCP calls check the connection and enabled state before approval and execution.
+
 ## 5.3.0 · 2026-12-31
 
 - **Open a file on its own.** Press Ctrl+Shift+O or open a file from Explorer. The project list stays unchanged. Single-file tabs stay open when you switch projects. Click **Reference in new chat** to add the file path to a draft.

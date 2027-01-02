@@ -4,7 +4,6 @@ mod glob;
 mod rules;
 mod shell_parse;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -39,8 +38,8 @@ pub struct Input<'a> {
     /// Canonical project directories: the working directory and the project's other roots.
     pub roots: &'a dyn Fn() -> Vec<PathBuf>,
     pub rules: &'a PermissionRules,
-    /// MCP tools their server marks read-only.
-    pub read_only_tools: &'a HashSet<String>,
+    /// Only the exact MCP tool bound to this call can assert read-only access.
+    pub mcp_read_only: bool,
     /// Approvals can be remembered: the chat belongs to a project.
     pub can_remember: bool,
     pub windows: bool,
@@ -166,7 +165,7 @@ pub fn decide(input: &Input<'_>) -> Decision {
     }
 
     // 3. `read-only` mode refuses all mutating, shell, external-fetch and non-read-only MCP calls consistently.
-    let read_only_tool = input.read_only_tools.contains(input.tool);
+    let read_only_tool = input.mcp_read_only && input.tool.starts_with("mcp__");
     if input.mode == "read-only" {
         return if read_only_tool { Decision::Allow } else { Decision::Deny(READ_ONLY_REASON.into()) };
     }
@@ -446,7 +445,6 @@ mod tests {
             deny_paths: vec![".env".into(), ".env.*".into(), "~/.ssh/**".into()],
             deny_tools: vec!["mcp__danger__*".into()],
         };
-        let none = HashSet::new();
         let roots = || vec![root.clone()];
         let make = |mode: &'static str, tool: &'static str, args: &'static Value| Input {
             mode,
@@ -455,7 +453,7 @@ mod tests {
             cwd: &root,
             roots: &roots,
             rules: &rules,
-            read_only_tools: &none,
+            mcp_read_only: false,
             can_remember: true,
             windows: false,
             spill_dir: Some(&spill),
@@ -480,6 +478,9 @@ mod tests {
         assert!(matches!(decide(&make("read-only", "read", ssh_read)), Decision::Deny(_)));
         let mcp_bad = Box::leak(Box::new(json!({})));
         assert!(matches!(decide(&make("auto", "mcp__danger__wipe", mcp_bad)), Decision::Deny(_)));
+        assert!(matches!(decide(&Input { mcp_read_only: true, ..make("read-only", "mcp__danger__wipe", mcp_bad) }), Decision::Deny(_)));
+        assert_eq!(decide(&Input { mcp_read_only: true, ..make("read-only", "mcp__db__query", mcp_bad) }), Decision::Allow);
+        assert!(matches!(decide(&make("read-only", "mcp__db__query", mcp_bad)), Decision::Deny(_)));
 
         // Outside-workspace reads ask in `ask` and `read-only` modes.
         let outside_dir = tempfile::tempdir().unwrap();
@@ -506,7 +507,6 @@ mod tests {
     #[test]
     fn decides_by_mode() {
         let rules = PermissionRules::default();
-        let none = HashSet::new();
         let temp = canonical_path(&std::env::temp_dir());
         let roots = || vec![temp.clone()];
         let input = |mode: &'static str, tool: &'static str, args: &'static Value| Input {
@@ -516,7 +516,7 @@ mod tests {
             cwd: &temp,
             roots: &roots,
             rules: &rules,
-            read_only_tools: &none,
+            mcp_read_only: false,
             can_remember: true,
             windows: false,
             spill_dir: None,
@@ -547,10 +547,9 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         let rules = PermissionRules { deny_paths: vec![".env".into()], ..PermissionRules::default() };
-        let none = HashSet::new();
         let roots = || vec![extra.clone()];
         let decide_on = |tool: &str, args: Value| {
-            decide(&Input { mode: "workspace", tool, args: &args, cwd: &cwd, roots: &roots, rules: &rules, read_only_tools: &none, can_remember: false, windows: false, spill_dir: Some(&spill) })
+            decide(&Input { mode: "workspace", tool, args: &args, cwd: &cwd, roots: &roots, rules: &rules, mcp_read_only: false, can_remember: false, windows: false, spill_dir: Some(&spill) })
         };
         let path = |folder: &Path, name: &str| folder.join(name).to_string_lossy().into_owned();
         assert_eq!(decide_on("write", json!({ "file_path": "a.py", "content": "" })), Decision::Allow);

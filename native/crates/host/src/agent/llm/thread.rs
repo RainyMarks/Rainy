@@ -51,6 +51,10 @@ pub(crate) struct Plan {
     pub continued: Option<HttpRequest>,
     /// The request that starts a thread with the whole conversation.
     pub created: HttpRequest,
+    pub fingerprint: Fingerprint,
+}
+
+pub(crate) struct Fingerprint {
     key: u64,
     sent: Vec<u64>,
 }
@@ -91,7 +95,7 @@ pub(crate) fn plan(slot: &Slot, http: &HttpRequest) -> Option<Plan> {
         state.thread.take()
     };
     let mut body: Map<String, Value> = http.body.as_object()?.clone();
-    let mut messages = body.remove("messages")?.as_array()?.clone();
+    let Value::Array(mut messages) = body.remove("messages")? else { return None };
     strip_breakpoints(&mut messages);
     // System prompt and last tool keep their breakpoints; with this one a request carries three of the four allowed.
     body.insert("cache_control".into(), json!({ "type": "ephemeral", "ttl": "1h" }));
@@ -115,23 +119,24 @@ pub(crate) fn plan(slot: &Slot, http: &HttpRequest) -> Option<Plan> {
             && messages[held + 1]["role"] == "user"
     });
     let continued = continued.map(|thread| {
-        let mut body = body.clone();
-        body.remove("system");
-        body.remove("tools");
+        let mut body: Map<String, Value> = body.iter()
+            .filter(|(field, _)| !matches!(field.as_str(), "system" | "tools"))
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect();
         body.insert("messages".into(), Value::Array(messages[thread.sent.len() + 1..].to_vec()));
         body.insert("thread".into(), json!({ "type": "continue", "previous_message_id": thread.id }));
         HttpRequest { url: http.url.clone(), headers: headers.clone(), body: Value::Object(body) }
     });
     body.insert("messages".into(), Value::Array(messages));
     body.insert("thread".into(), json!({ "type": "create" }));
-    Some(Plan { continued, created: HttpRequest { url: http.url.clone(), headers, body: Value::Object(body) }, key, sent })
+    Some(Plan { continued, created: HttpRequest { url: http.url.clone(), headers, body: Value::Object(body) }, fingerprint: Fingerprint { key, sent } })
 }
 
-/// Anthropic stored the reply `id` to a request of `plan`: the next request continues from it.
-pub(crate) fn stored(slot: &Slot, plan: Plan, id: &str) {
+/// Anthropic stored the reply `id` to this request. The next request continues from it.
+pub(crate) fn stored(slot: &Slot, fingerprint: Fingerprint, id: &str) {
     let mut state = slot.0.lock().unwrap();
     if !state.off {
-        state.thread = Some(Thread { id: id.to_owned(), key: plan.key, sent: plan.sent, stored: Instant::now() });
+        state.thread = Some(Thread { id: id.to_owned(), key: fingerprint.key, sent: fingerprint.sent, stored: Instant::now() });
     }
 }
 
@@ -209,7 +214,7 @@ mod tests {
         assert_eq!(body["cache_control"]["type"], "ephemeral");
         assert!(body["system"][0].get("cache_control").is_some());
         assert_eq!(first.created.headers, [("anthropic-beta".to_owned(), format!("a,{BETA}"))]);
-        stored(&slot, first, "msg_1");
+        stored(&slot, first.fingerprint, "msg_1");
         // The next request holds the same messages, the reply, and new ones; breakpoints moved with the end.
         let next = plan(&slot, &whole(json!([user("one", false), reply("r1"), user("two", true)]))).unwrap();
         let continued = next.continued.as_ref().unwrap();
@@ -217,7 +222,7 @@ mod tests {
         assert_eq!(continued.body["messages"], json!([user("two", false)]));
         assert!(continued.body.get("system").is_none() && continued.body.get("tools").is_none());
         assert_eq!(continued.body["max_tokens"], 1000);
-        stored(&slot, next, "msg_2");
+        stored(&slot, next.fingerprint, "msg_2");
         let third = plan(&slot, &whole(json!([user("one", false), reply("r1"), user("two", false), reply("r2"), user("three", true)]))).unwrap();
         assert_eq!(third.continued.unwrap().body["messages"], json!([user("three", false)]));
     }
@@ -227,7 +232,7 @@ mod tests {
         let slot = Slot::default();
         let started = |slot: &Slot| {
             let first = plan(slot, &whole(json!([user("one", true)]))).unwrap();
-            stored(slot, first, "msg_1");
+            stored(slot, first.fingerprint, "msg_1");
         };
         // Compacted or edited history.
         started(&slot);

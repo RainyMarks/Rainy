@@ -1,5 +1,6 @@
 //! `read`: a line-numbered window of a text file.
 
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::encoding::{Encoding, decode};
 use super::{Tool, ToolContext, ToolOutput, Updates, params, spec, version_of};
+use crate::agent::budget::TextCost;
 use crate::agent::llm::ToolSpec;
 
 /// Lines returned by one call.
@@ -30,11 +32,11 @@ pub struct Window {
 
 /// The window `offset..offset+limit` (1-based) of a sequence of lines.
 #[allow(dead_code)]
-pub fn window(lines: impl Iterator<Item = String>, offset: usize, limit: usize, display: &str) -> Result<Window, String> {
+pub fn window<T: AsRef<str>>(lines: impl Iterator<Item = T>, offset: usize, limit: usize, display: &str) -> Result<Window, String> {
     window_cancellable(lines, offset, limit, display, None, false)
 }
 
-fn window_cancellable(lines: impl Iterator<Item = String>, offset: usize, limit: usize, display: &str, cancelled: Option<&AtomicBool>, stop_after_window: bool) -> Result<Window, String> {
+fn window_cancellable<T: AsRef<str>>(lines: impl Iterator<Item = T>, offset: usize, limit: usize, display: &str, cancelled: Option<&AtomicBool>, stop_after_window: bool) -> Result<Window, String> {
     let mut window = Window { lines: Vec::new(), total: 0, capped: false };
     let mut bytes = 0;
     for raw in lines {
@@ -49,8 +51,10 @@ fn window_cancellable(lines: impl Iterator<Item = String>, offset: usize, limit:
             }
             continue;
         }
-        let line = raw.strip_suffix('\r').unwrap_or(&raw);
-        let text = if line.chars().count() > MAX_LINE_LENGTH { format!("{}... (line truncated to {MAX_LINE_LENGTH} chars)", crate::text::truncate_chars(line, MAX_LINE_LENGTH)) } else { line.to_owned() };
+        let raw = raw.as_ref();
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let prefix = if line.len() > MAX_LINE_LENGTH { crate::text::truncate_chars(line, MAX_LINE_LENGTH) } else { line };
+        let text = if prefix.len() < line.len() { format!("{prefix}... (line truncated to {MAX_LINE_LENGTH} chars)") } else { line.to_owned() };
         let size = text.len() + usize::from(!window.lines.is_empty());
         if bytes + size > MAX_BYTES {
             window.capped = true;
@@ -68,19 +72,49 @@ fn window_cancellable(lines: impl Iterator<Item = String>, offset: usize, limit:
     Ok(window)
 }
 
-/// `<path>…</path><type>file</type><content>…</content>`.
-pub fn format(display: &str, offset: usize, window: &Window, encoding: Option<&str>) -> String {
-    let end = window.lines.last().map_or(offset.saturating_sub(1), |(number, _)| *number);
-    let footer = if window.capped {
-        format!("(Output capped. Showing lines {offset}-{end}. Use offset={} to continue.)", end + 1)
+fn footer(out: &mut impl Write, offset: usize, end: usize, window: &Window) {
+    if end >= offset {
+        let _ = out.write_char('\n');
+    }
+    if window.capped {
+        let _ = writeln!(out, "(Output capped. Showing lines {offset}-{end}. Use offset={} to continue.)", end + 1);
     } else if end < window.total {
-        format!("(Showing lines {offset}-{end} of {}. Use offset={} to continue.)", window.total, end + 1)
+        let _ = writeln!(out, "(Showing lines {offset}-{end} of {}. Use offset={} to continue.)", window.total, end + 1);
     } else {
-        format!("(End of file - total {} lines)", window.total)
-    };
-    let body = if window.lines.is_empty() { footer } else { format!("{}\n\n{footer}", window.lines.iter().map(|(number, text)| format!("{number}: {text}")).collect::<Vec<_>>().join("\n")) };
-    let encoding = encoding.map_or_else(String::new, |encoding| format!("<encoding>{encoding}</encoding>\n"));
-    format!("<path>{display}</path>\n<type>file</type>\n{encoding}<content>\n{body}\n</content>")
+        let _ = writeln!(out, "(End of file - total {} lines)", window.total);
+    }
+    let _ = out.write_str("</content>");
+}
+
+/// Return complete numbered lines. A single line can exceed the soft budget so every page advances.
+fn format(display: &str, offset: usize, window: &Window, encoding: Option<&str>, tokens: Option<u64>) -> (String, usize) {
+    let mut output = format!("<path>{display}</path>\n<type>file</type>\n");
+    if let Some(encoding) = encoding {
+        let _ = writeln!(output, "<encoding>{encoding}</encoding>");
+    }
+    output.push_str("<content>\n");
+    let mut budget = tokens.map(|limit| (limit, TextCost::of(&output)));
+    let (mut kept, mut count) = (output.len(), 0);
+    for (index, (number, text)) in window.lines.iter().enumerate() {
+        let start = output.len();
+        let _ = writeln!(output, "{number}: {text}");
+        if let Some((limit, body)) = &mut budget {
+            body.add_str(&output[start..]);
+            if index > 0 && body.tokens() > *limit {
+                break;
+            }
+            let mut cost = *body;
+            footer(&mut cost, offset, *number, window);
+            if index > 0 && cost.tokens() > *limit {
+                // The shorter EOF footer can make the entire file fit even if a continuation would not.
+                continue;
+            }
+        }
+        (kept, count) = (output.len(), index + 1);
+    }
+    output.truncate(kept);
+    footer(&mut output, offset, offset.saturating_sub(1) + count, window);
+    (output, count)
 }
 
 /// Bytes kept of one line of a file too large to decode whole: enough for more than [`MAX_LINE_LENGTH`] characters, so
@@ -125,11 +159,9 @@ fn capped_lines(mut reader: impl std::io::BufRead) -> impl Iterator<Item = Strin
     })
 }
 
-/// Lines of text the way a file splits them: a final newline ends the last line rather than starting another.
-fn split_lines(text: &str) -> impl Iterator<Item = String> + '_ {
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    let empty = text.is_empty();
-    trimmed.split('\n').map(str::to_owned).filter(move |_| !empty)
+/// Borrow even the lines scanned only for the total. Strip exactly one CR in the shared window code.
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n')
 }
 
 #[derive(Deserialize)]
@@ -162,7 +194,7 @@ impl Read {
                 "properties": {
                     "file_path": { "type": "string", "description": "Path to read, resolved by the filesystem backend." },
                     "offset": { "type": "number", "description": "1-based first line to return. Defaults to 1." },
-                    "limit": { "type": "number", "description": format!("Maximum number of lines to return. Defaults to {MAX_LINES}.") },
+                    "limit": { "type": "number", "description": format!("Line limit (1-{MAX_LINES}). Omit for a token-budgeted page. Continue with the suggested offset.") },
                 },
                 "required": ["file_path"],
             }),
@@ -208,9 +240,11 @@ impl Read {
         };
         self.context.observations.record(&absolute, Some(version));
         self.context.touched(&absolute);
+        let tokens = params.limit.is_none().then(|| (self.context.tool_tokens)());
+        let (output, count) = format(&display, offset, &window, encoding.as_deref(), tokens);
         Ok(ToolOutput::text(
-            format(&display, offset, &window, encoding.as_deref()),
-            json!({ "path": display, "offset": offset, "lineCount": window.lines.len(), "totalLines": window.total }),
+            output,
+            json!({ "path": display, "offset": offset, "lineCount": count, "totalLines": window.total }),
         ))
     }
 }
@@ -244,15 +278,81 @@ impl Tool for Read {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::budget::estimate_text;
+    use rainy_protocol::chat::ResultContent;
 
     #[test]
     fn windows_lines_like_3x() {
         let text = "one\r\ntwo\nthree\n";
         let window = window(split_lines(text), 2, 1, "a.txt").unwrap();
         assert_eq!((window.lines.clone(), window.total), (vec![(2, "two".to_owned())], 3));
-        assert_eq!(format("a.txt", 2, &window, None), "<path>a.txt</path>\n<type>file</type>\n<content>\n2: two\n\n(Showing lines 2-2 of 3. Use offset=3 to continue.)\n</content>");
+        assert_eq!(format("a.txt", 2, &window, None, None).0, "<path>a.txt</path>\n<type>file</type>\n<content>\n2: two\n\n(Showing lines 2-2 of 3. Use offset=3 to continue.)\n</content>");
         assert!(super::window(split_lines("a\n"), 5, 10, "a.txt").is_err());
         assert_eq!(super::window(split_lines(""), 1, 10, "e").unwrap().total, 0);
+        let blanks = super::window(split_lines("\n\r\nend\r\r\n"), 1, 10, "e").unwrap();
+        assert_eq!(blanks.lines, [(1, String::new()), (2, String::new()), (3, "end\r".into())]);
+        assert!(window_cancellable(split_lines(text), 1, 1, "a.txt", Some(&AtomicBool::new(true)), false).is_err());
+    }
+
+    #[test]
+    fn default_pages_use_the_model_budget_and_resume_without_gaps() {
+        const BUDGET: u64 = 163;
+        let dir = tempfile::tempdir().unwrap();
+        let path = "雨.txt";
+        let lines: Vec<_> = (1..=60).map(|n| format!("sample {n} UTF-16 中文内容 😀")).collect();
+        let bytes = super::super::encoding::encode(Encoding::Utf16Le, true, &lines.join("\r\n")).unwrap();
+        std::fs::write(dir.path().join(path), bytes).unwrap();
+        let mut context = super::super::test_context(dir.path());
+        context.tool_tokens = Arc::new(|| BUDGET);
+        let tool = Read::new(context);
+        let read = |args| tool.run(args, &AtomicBool::new(false)).unwrap();
+        let mut offset = 1;
+        while offset <= lines.len() {
+            let page = read(json!({ "file_path": path, "offset": offset }));
+            let details = page.details.unwrap();
+            let count = details["lineCount"].as_u64().unwrap() as usize;
+            assert!(count > 0 && count < lines.len());
+            assert_eq!(details["totalLines"], lines.len());
+            let ResultContent::Text { text } = &page.content[0] else { panic!("expected read text") };
+            assert!(text.contains("<encoding>UTF-16LE</encoding>"));
+            assert!(estimate_text(text) <= BUDGET);
+            let body = text.split_once("<content>\n").unwrap().1.split_once("\n\n").unwrap().0;
+            let expected: Vec<_> = (offset..offset + count).map(|n| format!("{n}: {}", lines[n - 1])).collect();
+            assert_eq!(body, expected.join("\n"));
+            offset += count;
+            if offset <= lines.len() {
+                assert!(text.contains(&format!("Use offset={offset} to continue.")));
+            } else {
+                assert!(text.contains("(End of file - total 60 lines)"));
+            }
+        }
+        let explicit = read(json!({ "file_path": path, "limit": lines.len() }));
+        assert_eq!(explicit.details.unwrap()["lineCount"], lines.len());
+        assert!(matches!(&explicit.content[0], ResultContent::Text { text } if estimate_text(text) > BUDGET));
+    }
+
+    #[test]
+    fn a_shorter_eof_footer_can_fit_the_last_lines() {
+        let source = "a\nb\nc\n";
+        let page = window(split_lines(source), 1, MAX_LINES, "a").unwrap();
+        let full = format("a", 1, &page, None, None);
+        let budget = estimate_text(&full.0);
+        assert_eq!(format("a", 1, &page, None, Some(budget)), full);
+    }
+
+    #[test]
+    fn budget_keeps_one_whole_line_and_only_truncates_beyond_the_character_limit() {
+        let line = "雨".repeat(MAX_LINE_LENGTH);
+        let source = format!("{line}\r\n{line}x\r\nlast");
+        let first = window(split_lines(&source), 1, MAX_LINES, "a").unwrap();
+        let (text, count) = format("a", 1, &first, None, Some(100));
+        assert_eq!(count, 1);
+        assert!(text.contains(&format!("1: {line}\n\n")) && text.contains("Use offset=2"));
+        let streamed = window_cancellable(capped_lines(std::io::Cursor::new(source)), 2, 1, "a", None, true).unwrap();
+        let (text, count) = format("a", 2, &streamed, None, Some(100));
+        assert_eq!(count, 1);
+        assert!(text.contains(&format!("2: {line}... (line truncated to {MAX_LINE_LENGTH} chars)")));
+        assert!(text.contains("Output capped. Showing lines 2-2. Use offset=3"));
     }
 
     #[test]

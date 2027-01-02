@@ -37,7 +37,7 @@ fn effort_messages(model: &Model) -> bool {
 /// A tool result's content: one string when it is all text, blocks when it holds images.
 fn result_blocks(content: &[ResultContent]) -> Value {
     if !content.iter().any(|part| matches!(part, ResultContent::Image { .. })) {
-        return json!(super::text_parts(content));
+        return Value::String(super::text_parts(content));
     }
     let mut blocks: Vec<Value> = content
         .iter()
@@ -63,7 +63,7 @@ fn messages(model: &Model, request: &Request<'_>, active_effort: &str) -> Vec<Va
     let nudge = crate::agent::profile::Profile::of(&model.id).batch_nudge();
     let mut index = 0;
     while index < replayed.len() {
-        match &replayed[index] {
+        match replayed[index].as_ref() {
             Message::User { content: UserContent::Text(text), .. } => {
                 if !text.trim().is_empty() {
                     params.push(json!({ "role": "user", "content": [{ "type": "text", "text": text }] }));
@@ -79,7 +79,7 @@ fn messages(model: &Model, request: &Request<'_>, active_effort: &str) -> Vec<Va
                     })
                     .collect();
                 if !blocks.is_empty() {
-                    params.push(json!({ "role": "user", "content": blocks }));
+                    params.push(message_with_blocks("user", blocks));
                 }
             }
             Message::Assistant(reply) => {
@@ -109,18 +109,20 @@ fn messages(model: &Model, request: &Request<'_>, active_effort: &str) -> Vec<Va
                 {
                     efforts.insert(params.len(), level.to_owned());
                 }
-                params.push(json!({ "role": "assistant", "content": blocks }));
+                params.push(message_with_blocks("assistant", blocks));
             }
             Message::ToolResult(_) => {
                 let mut results = Vec::new();
-                while let Some(Message::ToolResult(result)) = replayed.get(index) {
-                    results.push(json!({ "type": "tool_result", "tool_use_id": result.tool_call_id, "content": result_blocks(&result.content), "is_error": result.is_error }));
+                while let Some(Message::ToolResult(result)) = replayed.get(index).map(AsRef::as_ref) {
+                    let mut block = json!({ "type": "tool_result", "tool_use_id": result.tool_call_id, "content": null, "is_error": result.is_error });
+                    block["content"] = result_blocks(&result.content);
+                    results.push(block);
                     index += 1;
                 }
                 if let Some(nudge) = nudge {
                     results.push(json!({ "type": "text", "text": nudge }));
                 }
-                params.push(json!({ "role": "user", "content": results }));
+                params.push(message_with_blocks("user", results));
                 continue;
             }
         }
@@ -144,6 +146,13 @@ fn messages(model: &Model, request: &Request<'_>, active_effort: &str) -> Vec<Va
     }
     with_efforts.push(json!({ "role": "system", "content": [], "output_config": { "effort": active_effort } }));
     with_efforts
+}
+
+/// Move potentially large tool outputs and image blocks straight into the request.
+fn message_with_blocks(role: &str, blocks: Vec<Value>) -> Value {
+    let mut entry = json!({ "role": role });
+    entry["content"] = Value::Array(blocks);
+    entry
 }
 
 fn marks(blocks: &Value) -> usize {
@@ -236,8 +245,11 @@ pub(crate) fn request(model: &Model, request: &Request<'_>, api_key: Option<&str
             .iter()
             .enumerate()
             .map(|(index, tool)| {
-                let schema = json!({ "type": "object", "properties": tool.parameters.get("properties").cloned().unwrap_or_else(|| json!({})), "required": tool.parameters.get("required").cloned().unwrap_or_else(|| json!([])) });
-                let mut entry = json!({ "name": tool.name, "description": tool.description, "eager_input_streaming": true, "input_schema": schema });
+                let mut schema = json!({ "type": "object" });
+                schema["properties"] = tool.parameters.get("properties").cloned().unwrap_or_else(|| json!({}));
+                schema["required"] = tool.parameters.get("required").cloned().unwrap_or_else(|| json!([]));
+                let mut entry = json!({ "name": tool.name, "description": tool.description, "eager_input_streaming": true });
+                entry["input_schema"] = schema;
                 if index == last {
                     entry["cache_control"] = cache_control();
                 }

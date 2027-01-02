@@ -64,7 +64,7 @@ fn messages(model: &Model, request: &Request<'_>, compat: &Compat) -> Vec<Value>
     let replayed = replay(request.messages, model, &|id, _| normalize_id(id, model));
     let mut index = 0;
     while index < replayed.len() {
-        match &replayed[index] {
+        match replayed[index].as_ref() {
             Message::User { content: UserContent::Text(text), .. } => params.push(json!({ "role": "user", "content": text })),
             Message::User { content: UserContent::Parts(parts), .. } => {
                 let content: Vec<Value> = parts
@@ -86,7 +86,7 @@ fn messages(model: &Model, request: &Request<'_>, compat: &Compat) -> Vec<Value>
             }
             Message::ToolResult(_) => {
                 let mut images = Vec::new();
-                while let Some(Message::ToolResult(result)) = replayed.get(index) {
+                while let Some(Message::ToolResult(result)) = replayed.get(index).map(AsRef::as_ref) {
                     let text = super::text_parts(&result.content);
                     let has_images = result.content.iter().any(|part| matches!(part, ResultContent::Image { .. }));
                     let content = if !text.is_empty() {
@@ -96,7 +96,9 @@ fn messages(model: &Model, request: &Request<'_>, compat: &Compat) -> Vec<Value>
                     } else {
                         "(no tool output)".into()
                     };
-                    params.push(json!({ "role": "tool", "content": content, "tool_call_id": result.tool_call_id }));
+                    let mut entry = json!({ "role": "tool", "content": null, "tool_call_id": result.tool_call_id });
+                    entry["content"] = Value::String(content);
+                    params.push(entry);
                     if model.images {
                         for part in &result.content {
                             if let ResultContent::Image { data, mime_type } = part {
@@ -124,8 +126,9 @@ fn assistant(model: &Model, reply: &AssistantMessage, compat: &Compat) -> Option
     message.insert("role".into(), json!("assistant"));
     message.insert("content".into(), Value::Null);
     let text: String = reply.content.iter().filter_map(|block| if let AssistantBlock::Text { text, .. } = block { (!text.trim().is_empty()).then_some(text.as_str()) } else { None }).collect();
-    if !text.is_empty() {
-        message.insert("content".into(), json!(text));
+    let has_text = !text.is_empty();
+    if has_text {
+        message.insert("content".into(), Value::String(text));
     }
     let thinking: Vec<(&str, Option<&str>)> = reply
         .content
@@ -142,7 +145,7 @@ fn assistant(model: &Model, reply: &AssistantMessage, compat: &Compat) -> Option
         .content
         .iter()
         .filter_map(|block| match block {
-            AssistantBlock::ToolCall { id, name, arguments, .. } => Some(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": Value::Object(arguments.clone()).to_string() } })),
+            AssistantBlock::ToolCall { id, name, arguments, .. } => Some(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": serde_json::to_string(arguments).unwrap_or_default() } })),
             _ => None,
         })
         .collect();
@@ -153,7 +156,7 @@ fn assistant(model: &Model, reply: &AssistantMessage, compat: &Compat) -> Option
     if compat.reasoning_on_assistant && model.reasoning.reasons() && !message.contains_key("reasoning_content") {
         message.insert("reasoning_content".into(), json!(""));
     }
-    (!text.is_empty() || has_calls).then_some(Value::Object(message))
+    (has_text || has_calls).then_some(Value::Object(message))
 }
 
 fn tools(request: &Request<'_>) -> Vec<Value> {

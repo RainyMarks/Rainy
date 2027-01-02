@@ -1,6 +1,6 @@
 //! Tool arguments checked against the tool's JSON schema before the call runs (pi-ai `validateToolArguments`):
 //! optional fields sent as `null` are dropped, strings that spell a number or a boolean are converted, and what still
-//! does not fit is reported to the model with the arguments it sent.
+//! does not fit is reported by field. The preceding tool call already carries the arguments.
 
 use serde_json::{Map, Value};
 
@@ -139,8 +139,7 @@ pub fn validate(tool: &str, schema: &Value, arguments: &Map<String, Value>) -> R
     if errors.is_empty() {
         return Ok(value);
     }
-    let received = serde_json::to_string_pretty(&Value::Object(arguments.clone())).unwrap_or_default();
-    Err(format!("Validation failed for tool \"{tool}\":\n{}\n\nReceived arguments:\n{received}", errors.iter().map(|error| format!("  - {error}")).collect::<Vec<_>>().join("\n")))
+    Err(format!("Validation failed for tool \"{tool}\":\n  - {}", errors.join("\n  - ")))
 }
 
 #[cfg(test)]
@@ -157,6 +156,14 @@ mod tests {
         assert_eq!(validate("read", &schema, &args).unwrap(), json!({ "path": "a" }));
         let error = validate("read", &schema, &json!({ "offset": "x" }).as_object().unwrap().clone()).unwrap_err();
         assert!(error.contains("/path: Expected required property") && error.contains("/offset: Expected number"));
+    }
+
+    #[test]
+    fn reports_all_field_errors_without_echoing_the_payload() {
+        let schema = json!({ "type": "object", "properties": { "content": { "type": "string" }, "overwrite": { "type": "boolean" } }, "required": ["path"] });
+        let args = json!({ "content": "large file contents\n".repeat(4096), "overwrite": "unsure" });
+        let error = validate("write", &schema, args.as_object().unwrap()).unwrap_err();
+        assert_eq!(error, "Validation failed for tool \"write\":\n  - /path: Expected required property\n  - /overwrite: Expected boolean");
     }
 
     #[test]

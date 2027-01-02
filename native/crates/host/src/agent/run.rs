@@ -17,7 +17,7 @@ pub struct State {
     pub model: Model,
     pub reasoning: Option<Level>,
     pub system: String,
-    pub tools: Vec<Arc<dyn Tool>>,
+    pub tools: ToolSet,
     pub messages: Vec<Message>,
     pub session_id: Option<String>,
     pub api_key: Option<String>,
@@ -25,9 +25,28 @@ pub struct State {
     pub thread: Option<Arc<llm::thread::Slot>>,
 }
 
-impl State {
-    pub fn specs(&self) -> Vec<llm::ToolSpec> {
-        self.tools.iter().map(|tool| tool.spec().clone()).collect()
+/// Replace the executable tools and their schemas together when switching model or phase.
+/// The budget check and every request in the same run borrow one snapshot.
+pub struct ToolSet {
+    handles: Vec<Arc<dyn Tool>>,
+    specs: Vec<llm::ToolSpec>,
+}
+
+impl ToolSet {
+    pub fn new(handles: Vec<Arc<dyn Tool>>) -> Self {
+        let specs = handles.iter().map(|tool| tool.spec().clone()).collect();
+        Self { handles, specs }
+    }
+
+    pub fn specs(&self) -> &[llm::ToolSpec] {
+        &self.specs
+    }
+
+    fn find(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.handles.iter().find(|tool| tool.spec().name == name).or_else(|| {
+            let mut matches = self.handles.iter().filter(|tool| tool.spec().name.eq_ignore_ascii_case(name));
+            matches.next().filter(|_| matches.next().is_none())
+        })
     }
 }
 
@@ -68,7 +87,7 @@ pub trait Hooks: Send + Sync {
     fn streaming(&self, event: llm::Event, reply: &AssistantMessage);
 
     /// Refuse a call, or let it run (`None`).
-    fn before_tool(&self, id: &str, name: &str, args: &Value, cancel: &CancellationToken) -> impl Future<Output = Option<Blocked>> + Send;
+    fn before_tool(&self, id: &str, name: &str, args: &Value, cancel: &CancellationToken, mcp_read_only: bool) -> impl Future<Output = Option<Blocked>> + Send;
 
     /// After a tool finishes executing (before its result reaches the model): hooks may run post-edit actions or
     /// append LSP error diagnostics.
@@ -98,12 +117,8 @@ enum Prepared {
 async fn prepare<H: Hooks>(state: &State, hooks: &H, id: &str, name: &str, arguments: &Map<String, Value>, cancel: &CancellationToken) -> Prepared {
     let done = |output: ToolOutput| Prepared::Done { id: id.to_owned(), name: name.to_owned(), output };
     // A name that differs only in letter case is the tool meant; any other unknown name gets the list to choose from.
-    let tool = state.tools.iter().find(|tool| tool.spec().name == name).or_else(|| {
-        let mut matches = state.tools.iter().filter(|tool| tool.spec().name.eq_ignore_ascii_case(name));
-        matches.next().filter(|_| matches.next().is_none())
-    });
-    let Some(tool) = tool.cloned() else {
-        let names: Vec<&str> = state.tools.iter().map(|tool| tool.spec().name.as_str()).collect();
+    let Some(tool) = state.tools.find(name).cloned() else {
+        let names: Vec<&str> = state.tools.specs().iter().map(|spec| spec.name.as_str()).collect();
         return done(failed(format!("Tool {name} not found. Available tools: {}", names.join(", "))));
     };
     let name = tool.spec().name.clone();
@@ -112,7 +127,11 @@ async fn prepare<H: Hooks>(state: &State, hooks: &H, id: &str, name: &str, argum
         Ok(args) => args,
         Err(message) => return done(failed(message)),
     };
-    let blocked = hooks.before_tool(id, name, &args, cancel).await;
+    let mcp_read_only = match tool.mcp_read_only() {
+        Ok(read_only) => read_only,
+        Err(message) => return done(failed(message)),
+    };
+    let blocked = hooks.before_tool(id, name, &args, cancel, mcp_read_only).await;
     if cancel.is_cancelled() {
         return done(failed("Operation aborted"));
     }
@@ -156,11 +175,7 @@ fn result_of(id: &str, name: &str, output: ToolOutput) -> (ToolResult, bool) {
 }
 
 fn is_sequential(state: &State, name: &str) -> bool {
-    let tool = state.tools.iter().find(|tool| tool.spec().name == name).or_else(|| {
-        let mut matches = state.tools.iter().filter(|tool| tool.spec().name.eq_ignore_ascii_case(name));
-        matches.next().filter(|_| matches.next().is_none())
-    });
-    tool.is_none_or(|tool| tool.sequential())
+    state.tools.find(name).is_none_or(|tool| tool.sequential())
 }
 
 /// Run the calls of one reply; consecutive non-sequential read-only calls run concurrently while sequential tools
@@ -277,24 +292,27 @@ pub async fn run<H: Hooks>(llm: &Llm, state: &mut State, prompts: Vec<(Message, 
             state.messages.push(message);
         }
         hooks.prepare_request(state, cancel).await;
-        let specs = state.specs();
-        let request = Request { reasoning: state.reasoning, session_id: state.session_id.as_deref(), thread: state.thread.as_deref(), ..Request::new(&state.system, &state.messages, &specs) };
+        let request = Request { reasoning: state.reasoning, session_id: state.session_id.as_deref(), thread: state.thread.as_deref(), ..Request::new(&state.system, &state.messages, state.tools.specs()) };
         hooks.event(Event::ReplyStarted).await;
         let mut stream = |event: llm::Event, reply: &AssistantMessage| hooks.streaming(event, reply);
         let reply = llm.stream(&state.model, &request, state.api_key.clone(), cancel, &mut stream).await;
         hooks.event(Event::Reply(&reply)).await;
-        state.messages.push(Message::Assistant(reply.clone()));
         if reply.stop_reason == "error" || reply.stop_reason == "aborted" {
+            state.messages.push(Message::Assistant(reply));
             hooks.finish_turn();
             hooks.event(Event::TurnEnded).await;
             return;
         }
-        more_calls = false;
-        if reply.content.iter().any(|block| matches!(block, AssistantBlock::ToolCall { .. })) {
+        let results = if reply.content.iter().any(|block| matches!(block, AssistantBlock::ToolCall { .. })) {
             let (results, terminate) = run_tools(state, hooks, &reply, cancel).await;
             more_calls = !terminate;
-            state.messages.extend(results.into_iter().map(Message::ToolResult));
-        }
+            results
+        } else {
+            more_calls = false;
+            Vec::new()
+        };
+        state.messages.push(Message::Assistant(reply));
+        state.messages.extend(results.into_iter().map(Message::ToolResult));
         let end = hooks.finish_turn();
         hooks.event(Event::TurnEnded).await;
         // A stopped run asks once more and records the stopped reply, as 3.x did.
@@ -361,7 +379,7 @@ mod tests {
             }
         }
         fn streaming(&self, _event: llm::Event, _reply: &AssistantMessage) {}
-        async fn before_tool(&self, _id: &str, _name: &str, _args: &Value, _cancel: &CancellationToken) -> Option<Blocked> {
+        async fn before_tool(&self, _id: &str, _name: &str, _args: &Value, _cancel: &CancellationToken, _mcp_read_only: bool) -> Option<Blocked> {
             None
         }
         async fn prepare_request(&self, _state: &mut State, _cancel: &CancellationToken) {}
@@ -395,7 +413,7 @@ mod tests {
             model: Model::from_setup(&setup, 4096),
             reasoning: None,
             system: String::new(),
-            tools: vec![tool],
+            tools: ToolSet::new(vec![tool]),
             messages: Vec::new(),
             session_id: None,
             api_key: None,
@@ -491,7 +509,7 @@ mod tests {
             model: Model::from_setup(&setup, 4096),
             reasoning: None,
             system: String::new(),
-            tools: vec![make("read", false), make("grep", false), make("edit", true)],
+            tools: ToolSet::new(vec![make("read", false), make("grep", false), make("edit", true)]),
             messages: Vec::new(),
             session_id: None,
             api_key: None,

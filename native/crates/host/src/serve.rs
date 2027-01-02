@@ -163,7 +163,7 @@ fn guard_for(cwd: &Path, rules: PermissionRules, spill: PathBuf, windows: bool) 
             cwd: &cwd,
             roots: &|| roots.clone(),
             rules: &rules,
-            read_only_tools: &Default::default(),
+            mcp_read_only: false,
             can_remember: false,
             windows,
             spill_dir: Some(&spill),

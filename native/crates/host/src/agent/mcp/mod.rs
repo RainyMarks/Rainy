@@ -4,7 +4,7 @@
 pub mod client;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -223,7 +223,7 @@ impl McpManager {
             .collect()
     }
 
-    /// Instructions of connected servers, for the system prompt.
+    /// A server whose tools are all switched off has no instructions to send.
     pub fn instructions(&self) -> Vec<(String, String)> {
         self.connections
             .lock()
@@ -231,29 +231,11 @@ impl McpManager {
             .iter()
             .filter_map(|connection| {
                 let held = connection.lock().unwrap();
-                (held.state == "ready" && !held.instructions.is_empty()).then(|| (held.config.name.clone(), held.instructions.clone()))
+                (held.state == "ready" && held.config.enabled && held.client.is_some() && !held.instructions.trim().is_empty()
+                    && held.tools.iter().any(|tool| held.config.allows(&tool.name, &tool_name(&held.config.name, &tool.name))))
+                    .then(|| (held.config.name.clone(), held.instructions.clone()))
             })
             .collect()
-    }
-
-    /// Model-facing names of connected tools their server marks read-only.
-    pub fn read_only_tools(&self) -> HashSet<String> {
-        let mut names = HashSet::new();
-        for connection in self.connections.lock().unwrap().iter() {
-            let held = connection.lock().unwrap();
-            if held.state == "ready" {
-                names.extend(held.tools.iter().filter(|tool| tool.read_only).map(|tool| tool_name(&held.config.name, &tool.name)));
-            }
-        }
-        names
-    }
-
-    /// Whether a tool's server is connected and Settings still allows it; a run checks this before each call.
-    pub fn allows(&self, name: &str) -> bool {
-        self.connections.lock().unwrap().iter().any(|connection| {
-            let held = connection.lock().unwrap();
-            held.state == "ready" && held.client.is_some() && held.tools.iter().any(|tool| tool_name(&held.config.name, &tool.name) == name && held.config.allows(&tool.name, name))
-        })
     }
 
     /// The allowed tools of connected servers, deduplicated by model-facing name, with optional output limiting.
@@ -265,13 +247,15 @@ impl McpManager {
             let Some(client) = held.client.clone().filter(|_| held.state == "ready") else { continue };
             let server = held.config.name.clone();
             let call_timeout = call_timeout_for(&held.config);
-            for tool in &held.tools {
+            for (index, tool) in held.tools.iter().enumerate() {
                 let name = tool_name(&server, &tool.name);
                 if !held.config.allows(&tool.name, &name) || !seen.insert(name.clone()) {
                     continue;
                 }
                 let description = if tool.description.is_empty() { format!("{} from MCP server {server}", tool.name) } else { tool.description.clone() };
                 tools.push(Arc::new(McpTool {
+                    connection: Arc::downgrade(connection),
+                    index,
                     client: client.clone(),
                     server: server.clone(),
                     tool: tool.name.clone(),
@@ -578,6 +562,8 @@ fn limit_mcp_text(tool: &str, text: String, limiter: Option<&OutputLimiter>) -> 
 
 /// One server tool as the model calls it.
 struct McpTool {
+    connection: Weak<Mutex<Connection>>,
+    index: usize,
     client: Arc<Client>,
     server: String,
     tool: String,
@@ -592,12 +578,30 @@ impl Tool for McpTool {
         &self.spec
     }
 
+    fn mcp_read_only(&self) -> Result<bool, &'static str> {
+        const UNAVAILABLE: &str = "This MCP tool was turned off in Settings or its server disconnected. Do not call it again.";
+        // The tool list belongs to one client. A normalized name can collide across servers or tools.
+        let connection = self.connection.upgrade().ok_or(UNAVAILABLE)?;
+        let held = connection.lock().unwrap();
+        let current = held.tools.get(self.index).ok_or(UNAVAILABLE)?;
+        if held.state != "ready" || !held.config.enabled || held.retired.is_cancelled() || self.client.closed.is_cancelled()
+            || held.client.as_ref().is_none_or(|client| !Arc::ptr_eq(client, &self.client))
+            || current.name != self.tool || !held.config.allows(&self.tool, &self.spec.name)
+            || (self.read_only && !current.read_only)
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(self.read_only && current.read_only)
+    }
+
     fn sequential(&self) -> bool {
         !self.read_only
     }
 
     fn execute(&self, _call_id: String, args: Value, cancel: CancellationToken, _updates: Updates) -> BoxFuture<'_, Result<ToolOutput, String>> {
         Box::pin(async move {
+            // Settings can change while waiting for an approval or another call in the batch.
+            self.mcp_read_only()?;
             let total = CALL_TOTAL_TIMEOUT.max(self.call_timeout);
             let result = self
                 .client
@@ -625,7 +629,7 @@ impl Tool for McpTool {
                 && content.is_empty()
                 && let Some(structured) = result.get("structuredContent").filter(|value| !value.is_null())
             {
-                text_parts.push(serde_json::to_string_pretty(structured).unwrap_or_default());
+                text_parts.push(structured.to_string());
             }
             if !text_parts.is_empty() {
                 let limited = limit_mcp_text(&self.spec.name, text_parts.join("\n"), self.limiter.as_ref());
@@ -649,6 +653,51 @@ mod tests {
         let long = tool_name("server", &"x".repeat(80));
         assert_eq!(long.len(), 64);
         assert!(long.starts_with("mcp__server__xxx"));
+    }
+
+    #[tokio::test]
+    async fn permissions_and_instructions_follow_the_bound_tool_and_live_settings() {
+        let network = Arc::new(Network::new(false, None));
+        let manager = McpManager::new(network.clone());
+        // Construct local transports only. No request is made.
+        let url = url::Url::parse("http://127.0.0.1:1/").unwrap();
+        let client = Client::http(&network, &url, Vec::new()).await;
+        let connection = Arc::new(Mutex::new(Connection {
+            config: serde_json::from_value(json!({"name":"s","enabled":true,"transport":"streamable-http"})).unwrap(),
+            state: "ready",
+            error: None,
+            client: Some(client),
+            tools: parse_tools(&[
+                json!({"name":"a.b"}),
+                json!({"name":"a_b","annotations":{"readOnlyHint":true}}),
+            ]),
+            instructions: "guide".into(),
+            reconnect_attempts: 0,
+            retired: CancellationToken::new(),
+        }));
+        manager.connections.lock().unwrap().push(connection.clone());
+        assert_eq!(manager.instructions(), [("s".into(), "guide".into())]);
+        let tools = manager.tools(None);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].mcp_read_only(), Ok(false));
+        connection.lock().unwrap().tools[0].read_only = true;
+        assert_eq!(tools[0].mcp_read_only(), Ok(false));
+        connection.lock().unwrap().config.disabled_tools.push("a.b".into());
+        assert!(tools[0].mcp_read_only().is_err());
+        let alternate = manager.tools(None);
+        assert_eq!(alternate[0].mcp_read_only(), Ok(true));
+        connection.lock().unwrap().config.disabled_tools.push("mcp__s__a_b".into());
+        assert!(alternate[0].mcp_read_only().is_err());
+        assert!(manager.instructions().is_empty());
+        assert!(alternate[0].execute("id".into(), json!({}), CancellationToken::new(), crate::agent::tools::no_updates()).await.unwrap_err().contains("turned off"));
+        let replacement = Client::http(&network, &url, Vec::new()).await;
+        {
+            let mut held = connection.lock().unwrap();
+            held.config.disabled_tools.clear();
+            held.client = Some(replacement);
+        }
+        assert!(tools[0].mcp_read_only().is_err());
+        assert!(alternate[0].mcp_read_only().is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ with an editor, Office previews and SSH remote development, in one ~16.4 MB Wind
 
 [![Download for Windows](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=Download%20for%20Windows&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![Changelog](https://img.shields.io/badge/Changelog-5.3.0-0f172a?style=for-the-badge)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/Changelog-5.3.1-0f172a?style=for-the-badge)](CHANGELOG.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -253,6 +253,8 @@ The agent adapts to each model family the way its vendor's own agent does: Claud
 
 Long chats keep their full record. When the context fills up, older tool outputs leave it first; when that is not enough, an earlier span is folded into a checkpoint. Nothing is deleted: the model reads any earlier message, command output or pasted document back verbatim with its `recall` tool. **Settings → General → When the context fills up** picks how a span is folded: Read back (the default: an index, no extra request) or Summary (the model writes one). With Anthropic's own API, Claude chats send only what was added since the previous reply (Anthropic's message threads), so long chats start answering sooner.
 
+The built-in agent's `read` tool pages through large files using the active tool budget. Each partial page gives the next `offset`. If you only need one section, ask for a range such as “read lines 300 through 360.” The usual line and size limits still apply when the agent specifies a `limit`.
+
 Click the model button below the composer to choose **Reasoning effort** before the first message or adjust it in an existing chat. A change applies to the next model request. Requests already in flight keep their original setting. Optical look offers a slider. The button also shows an external agent’s remaining quota when it drops below 20%.
 
 Rainy matches the endpoint, protocol and full model ID. For example, Step 5 offers five levels on StepFun and three on Alibaba Cloud, while MiniMax M3 offers an on/off switch. See [Reasoning levels](docs/reasoning-models.md) for Grok, Ant Ling, Kimi and other models. External agents use the levels their CLI reports on that host.
@@ -272,11 +274,11 @@ The selected Windows, WSL or SSH environment must reach the model service. Throu
 - **Verifiable releases**: on first start the installed files are checked one by one against a signed manifest.
 
 <a id="whats-new"></a>
-## What's new in 5.3.0
+## What's new in 5.3.1
 
-- **Open one file and resume later.** Press Ctrl+Shift+O to open a file without adding a project. Rainy restores editor tabs and drafts at startup.
-- **Work across hosts.** Switch projects and chats across Windows, WSL and multiple SSH servers in the sidebar. Tasks on connected hosts continue while you switch.
-- **Set reasoning effort by model.** Choose a supported level for Grok, Ling, Step, MiniMax, Kimi and other models, or use the model default.
+- **Read large files in pages.** The built-in agent uses the active tool budget for each page and keeps line numbers and the next offset. Explicit line ranges retain the existing line and size limits.
+- **Reuse long chat history.** Rainy reuses unchanged messages and tool definitions when preparing requests. Stream parsing scans newly arrived bytes once. Tool validation errors identify the fields to correct without repeating the full input.
+- **Keep MCP context relevant.** Turn off every tool on a server and its instructions leave the next turn's prompt. Built-in tools skip the MCP inventory. MCP calls check the connection and enabled state before approval and execution.
 
 [Watch the 30-second launch film in Chinese · Rainy 5.1](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -359,10 +361,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.3.0/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.3.1/environment-components
 ```
 
-Replace `Ubuntu` only when your WSL build distribution has another name, and `5.3.0` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
+Replace `Ubuntu` only when your WSL build distribution has another name, and `5.3.1` with the version in `package.json`. The native interface and the Host also need Rust's GNU toolchain (`x86_64-pc-windows-gnu`), MSYS2 UCRT64, `cargo-zigbuild` and Zig. Any redistribution of modified builds must follow `GPL-3.0-only`, the Section 7 notices in [NOTICE](NOTICE), and the trademark and visual asset boundaries in [TRADEMARKS.md](TRADEMARKS.md).
 
 For development, `pnpm run build` builds the viewer pages into `dist/renderer`; the native interface and Host live in `native/`: `cd native && cargo build -p rainy -p rainy-host` builds both (copy `rainy-host.exe` into `tmp/dev-resources/windows-host/`), and `bash native/scripts/run-ui.sh` starts the window with the scratch data folder `tmp/ui-data`. Developers can start with the [architecture](docs/architecture.md) and [AGENTS.md](AGENTS.md).
 

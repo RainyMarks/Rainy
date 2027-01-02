@@ -176,7 +176,7 @@ impl Hooks for SubHooks {
         (self.progress)(progress);
     }
 
-    async fn before_tool(&self, _id: &str, name: &str, args: &Value, _cancel: &CancellationToken) -> Option<Blocked> {
+    async fn before_tool(&self, _id: &str, name: &str, args: &Value, _cancel: &CancellationToken, _mcp_read_only: bool) -> Option<Blocked> {
         if self.limit.is_cancelled() {
             return Some(Blocked { reason: "The sub-agent was stopped.".into(), terminate: true });
         }
@@ -203,7 +203,7 @@ pub async fn run_subagent(llm: &Llm, input: Input, cancel: CancellationToken) ->
         model: input.resolved.model.clone(),
         reasoning: input.resolved.thinking,
         system: system_prompt(&input.cwd, input.windows),
-        tools: input.tools,
+        tools: run::ToolSet::new(input.tools),
         messages: Vec::new(),
         session_id: None,
         api_key: input.api_key,
@@ -253,12 +253,12 @@ mod tests {
         });
         let hooks = SubHooks { track: Mutex::default(), progress: Arc::new(|_| {}), usage: Arc::new(|_| {}), limit: CancellationToken::new(), guard };
         let cancel = CancellationToken::new();
-        let refused = hooks.before_tool("1", "read", &serde_json::json!({ "file_path": "/home/user/.ssh/id_ed25519" }), &cancel).await.expect("refused");
+        let refused = hooks.before_tool("1", "read", &serde_json::json!({ "file_path": "/home/user/.ssh/id_ed25519" }), &cancel, false).await.expect("refused");
         assert_eq!(refused.reason, "outside the project");
         assert!(!refused.terminate);
-        assert!(hooks.before_tool("2", "read", &serde_json::json!({ "file_path": "src/main.rs" }), &cancel).await.is_none());
+        assert!(hooks.before_tool("2", "read", &serde_json::json!({ "file_path": "src/main.rs" }), &cancel, false).await.is_none());
         hooks.limit.cancel();
-        assert!(hooks.before_tool("3", "read", &serde_json::json!({ "file_path": "src/main.rs" }), &cancel).await.unwrap().terminate);
+        assert!(hooks.before_tool("3", "read", &serde_json::json!({ "file_path": "src/main.rs" }), &cancel, false).await.unwrap().terminate);
     }
 
     #[tokio::test]

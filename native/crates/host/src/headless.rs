@@ -321,7 +321,7 @@ impl Hooks for RunHooks {
 
     fn streaming(&self, _event: llm::Event, _reply: &AssistantMessage) {}
 
-    async fn before_tool(&self, _id: &str, name: &str, args: &Value, _cancel: &CancellationToken) -> Option<Blocked> {
+    async fn before_tool(&self, _id: &str, name: &str, args: &Value, _cancel: &CancellationToken, _mcp_read_only: bool) -> Option<Blocked> {
         if self.limit.is_cancelled() {
             return Some(Blocked { reason: "The run was stopped.".into(), terminate: true });
         }
@@ -636,7 +636,7 @@ impl Headless {
             model: resolved.model.clone(),
             reasoning: resolved.thinking,
             system,
-            tools,
+            tools: run::ToolSet::new(tools),
             messages: Vec::new(),
             session_id: Some(session.to_owned()),
             api_key: models.api_key(provider),
@@ -739,7 +739,7 @@ fn guard(cwd: &Path, reads: &[PathBuf], spill: &Path, auto: bool, windows: bool)
             cwd: &cwd,
             roots: &|| roots.clone(),
             rules: &rules,
-            read_only_tools: &Default::default(),
+            mcp_read_only: false,
             can_remember: false,
             windows,
             spill_dir: Some(&spill),

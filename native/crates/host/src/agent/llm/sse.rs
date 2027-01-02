@@ -9,66 +9,46 @@ const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 pub struct Events {
     buffer: Vec<u8>,
     name: String,
-    data: Vec<String>,
-    data_bytes: usize,
+    /// Each data field includes its trailing newline, even an empty field.
+    data: String,
     discarding_line: bool,
     discarding_event: bool,
-    /// True right after consuming a trailing `\r` at a chunk or buffer slice boundary so a following `\n` is absorbed.
+    /// A CR already ended a line. Absorb a following LF even if the pair straddles chunks.
     pending_lf: bool,
 }
 
 impl Events {
     /// The events a chunk completes, as `(event name, data)`.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Vec<(String, String)> {
         let mut events = Vec::new();
-        let mut offset = 0;
-        while offset < chunk.len() {
-            if self.pending_lf {
-                self.pending_lf = false;
-                if chunk[offset] == b'\n' {
-                    offset += 1;
-                    continue;
-                }
-            }
-            if self.discarding_line {
-                match chunk[offset..].iter().position(|byte| *byte == b'\n' || *byte == b'\r') {
-                    Some(end) => {
-                        let at = offset + end;
-                        if chunk[at] == b'\r' {
-                            self.pending_lf = true;
-                        }
-                        offset = at + 1;
-                        self.discarding_line = false;
-                    }
-                    None => break,
-                }
+        while !chunk.is_empty() {
+            if std::mem::take(&mut self.pending_lf) && chunk[0] == b'\n' {
+                chunk = &chunk[1..];
                 continue;
             }
-            let room = MAX_LINE_BYTES.saturating_sub(self.buffer.len());
-            let take = (chunk.len() - offset).min(room.max(1));
-            self.buffer.extend_from_slice(&chunk[offset..offset + take]);
-            offset += take;
-            while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n' || *byte == b'\r') {
-                let is_cr = self.buffer[end] == b'\r';
-                let line = String::from_utf8_lossy(&self.buffer[..end]).into_owned();
-                let skip = if is_cr && self.buffer.get(end + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    if is_cr && end + 1 == self.buffer.len() {
-                        self.pending_lf = true;
-                    }
-                    1
-                };
-                self.buffer.drain(..end + skip);
-                self.line(&line, &mut events);
-            }
-            if self.buffer.len() >= MAX_LINE_BYTES {
+            // Scan only new bytes. Complete lines borrow the chunk, and only split lines need a buffer.
+            let end = chunk.iter().position(|byte| *byte == b'\n' || *byte == b'\r').unwrap_or(chunk.len());
+            let (part, rest) = chunk.split_at(end);
+            if self.discarding_line || self.buffer.len().saturating_add(part.len()) >= MAX_LINE_BYTES {
                 self.buffer.clear();
                 self.discarding_line = true;
                 self.discarding_event = true;
-                self.data.clear();
-                self.data_bytes = 0;
+                self.data = String::new();
+            } else if rest.is_empty() {
+                self.buffer.extend_from_slice(part);
+            } else if self.buffer.is_empty() {
+                self.line(&String::from_utf8_lossy(part), &mut events);
+            } else {
+                let mut buffer = std::mem::take(&mut self.buffer);
+                buffer.extend_from_slice(part);
+                self.line(&String::from_utf8_lossy(&buffer), &mut events);
+                buffer.clear();
+                self.buffer = buffer;
             }
+            let Some((&delimiter, tail)) = rest.split_first() else { break };
+            self.discarding_line = false;
+            self.pending_lf = delimiter == b'\r';
+            chunk = tail;
         }
         events
     }
@@ -77,8 +57,8 @@ impl Events {
     pub fn finish(&mut self) -> Vec<(String, String)> {
         let mut events = Vec::new();
         if !self.discarding_line && !self.buffer.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.buffer)).trim_end_matches('\r').to_owned();
-            self.line(&line, &mut events);
+            let buffer = std::mem::take(&mut self.buffer);
+            self.line(&String::from_utf8_lossy(&buffer), &mut events);
         }
         self.buffer.clear();
         self.discarding_line = false;
@@ -90,10 +70,9 @@ impl Events {
     fn line(&mut self, line: &str, events: &mut Vec<(String, String)>) {
         if line.is_empty() {
             if !self.discarding_event && !self.data.is_empty() {
-                events.push((std::mem::take(&mut self.name), self.data.join("\n")));
+                self.data.pop();
+                events.push((std::mem::take(&mut self.name), std::mem::take(&mut self.data)));
             }
-            self.data.clear();
-            self.data_bytes = 0;
             self.name.clear();
             self.discarding_event = false;
             return;
@@ -105,14 +84,14 @@ impl Events {
         match field {
             "event" => self.name = value.to_owned(),
             "data" => {
-                if self.data_bytes.saturating_add(value.len() + 1) > MAX_EVENT_BYTES {
+                if self.data.len().saturating_add(value.len() + 1) > MAX_EVENT_BYTES {
                     self.discarding_event = true;
-                    self.data.clear();
-                    self.data_bytes = 0;
+                    self.data = String::new();
                     return;
                 }
-                self.data_bytes += value.len() + 1;
-                self.data.push(value.to_owned());
+                self.data.reserve(value.len() + 1);
+                self.data.push_str(value);
+                self.data.push('\n');
             }
             _ => {}
         }
@@ -133,6 +112,29 @@ mod tests {
     }
 
     #[test]
+    fn every_pair_of_chunk_boundaries_preserves_fields_utf8_and_eof() {
+        let wire = ": ping\r\nevent: delta\rdata: 雨🌧️\ndata:\r\ndata:  tail\r\n\r\ndata\n\ndata: 末".as_bytes();
+        let expected = vec![("delta".to_owned(), "雨🌧️\n\n tail".to_owned()), (String::new(), String::new()), (String::new(), "末".to_owned())];
+        for first in 0..=wire.len() {
+            for second in first..=wire.len() {
+                let mut events = Events::default();
+                let mut parsed = events.push(&wire[..first]);
+                parsed.extend(events.push(&wire[first..second]));
+                parsed.extend(events.push(&wire[second..]));
+                parsed.extend(events.finish());
+                assert_eq!(parsed, expected, "split at {first} and {second}");
+                assert!(events.finish().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_data_fields_count_towards_event_limit_and_recover_at_blank_line() {
+        let mut events = Events { data: "\n".repeat(MAX_EVENT_BYTES), ..Events::default() };
+        assert_eq!(events.push(b"data:\ndata: ignored\n\ndata: ok\n\n"), vec![(String::new(), "ok".to_owned())]);
+    }
+
+    #[test]
     fn discarding_oversized_line_absorbs_crlf_split_across_chunks() {
         let mut events = Events::default();
         let mut oversized = b"data: ".to_vec();
@@ -147,11 +149,12 @@ mod tests {
     #[test]
     fn max_line_boundary_does_not_split_crlf_into_blank_line() {
         let mut events = Events::default();
-        // Line 1 ends with `\r` at exact byte index MAX_LINE_BYTES - 1, while its `\n` remains in `chunk[offset]`.
+        // The longest valid line ends with CR as the last byte of the first chunk.
         let mut payload = b"data: ".to_vec();
         payload.resize(MAX_LINE_BYTES - 1, b'a');
         payload.extend_from_slice(b"\r\ndata: tail\r\n\r\n");
-        let parsed = events.push(&payload);
+        assert!(events.push(&payload[..MAX_LINE_BYTES]).is_empty());
+        let parsed = events.push(&payload[MAX_LINE_BYTES..]);
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].1.ends_with("\ntail"));
         assert_eq!(parsed[0].1.len(), (MAX_LINE_BYTES - 1 - 6) + 1 + 4);

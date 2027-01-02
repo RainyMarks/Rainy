@@ -197,6 +197,60 @@ async fn reasoning_level_reaches_openai_compatible_requests_after_create_and_mod
 }
 
 #[tokio::test]
+async fn read_pages_match_the_transcript_and_replay_across_turns() {
+    let work = tempfile::tempdir().unwrap();
+    let line = "let value = calculate(position, offset); // 计算偏移量";
+    std::fs::write(work.path().join("sample.txt"), format!("{line}\r\n").repeat(2000)).unwrap();
+    let host = HostProcess::spawn_with_user_home(Some(work.path()));
+    let mut rpc = RpcSession::new(WsClient::connect(host.port, &host.auth_cookie().await).await);
+    let ws = rpc.call("ide", json!({"op":"workspaces.open","path":work.path()})).await.unwrap();
+    let (port, mock) = start_mock_llm(vec![
+        MockAction::ToolCall { id: "page".into(), name: "read".into(), arguments: json!({"file_path":"sample.txt"}).to_string() },
+        MockAction::StreamText { chunks: vec!["First page read.".into()], delay_ms: 0 },
+    ]).await;
+    rpc.call("models.configure", json!({
+        "provider":"mock-page", "baseURL":format!("http://127.0.0.1:{port}/v1"), "api":"openai-completions",
+        "model":"mock-1", "local":true, "contextWindow":128000, "maxTokens":2048
+    })).await.unwrap();
+    rpc.call("models.select", json!({ "provider": "mock-page", "model": "mock-1" })).await.unwrap();
+    let created = rpc.call("sessions.create", json!({"workspaceId":ws["workspaceId"],"permission":"ask"})).await.unwrap();
+    let id = &created["id"];
+    let mut pages = Vec::new();
+    for turn in 0..2 {
+        rpc.call("chat.send", json!({"sessionId":id,"text":format!("Read page {turn}")})).await.unwrap();
+        loop {
+            let (event, data) = rpc.next_event(Duration::from_secs(15)).await;
+            if data["sessionId"] != *id { continue; }
+            if event == "session.entry" && data["entry"]["kind"] == "toolResult" {
+                let entry = &data["entry"];
+                assert_eq!(entry["isError"], false);
+                let count = entry["details"]["lineCount"].as_u64().unwrap();
+                let text = entry["content"][0]["text"].as_str().unwrap();
+                if turn == 0 {
+                    assert!(count > 0 && count < 300);
+                    let next = count + 1;
+                    assert!(text.contains(&format!("{count}: {line}\n\n")) && text.contains(&format!("Use offset={next} to continue.")));
+                    mock.script.lock().unwrap().push_back(MockAction::ToolCall {
+                        id: "range".into(), name: "read".into(), arguments: json!({"file_path":"sample.txt","offset":next,"limit":300}).to_string(),
+                    });
+                } else {
+                    assert_eq!(count, 300);
+                    let start = entry["details"]["offset"].as_u64().unwrap();
+                    assert!(text.contains(&format!("<content>\n{start}: {line}\n")));
+                }
+                pages.push(text.to_owned());
+            }
+            if event == "session.state" && data["status"] == "idle" && pages.len() > turn { break; }
+        }
+    }
+    assert_eq!(pages.len(), 2);
+    let calls = mock.requests.lock().unwrap();
+    let sent: Vec<_> = calls.last().unwrap()["messages"].as_array().unwrap().iter()
+        .filter(|msg| msg["role"] == "tool").map(|msg| msg["content"].as_str().unwrap()).collect();
+    assert_eq!(sent, pages);
+}
+
+#[tokio::test]
 async fn project_collaboration_runs_local_members_once_per_request() {
     let work = tempfile::tempdir().unwrap();
     let host = HostProcess::spawn_with_user_home(Some(work.path()));

@@ -1,6 +1,5 @@
 //! Native agent run loop, recovery/retry waiting, context compaction, and `run::Hooks` glue for [`Session`].
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -94,7 +93,7 @@ impl Session {
 
     /// Prepare the initial state of one run iteration (used both when starting fresh and when continuing seamlessly
     /// into the next queued message inside the same `drive` task).
-    pub(super) async fn prepare_run(self: &Arc<Self>, prompts: Vec<(Message, Meta)>) -> HostResult<(State, Vec<(Message, Meta)>, Resolved, HashSet<String>, CancellationToken)> {
+    pub(super) async fn prepare_run(self: &Arc<Self>, prompts: Vec<(Message, Meta)>) -> HostResult<(State, Vec<(Message, Meta)>, Resolved, CancellationToken)> {
         if self.inner.lock().unwrap().closing {
             return Err(HostError::new("closed", l("对话正在关闭。", "This chat is closing.")));
         }
@@ -131,7 +130,6 @@ impl Session {
         }
         let injections = self.first_request_context(&resolved).await?;
         let tools = self.tools();
-        let mcp_tools: HashSet<String> = self.services.mcp.tools(None).iter().map(|tool| tool.spec().name.clone()).collect();
         let system = self.system_prompt(&tools);
         let cancel = CancellationToken::new();
         let entries = {
@@ -160,14 +158,14 @@ impl Session {
             model: resolved.model.clone(),
             reasoning: resolved.thinking,
             system,
-            tools,
+            tools: run::ToolSet::new(tools),
             messages,
             session_id: Some(self.id.clone()),
             api_key: self.services.models.api_key(&resolved.setup.provider),
             thread: Some(self.thread.clone()),
         };
         let prompts: Vec<(Message, Meta)> = prompts.into_iter().chain(injections).collect();
-        Ok((state, prompts, resolved, mcp_tools, cancel))
+        Ok((state, prompts, resolved, cancel))
     }
 
     /// Abort startup/continuation cleanly when preparation fails: clears any stranded queue items so the session
@@ -199,7 +197,7 @@ impl Session {
     /// Launch a run after the caller has atomically set `Inner::starting = true`.
     pub(super) async fn start_run_claimed(self: &Arc<Self>, prompts: Vec<(Message, Meta)>, guard: StartGuard<'_>) -> HostResult<()> {
         match self.prepare_run(prompts).await {
-            Ok((state, prompts, resolved, mcp_tools, cancel)) => {
+            Ok((state, prompts, resolved, cancel)) => {
                 // Keep lock order `inner -> task` so `drive` cannot finish or race ahead before `task` is recorded
                 // and `starting` is cleared, and re-check `closing` atomically before spawning.
                 let closed = {
@@ -214,7 +212,7 @@ impl Session {
                         true
                     } else {
                         let this = self.clone();
-                        let task = tokio::spawn(async move { this.drive(state, prompts, resolved, mcp_tools, cancel).await });
+                        let task = tokio::spawn(async move { this.drive(state, prompts, resolved, cancel).await });
                         *self.task.lock().unwrap() = Some(task);
                         inner.starting = false;
                         false
@@ -250,7 +248,7 @@ impl Session {
                         let relay = tokio::spawn(async move {
                             let relay_guard = StartGuard::new(&this);
                             match this.prepare_run(next_messages).await {
-                                Ok((state, prompts, resolved, mcp_tools, cancel)) => {
+                                Ok((state, prompts, resolved, cancel)) => {
                                     let closed = {
                                         let mut inner = this.inner.lock().unwrap();
                                         inner.starting = false;
@@ -270,7 +268,7 @@ impl Session {
                                         this.publish_state();
                                         this.services.rpc.emit("sessions.changed", this.summary());
                                     } else {
-                                        this.drive(state, prompts, resolved, mcp_tools, cancel).await;
+                                        this.drive(state, prompts, resolved, cancel).await;
                                     }
                                 }
                                 Err(relay_err) => {
@@ -296,9 +294,9 @@ impl Session {
         }
     }
 
-    async fn drive(self: Arc<Self>, mut state: State, mut prompts: Vec<(Message, Meta)>, mut resolved: Resolved, mut mcp_tools: HashSet<String>, mut cancel: CancellationToken) {
+    async fn drive(self: Arc<Self>, mut state: State, mut prompts: Vec<(Message, Meta)>, mut resolved: Resolved, mut cancel: CancellationToken) {
         loop {
-            let hooks = RunHooks { session: self.clone(), mcp_tools, resolved: resolved.clone() };
+            let hooks = RunHooks { session: self.clone(), resolved: resolved.clone() };
             loop {
                 run::run(&self.services.models.llm, &mut state, std::mem::take(&mut prompts), &hooks, &cancel).await;
                 if !self.recover(&resolved, &mut state).await {
@@ -309,7 +307,7 @@ impl Session {
                 Some(next_messages) => {
                     let guard = StartGuard::new(&self);
                     match self.prepare_run(next_messages).await {
-                        Ok((next_state, next_prompts, next_resolved, next_mcp, next_cancel)) => {
+                        Ok((next_state, next_prompts, next_resolved, next_cancel)) => {
                             let closed = {
                                 let mut inner = self.inner.lock().unwrap();
                                 inner.starting = false;
@@ -333,7 +331,6 @@ impl Session {
                             state = next_state;
                             prompts = next_prompts;
                             resolved = next_resolved;
-                            mcp_tools = next_mcp;
                             cancel = next_cancel;
                         }
                         Err(error) => {
@@ -410,8 +407,9 @@ impl Session {
         if matches!(history.last(), Some(Message::Assistant(_))) {
             return false;
         }
-        state.tools = self.tools();
-        state.system = self.system_prompt(&state.tools);
+        let tools = self.tools();
+        state.system = self.system_prompt(&tools);
+        state.tools = run::ToolSet::new(tools);
         state.messages = history;
         if clear_reported {
             let mut inner = self.inner.lock().unwrap();
@@ -569,8 +567,9 @@ impl Session {
         let refit = phase_changed || latest.model.id != state.model.id || tool_style(&latest.model) != tool_style(&state.model);
         state.model = latest.model.clone();
         if refit {
-            state.tools = self.tools();
-            state.system = self.system_prompt(&state.tools);
+            let tools = self.tools();
+            state.system = self.system_prompt(&tools);
+            state.tools = run::ToolSet::new(tools);
             let mut inner = self.inner.lock().unwrap();
             inner.reported = None;
             inner.last_estimate_prefix = None;
@@ -588,10 +587,10 @@ impl Session {
         }
         state.api_key = self.services.models.api_key(&latest.setup.provider);
         let Ok(budget) = resolve_budget(state.model.context_window, Some(state.model.max_tokens)) else { return };
-        let specs = state.specs();
+        let specs = state.tools.specs();
         let model_key = calibration_key(&state.model, state.reasoning);
         let prev_prefix = self.inner.lock().unwrap().last_estimate_prefix;
-        let (estimate, next_prefix) = estimate_messages_incremental(&state.system, &specs, &state.messages, prev_prefix.as_ref());
+        let (estimate, next_prefix) = estimate_messages_incremental(&state.system, specs, &state.messages, prev_prefix.as_ref());
         let (ratio, running, reported) = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_estimate = estimate;
@@ -600,7 +599,7 @@ impl Session {
             inner.last_sent = (state.messages.len(), state.system.len(), specs.len());
             (inner.calibration.factor_for(&model_key), inner.run.is_some(), inner.reported)
         };
-        let mut tokens = match reported.as_ref().filter(|reported| reported.covers(&state.system, &specs, &state.messages)) {
+        let mut tokens = match reported.as_ref().filter(|reported| reported.covers(&state.system, specs, &state.messages)) {
             Some(reported) => reported.tokens + (estimate_added(&state.messages[reported.covered..]) as f64 * ratio).ceil() as u64,
             None => (estimate as f64 * ratio).ceil() as u64,
         };
@@ -613,7 +612,7 @@ impl Session {
                     let entries = Arc::clone(&self.inner.lock().unwrap().entries);
                     let rebuilt: Vec<Message> = build_context(&entries).into_iter().map(|item| item.message).collect();
                     drop(entries);
-                    let (estimate, next_prefix) = estimate_messages_incremental(&state.system, &specs, &rebuilt, None);
+                    let (estimate, next_prefix) = estimate_messages_incremental(&state.system, specs, &rebuilt, None);
                     tokens = (estimate as f64 * ratio).ceil() as u64;
                     let mut inner = self.inner.lock().unwrap();
                     inner.last_estimate = estimate;
@@ -823,7 +822,6 @@ impl Session {
 
 struct RunHooks {
     session: Arc<Session>,
-    mcp_tools: HashSet<String>,
     resolved: Resolved,
 }
 
@@ -842,8 +840,8 @@ impl Hooks for RunHooks {
         self.session.on_stream(event, reply);
     }
 
-    async fn before_tool(&self, id: &str, name: &str, args: &Value, cancel: &CancellationToken) -> Option<Blocked> {
-        self.session.before_tool(&self.mcp_tools, id, name, args, cancel).await
+    async fn before_tool(&self, id: &str, name: &str, args: &Value, cancel: &CancellationToken, mcp_read_only: bool) -> Option<Blocked> {
+        self.session.before_tool(id, name, args, cancel, mcp_read_only).await
     }
 
     async fn after_tool(&self, id: &str, name: &str, args: &Value, output: &mut ToolOutput) {
@@ -923,13 +921,13 @@ mod tests {
             model: resolved.model.clone(),
             reasoning: resolved.thinking,
             system: system.clone(),
-            tools,
+            tools: run::ToolSet::new(tools),
             messages: vec![Message::User { content: llm::UserContent::Text("hello".into()), timestamp: 10.0 }],
             session_id: Some(chat.id.clone()),
             api_key: None,
             thread: None,
         };
-        let specs_len = state.specs().len();
+        let specs_len = state.tools.specs().len();
         let rep = super::super::super::budget::Reported { tokens: 1234, covered: 1, last_timestamp: 10.0, system_len: system.len(), tools: specs_len };
         session.inner.lock().unwrap().reported = Some(rep);
 
@@ -991,7 +989,7 @@ mod tests {
             model: initial.model.clone(),
             reasoning: Some(llm::Level::Off),
             system,
-            tools,
+            tools: run::ToolSet::new(tools),
             messages: vec![
                 Message::User { content: llm::UserContent::Text("check".into()), timestamp: 1.0 },
                 Message::Assistant(reply),

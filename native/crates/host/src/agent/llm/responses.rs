@@ -53,7 +53,7 @@ fn tool_output(model: &Model, content: &[ResultContent]) -> Value {
     let text = super::text_parts(content);
     let images: Vec<(&String, &String)> = content.iter().filter_map(|part| if let ResultContent::Image { data, mime_type } = part { Some((data, mime_type)) } else { None }).collect();
     if images.is_empty() || !model.images {
-        return json!(if !text.is_empty() {
+        return Value::String(if !text.is_empty() {
             text
         } else if !images.is_empty() {
             "(see attached image)".into()
@@ -133,8 +133,8 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
     let replayed = replay(request.messages, model, &|id, source| normalize_id(id, model, source));
     let thinking_on = model.level(request.reasoning).is_some_and(|(_, wire)| wire != Wire::Off);
     let guard_deepseek_reasoning = is_deepseek_responses(model) && thinking_on;
-    let last_user_idx = replayed.iter().rposition(|message| matches!(message, Message::User { .. }));
-    for (index, message) in replayed.iter().enumerate() {
+    let last_user_idx = replayed.iter().rposition(|message| matches!(message.as_ref(), Message::User { .. }));
+    for (index, message) in replayed.iter().map(AsRef::as_ref).enumerate() {
         match message {
             Message::User { content: UserContent::Text(text), .. } => items.push(json!({ "role": "user", "content": [{ "type": "input_text", "text": text }] })),
             Message::User { content: UserContent::Parts(parts), .. } => {
@@ -192,7 +192,7 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
                                 custom_calls.insert(call.to_owned());
                                 json!({ "type": "custom_tool_call", "call_id": call, "name": name, "input": arguments.get("input").and_then(Value::as_str).unwrap_or_default() })
                             } else {
-                                json!({ "type": "function_call", "call_id": call, "name": name, "arguments": Value::Object(arguments.clone()).to_string() })
+                                json!({ "type": "function_call", "call_id": call, "name": name, "arguments": serde_json::to_string(arguments).unwrap_or_default() })
                             };
                             if let Some(item) = item {
                                 entry["id"] = json!(item);
@@ -219,7 +219,9 @@ fn input(model: &Model, request: &Request<'_>) -> Vec<Value> {
             Message::ToolResult(result) => {
                 let call = result.tool_call_id.split('|').next().unwrap_or_default();
                 let kind = if custom_calls.contains(call) { "custom_tool_call_output" } else { "function_call_output" };
-                items.push(json!({ "type": kind, "call_id": call, "output": tool_output(model, &result.content) }));
+                let mut entry = json!({ "type": kind, "call_id": call });
+                entry["output"] = tool_output(model, &result.content);
+                items.push(entry);
             }
         }
     }

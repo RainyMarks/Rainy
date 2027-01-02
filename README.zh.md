@@ -13,7 +13,7 @@
 
 [![下载 Windows 版](https://img.shields.io/github/v/release/RainyMarks/Rainy?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%20Windows%20%E7%89%88&color=2563eb)](https://github.com/RainyMarks/Rainy/releases/latest)
 &nbsp;
-[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.3.0-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
+[![更新日志](https://img.shields.io/badge/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97-5.3.1-0f172a?style=for-the-badge)](CHANGELOG.zh.md)
 
 [![Downloads](https://img.shields.io/github/downloads/RainyMarks/Rainy/total?style=flat-square&color=10b981)](https://github.com/RainyMarks/Rainy/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
@@ -253,6 +253,8 @@ Agent 会按模型家族换上它“老家”的用法：Claude 用 Anthropic �
 
 长对话会保留完整记录。上下文快满时，先把较早的工具输出移出上下文；还不够时，把较早的一段对话收成检查点。什么都不会删：模型可以用 `recall` 工具原样查回之前的任何消息、命令输出或粘贴的文档。**设置 → 通用 → 上下文快满时**可以选择怎么收：检索原文（默认，只留索引，不额外请求）或写摘要（让模型写一份摘要）。用 Anthropic 官方接口时，Claude 的对话每次只发送上次回复之后新增的内容（Anthropic 的 message threads），长对话开始回答更快。
 
+内置 Agent 用 `read` 读大文件时，默认按工具预算分页。还有内容时，页末会给出下一行的 `offset`。只关心某一段时，可以直接说“读第 300 到 360 行”。指定范围后，工具按 `offset` 和 `limit` 读取，仍受原有行数和大小上限约束。
+
 点输入框下方的模型按钮，选择**推理强度**（思考程度）。新对话可在首次发送前选档，已有对话可单独调整。新设置从下一次模型请求开始生效，已经发出的请求继续使用原设置。开启光学质感后可用星光滑块。外部 Agent 额度低于 20% 时，按钮也会显示剩余额度。
 
 Rainy 按服务地址、协议和完整模型 ID 显示档位。比如 Step 5 直连有五档，百炼托管的 Step 5 有三档，MiniMax M3 只有开关。Grok、百灵、Kimi 等型号的差异见[推理强度说明](docs/reasoning-models.md)。外部 Agent 使用当前环境中 CLI 报告的档位。
@@ -272,11 +274,11 @@ Rainy 按服务地址、协议和完整模型 ID 显示档位。比如 Step 5 �
 - **发行包可验证**：安装文件首次启动时按签名清单逐个校验。
 
 <a id="whats-new"></a>
-## 5.3.0 新变化
+## 5.3.1 新变化
 
-- **单文件与启动恢复。** 按 Ctrl+Shift+O 打开文件，无需添加项目。下次启动时继续上次的工作，恢复编辑器标签和草稿。
-- **跨环境工作。** 在同一侧栏切换本机、WSL 和多台 SSH 服务器上的项目与会话。切换时，已连接的后台任务继续运行。
-- **按模型调节思考程度。** 支持 Grok、百灵、Step、MiniMax、Kimi 等模型，按接口显示可用档位，也可跟随模型默认。
+- **大文件按需读取。** 内置 Agent 默认根据当前工具预算分段读取，保留行号，下一段从提示的位置继续。指定行数时仍按原来的行数和大小上限读取。
+- **长对话减少重复工作。** 组装请求时复用未变化的消息与工具定义，流式回复分包到达时只扫描新增字节。工具参数校验失败会指出具体字段，不再回显整段参数。
+- **减少无关的 MCP 内容。** 关闭某台服务器上的全部工具后，新一轮对话会省去这台服务器的说明。内置工具无需遍历所有 MCP 服务，MCP 工具在审批和执行前会核对连接与启用状态。
 
 [观看 5.1.0 发布短片 · 轻一点，快一步](https://github.com/RainyMarks/Rainy/releases/download/v5.1.0/Rainy-5.1.0-Launch.mp4)
 
@@ -359,10 +361,10 @@ git clone https://github.com/RainyMarks/Rainy.git
 cd Rainy
 pnpm install --frozen-lockfile
 node scripts/bootstrap-release-inputs.mjs --manifest toolpacks/build-inputs.v1.json
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.3.0/environment-components
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Distribution Ubuntu -ComponentSource release/offline-5.3.1/environment-components
 ```
 
-只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.3.0` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
+只有 WSL 构建发行版名称不同时，才替换命令中的 `Ubuntu`；`5.3.1` 换成 `package.json` 中的版本号。构建原生界面和 Host 还需要 Rust 的 GNU 工具链（`x86_64-pc-windows-gnu`）、MSYS2 UCRT64、`cargo-zigbuild` 和 Zig。对外分发修改后的构建产物须遵守 `GPL-3.0-only`、[NOTICE](NOTICE) 中的第 7 条声明以及 [TRADEMARKS.md](TRADEMARKS.md) 的品牌与视觉资产边界。
 
 日常开发时，`pnpm run build` 将文档预览页构建到 `dist/renderer`；原生界面和 Host 在 `native/` 里，用 `cd native && cargo build -p rainy -p rainy-host` 一并构建（把 `rainy-host.exe` 拷入 `tmp/dev-resources/windows-host/`），再用 `bash native/scripts/run-ui.sh` 以临时数据目录 `tmp/ui-data` 启动窗口。开发者可从[架构](docs/architecture.md)和 [AGENTS.md](AGENTS.md) 开始。
 

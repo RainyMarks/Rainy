@@ -33,14 +33,27 @@ pub fn frame_summary(summary: &str, recall: Option<(usize, usize)>) -> String {
 
 /// What the model reads in place of a cleared tool output, entry `number` of the chat.
 pub fn cleared_output(number: usize, content: &[ResultContent]) -> String {
-    let text: Vec<&str> = content.iter().filter_map(|part| if let ResultContent::Text { text } = part { Some(text.as_str()) } else { None }).collect();
-    let text = text.join("\n");
-    let images = content.iter().filter(|part| matches!(part, ResultContent::Image { .. })).count();
-    let mut size = format!("{} lines", text.lines().count());
+    // Match text_parts(content).lines() without allocating a copy of the discarded payload.
+    // Each pair of text blocks adds one LF, even if a block is empty or already ends in LF.
+    let (mut lines, mut images) = (0usize, 0usize);
+    let (mut first, mut last) = (None, None);
+    for part in content {
+        match part {
+            ResultContent::Image { .. } => images += 1,
+            ResultContent::Text { text } => {
+                lines += usize::from(last.is_some()) + text.bytes().filter(|&byte| byte == b'\n').count();
+                last = Some(text.as_str());
+                if first.is_none() {
+                    first = text.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| crate::text::truncate_chars(line, 160));
+                }
+            }
+        }
+    }
+    lines += usize::from(last.is_some_and(|text| !text.is_empty() && !text.ends_with('\n')));
+    let mut size = format!("{lines} lines");
     if images > 0 {
         size.push_str(&format!(", {images} image{}", if images == 1 { "" } else { "s" }));
     }
-    let first = text.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| crate::text::truncate_chars(line, 160));
     let mut note = format!("[Output cleared from context to save space ({size}). recall with entries \"{number}\" returns it verbatim.]");
     if let Some(first) = first {
         note.push_str("\nFirst line: ");
@@ -293,6 +306,28 @@ mod tests {
         assert_eq!(items.iter().map(|item| item.entry_id.as_str()).collect::<Vec<_>>(), ["k1", "u2"]);
         assert_eq!(items[0].number, 6);
         assert!(matches!(&items[0].message, Message::User { content: UserContent::Text(text), .. } if text.contains("<compacted-summary>\nS\n") && text.contains("get it with the recall tool")));
+    }
+
+    #[test]
+    fn cleared_outputs_match_joined_lines_across_empty_and_mixed_blocks() {
+        let image = ResultContent::Image { data: String::new(), mime_type: "image/png".into() };
+        let long = "雨🌙".repeat(100);
+        let blocks = ["", "\r", "\n", "\r\n", "  \r\n", "  hello  \r\n", "last\n\n", &long];
+        for left in blocks {
+            for right in blocks {
+                let parts = [ResultContent::Text { text: left.into() }, image.clone(), ResultContent::Text { text: right.into() }, image.clone()];
+                let joined = format!("{left}\n{right}");
+                let count = joined.lines().count();
+                let mut expected = format!("[Output cleared from context to save space ({count} lines, 2 images). recall with entries \"3\" returns it verbatim.]");
+                if let Some(line) = joined.lines().map(str::trim).find(|line| !line.is_empty()) {
+                    expected.push_str("\nFirst line: ");
+                    expected.extend(line.chars().take(160));
+                }
+                assert_eq!(cleared_output(3, &parts), expected);
+            }
+        }
+        assert!(cleared_output(1, &[image]).contains("(0 lines, 1 image)"));
+        assert!(cleared_output(1, &[]).contains("(0 lines)"));
     }
 
     #[test]

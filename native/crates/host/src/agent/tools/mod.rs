@@ -65,6 +65,10 @@ pub fn no_updates() -> Updates {
 /// One tool the model can call.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
+    /// MCP checks the bound connection before approval. Built-ins have their own permission rules.
+    fn mcp_read_only(&self) -> Result<bool, &'static str> {
+        Ok(false)
+    }
     /// Run alone: a step holding such a call runs its calls one after another. Only `task` runs alongside others.
     fn sequential(&self) -> bool {
         true

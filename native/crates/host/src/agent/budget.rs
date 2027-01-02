@@ -84,28 +84,21 @@ impl TextCost {
     }
 
     pub(crate) fn add_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                self.ascii += 1;
-            } else {
-                // A letter with an accent is a token, a CJK character one and a half, an emoji or rarer ideograph two.
-                self.halves += ch.len_utf8() as u64;
-            }
-        }
+        // Every byte of a non-ASCII UTF-8 scalar contributes one half-token.
+        let ascii = if text.is_ascii() { text.len() } else { text.bytes().filter(u8::is_ascii).count() };
+        self.ascii += ascii as u64;
+        self.halves += (text.len() - ascii) as u64;
     }
 
     /// Cost of `text` serialized as a JSON string literal (including quotes and escape overhead), with zero allocation.
     fn add_json_str(&mut self, text: &str) {
         self.ascii += 2; // opening and closing quotes
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                self.ascii += match ch {
-                    '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
-                    c if (c as u32) < 0x20 => 6, // \u00XX
-                    _ => 1,
-                };
-            } else {
-                self.halves += ch.len_utf8() as u64;
+        for byte in text.bytes() {
+            match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | b'\x08' | b'\x0c' => self.ascii += 2,
+                0..=0x1f => self.ascii += 6, // \u00XX
+                0x20..=0x7f => self.ascii += 1,
+                _ => self.halves += 1,
             }
         }
     }
@@ -724,6 +717,23 @@ mod tests {
         let img = png(1000, 750, 1024);
         assert_eq!(image_tokens(&img), 1000);
         assert_eq!(image_tokens(&img), 1000);
+    }
+
+    #[test]
+    fn byte_costs_match_scalar_counts_and_json_escaping() {
+        let ascii: String = (0u8..=127).map(char::from).collect();
+        let counts = |text: &str| {
+            let ascii = text.chars().filter(char::is_ascii).count() as u64;
+            let halves: u64 = text.chars().filter(|c| !c.is_ascii()).map(|c| c.len_utf8() as u64).sum();
+            (ascii, halves)
+        };
+        for text in ["", &ascii, "é雨🌙", "引号 \"\\\n\t\r and 🦀"] {
+            let raw = TextCost::of(text);
+            assert_eq!((raw.ascii, raw.halves), counts(text));
+            let mut json = TextCost::default();
+            json.add_json_str(text);
+            assert_eq!((json.ascii, json.halves), counts(&serde_json::to_string(text).unwrap()));
+        }
     }
 
     #[test]

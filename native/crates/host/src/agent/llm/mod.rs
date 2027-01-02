@@ -12,6 +12,7 @@ pub mod responses;
 pub(crate) mod sse;
 pub mod thread;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -357,7 +358,7 @@ pub fn context_tokens(messages: &[Message]) -> (u64, bool) {
                 .map(|block| match block {
                     AssistantBlock::Text { text, .. } => text.chars().count(),
                     AssistantBlock::Thinking { thinking, .. } => thinking.chars().count(),
-                    AssistantBlock::ToolCall { name, arguments, .. } => name.chars().count() + Value::Object(arguments.clone()).to_string().chars().count(),
+                    AssistantBlock::ToolCall { name, arguments, .. } => name.chars().count() + serde_json::to_string(arguments).unwrap_or_default().chars().count(),
                 })
                 .sum(),
         }
@@ -468,6 +469,9 @@ impl Llm {
             Some((slot, plan)) => self.send_threaded(slot, plan, &http).await?,
             None => (self.send(&http).await.map_err(|failure| failure.message)?, "whole"),
         };
+        // A long stream only needs the thread fingerprints, not the request bodies or headers.
+        drop(http);
+        let threaded = threaded.map(|(slot, plan)| (slot, plan.fingerprint));
         emit(Event::Started, output);
         // When the first block started, for the log.
         let mut first_block = None;
@@ -482,11 +486,11 @@ impl Llm {
         read_sse_stream(body, &mut *reader, output, emit, STREAM_IDLE_TIMEOUT).await?;
         reader.finish(output, emit)?;
         log::debug!("[llm] {} ({sent}): first block after {} ms", model.id, first_block.unwrap_or_else(|| started.elapsed()).as_millis());
-        if let Some((slot, plan)) = threaded
+        if let Some((slot, fingerprint)) = threaded
             && output.stop_reason != "error"
             && let Some(id) = output.rest.get("responseId").and_then(Value::as_str)
         {
-            thread::stored(slot, plan, id);
+            thread::stored(slot, fingerprint, id);
         }
         Ok(())
     }
@@ -518,9 +522,10 @@ impl Llm {
     async fn send(&self, http: &HttpRequest) -> Result<reqwest::Response, Failure> {
         let url = url::Url::parse(&http.url).map_err(|error| Failure { message: error.to_string(), status: None, body: String::new(), retry: false, delay: None })?;
         let client = self.network.client(&url).await;
+        let payload = bytes::Bytes::from(http.body.to_string());
         let mut attempt = 0;
         loop {
-            let failure = match self.attempt(&client, http).await {
+            let failure = match self.attempt(&client, http, payload.clone()).await {
                 Ok(response) => return Ok(response),
                 Err(failure) => failure,
             };
@@ -543,16 +548,15 @@ impl Llm {
         }
     }
 
-    async fn attempt(&self, client: &reqwest::Client, http: &HttpRequest) -> Result<reqwest::Response, Failure> {
+    async fn attempt(&self, client: &reqwest::Client, http: &HttpRequest, payload: bytes::Bytes) -> Result<reqwest::Response, Failure> {
         let mut builder = client.post(&http.url).header("user-agent", &self.user_agent).header("content-type", "application/json");
         for (name, value) in &http.headers {
             builder = builder.header(name, value);
         }
         // The timeout ends with the response's headers, as the SDKs' does; a long stream after them is bounded by the
         // idle timeout between its events only.
-        let text = http.body.to_string();
-        log::debug!("[llm] request of {} bytes", text.len());
-        let response = match tokio::time::timeout(REQUEST_TIMEOUT, builder.body(text).send()).await {
+        log::debug!("[llm] request of {} bytes", payload.len());
+        let response = match tokio::time::timeout(REQUEST_TIMEOUT, builder.body(payload).send()).await {
             Ok(sent) => sent.map_err(|error| Failure { message: transport_error(&error), status: None, body: String::new(), retry: true, delay: None })?,
             Err(_) => return Err(Failure { message: "Request timed out".into(), status: None, body: String::new(), retry: true, delay: None }),
         };
@@ -711,31 +715,35 @@ pub(crate) fn transport_error(error: &reqwest::Error) -> String {
     message
 }
 
-/// Drop text blocks that hold only whitespace and thinking that says nothing, as replay does.
+/// Join text blocks without adding separators for images.
 pub(crate) fn text_parts(content: &[ResultContent]) -> String {
+    if let [ResultContent::Text { text }] = content {
+        return text.clone();
+    }
     content.iter().filter_map(|part| if let ResultContent::Text { text } = part { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n")
 }
 
 /// The conversation as a model replays it (pi-ai `transformMessages`): failed and stopped replies are left out, a tool
 /// call left without an answer gets an empty failed one, reasoning from another model becomes text, and tool call ids
 /// from another model are rewritten with `normalize` where the provider needs another form.
-pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&str, &AssistantMessage) -> String) -> Vec<Message> {
+/// Borrow unchanged entries. Only a protocol conversion, image omission or missing result needs owned data.
+pub(crate) fn replay<'a>(messages: &'a [Message], model: &Model, normalize: &dyn Fn(&str, &AssistantMessage) -> String) -> Vec<Cow<'a, Message>> {
     let mut renamed: HashMap<String, String> = HashMap::new();
-    let mut result: Vec<Message> = Vec::new();
+    let mut result = Vec::with_capacity(messages.len());
     // Calls of the last reply, and the ones answered so far.
     let mut pending: Vec<(String, String)> = Vec::new();
     let mut answered: Vec<String> = Vec::new();
-    let close = |result: &mut Vec<Message>, pending: &mut Vec<(String, String)>, answered: &mut Vec<String>| {
+    let close = |result: &mut Vec<Cow<'a, Message>>, pending: &mut Vec<(String, String)>, answered: &mut Vec<String>| {
         for (id, name) in pending.drain(..) {
             if !answered.contains(&id) {
-                result.push(Message::ToolResult(ToolResult {
+                result.push(Cow::Owned(Message::ToolResult(ToolResult {
                     tool_call_id: id,
                     tool_name: name,
                     content: vec![ResultContent::Text { text: "No result provided".into() }],
                     is_error: true,
                     details: None,
                     timestamp: crate::text::now_ms() as f64,
-                }));
+                })));
             }
         }
         answered.clear();
@@ -745,62 +753,86 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
         match message {
             Message::User { content, timestamp } => {
                 close(&mut result, &mut pending, &mut answered);
-                let content = match content {
-                    UserContent::Parts(parts) if !model.images => UserContent::Parts(without_images(parts, "(image omitted: model does not support images)")),
-                    other => other.clone(),
-                };
-                result.push(Message::User { content, timestamp: *timestamp });
+                if let UserContent::Parts(parts) = content
+                    && !model.images && parts.iter().any(|part| matches!(part, Part::Image { .. }))
+                {
+                    let texts = parts.iter().map(|part| if let Part::Text(text) = part { Some(text.as_str()) } else { None });
+                    let parts = without_images(texts, "(image omitted: model does not support images)").map(Part::Text).collect();
+                    result.push(Cow::Owned(Message::User { content: UserContent::Parts(parts), timestamp: *timestamp }));
+                } else {
+                    result.push(Cow::Borrowed(message));
+                }
             }
             Message::ToolResult(tool) => {
-                let mut tool = tool.clone();
-                if let Some(id) = renamed.get(&tool.tool_call_id) {
-                    tool.tool_call_id = id.clone();
+                let id = renamed.get(&tool.tool_call_id);
+                let omit = !model.images && tool.content.iter().any(|part| matches!(part, ResultContent::Image { .. }));
+                let call_id = id.unwrap_or(&tool.tool_call_id);
+                answered.push(call_id.clone());
+                if id.is_none() && !omit {
+                    result.push(Cow::Borrowed(message));
+                    continue;
                 }
-                if !model.images {
-                    let parts: Vec<Part> = tool.content.iter().map(result_part).collect();
-                    tool.content = without_images(&parts, "(tool image omitted: model does not support images)").into_iter().map(part_result).collect();
-                }
-                answered.push(tool.tool_call_id.clone());
-                result.push(Message::ToolResult(tool));
+                let content = if omit {
+                    let texts = tool.content.iter().map(|part| if let ResultContent::Text { text } = part { Some(text.as_str()) } else { None });
+                    without_images(texts, "(tool image omitted: model does not support images)").map(|text| ResultContent::Text { text }).collect()
+                } else {
+                    tool.content.clone()
+                };
+                result.push(Cow::Owned(Message::ToolResult(ToolResult {
+                    tool_call_id: call_id.clone(), tool_name: tool.tool_name.clone(), content,
+                    is_error: tool.is_error, details: tool.details.clone(), timestamp: tool.timestamp,
+                })));
             }
             Message::Assistant(reply) => {
                 close(&mut result, &mut pending, &mut answered);
-                if reply.stop_reason == "error" || reply.stop_reason == "aborted" {
+                if reply.stop_reason == "error" || reply.stop_reason == "aborted" || reply.content.is_empty() {
                     continue;
                 }
                 let same = reply.provider == model.provider && reply.api == model.api.as_str() && reply.model == model.id;
+                if same {
+                    let keep = |block: &AssistantBlock| match block {
+                        AssistantBlock::Thinking { thinking, thinking_signature, redacted, .. } =>
+                            *redacted == Some(true) || thinking_signature.as_deref().is_some_and(|s| !s.is_empty()) || !thinking.trim().is_empty(),
+                        _ => true,
+                    };
+                    pending.extend(tool_calls(reply));
+                    if reply.content.iter().all(keep) {
+                        result.push(Cow::Borrowed(message));
+                    } else {
+                        let mut filtered = reply.clone();
+                        filtered.content.retain(keep);
+                        if !filtered.content.is_empty() {
+                            result.push(Cow::Owned(Message::Assistant(filtered)));
+                        }
+                    }
+                    continue;
+                }
                 // On a model switch (cache already invalidated), drop stale foreign Thinking blocks from completed
                 // prior turns instead of converting them into plain assistant text; preserve current-turn thinking.
                 let prior_turn = last_user_idx.is_some_and(|u| msg_idx < u);
-                let source = reply.clone();
-                let mut reply = reply.clone();
-                reply.content = source
-                    .content
-                    .iter()
-                    .cloned()
+                let source = reply;
+                let mut reply = source.clone();
+                reply.content = std::mem::take(&mut reply.content)
+                    .into_iter()
                     .filter_map(|block| match block {
-                        AssistantBlock::Thinking { redacted: Some(true), .. } => same.then_some(block),
-                        AssistantBlock::Thinking { ref thinking_signature, .. } if same && thinking_signature.as_deref().is_some_and(|signature| !signature.is_empty()) => Some(block),
-                        AssistantBlock::Thinking { thinking, .. } if thinking.trim().is_empty() => None,
-                        AssistantBlock::Thinking { .. } if !same && prior_turn => None,
-                        AssistantBlock::Thinking { thinking, .. } if !same => Some(AssistantBlock::Text { text: thinking, text_signature: None, rest: Map::new() }),
-                        AssistantBlock::Text { text, .. } if !same => Some(AssistantBlock::Text { text, text_signature: None, rest: Map::new() }),
-                        AssistantBlock::ToolCall { id, name, arguments, mut rest } if !same => {
+                        AssistantBlock::Thinking { redacted: Some(true), .. } => None,
+                        AssistantBlock::Thinking { thinking, .. } if prior_turn || thinking.trim().is_empty() => None,
+                        AssistantBlock::Thinking { thinking: text, .. } | AssistantBlock::Text { text, .. } => Some(AssistantBlock::Text { text, text_signature: None, rest: Map::new() }),
+                        AssistantBlock::ToolCall { id, name, arguments, mut rest } => {
                             rest.remove("thoughtSignature");
-                            let normalized = normalize(&id, &source);
+                            let normalized = normalize(&id, source);
                             if normalized != id {
                                 renamed.insert(id, normalized.clone());
                             }
                             Some(AssistantBlock::ToolCall { id: normalized, name, arguments, rest })
                         }
-                        other => Some(other),
                     })
                     .collect();
                 if reply.content.is_empty() {
                     continue;
                 }
-                pending = reply.content.iter().filter_map(|block| if let AssistantBlock::ToolCall { id, name, .. } = block { Some((id.clone(), name.clone())) } else { None }).collect();
-                result.push(Message::Assistant(reply));
+                pending.extend(tool_calls(&reply));
+                result.push(Cow::Owned(Message::Assistant(reply)));
             }
         }
     }
@@ -808,39 +840,21 @@ pub(crate) fn replay(messages: &[Message], model: &Model, normalize: &dyn Fn(&st
     result
 }
 
-fn result_part(content: &ResultContent) -> Part {
-    match content {
-        ResultContent::Text { text } => Part::Text(text.clone()),
-        ResultContent::Image { data, mime_type } => Part::Image { data: data.clone(), mime_type: mime_type.clone() },
-    }
+fn tool_calls(reply: &AssistantMessage) -> impl Iterator<Item = (String, String)> {
+    reply.content.iter().filter_map(|block| if let AssistantBlock::ToolCall { id, name, .. } = block { Some((id.clone(), name.clone())) } else { None })
 }
 
-fn part_result(part: Part) -> ResultContent {
-    match part {
-        Part::Text(text) => ResultContent::Text { text },
-        Part::Image { data, mime_type } => ResultContent::Image { data, mime_type },
-    }
-}
-
-/// Images replaced by one placeholder per run of them.
-fn without_images(parts: &[Part], placeholder: &str) -> Vec<Part> {
-    let mut result = Vec::new();
+/// An absent text denotes an image. Never copy its Base64 payload just to drop it.
+fn without_images<'a>(parts: impl Iterator<Item = Option<&'a str>>, placeholder: &'static str) -> impl Iterator<Item = String> {
     let mut previous_placeholder = false;
-    for part in parts {
-        match part {
-            Part::Image { .. } => {
-                if !previous_placeholder {
-                    result.push(Part::Text(placeholder.into()));
-                }
-                previous_placeholder = true;
-            }
-            Part::Text(text) => {
-                previous_placeholder = text == placeholder;
-                result.push(part.clone());
-            }
+    parts.filter_map(move |part| {
+        if part.is_none() && previous_placeholder {
+            return None;
         }
-    }
-    result
+        let text = part.unwrap_or(placeholder);
+        previous_placeholder = text == placeholder;
+        Some(text.to_owned())
+    })
 }
 
 /// Request bodies for the protocols' tests.
@@ -887,6 +901,52 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local CPU and payload comparison, without network or a provider account.
+    #[test]
+    #[ignore = "manual request construction benchmark"]
+    fn benchmark_long_tool_history() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::hint::black_box;
+
+        for api in [Api::Completions, Api::Responses, Api::Anthropic] {
+            let model = Model::from_setup(&test_support::setup(api, "https://example.org/v1", "test"), 8000);
+            let mut messages = vec![Message::user("Read the logs")];
+            for i in 0..40 {
+                let id = format!("call_{i}");
+                let mut reply = empty_reply(&model);
+                reply.stop_reason = "toolUse".into();
+                reply.content.push(AssistantBlock::ToolCall {
+                    id: id.clone(), name: "read".into(),
+                    arguments: Map::from_iter([("file_path".into(), json!(format!("file{i}.log")))]), rest: Map::new(),
+                });
+                messages.push(Message::Assistant(reply));
+                messages.push(Message::ToolResult(ToolResult {
+                    tool_call_id: id, tool_name: "read".into(), is_error: false, details: None, timestamp: 1.0,
+                    content: vec![ResultContent::Text { text: format!("log {i} 数据 0123456789\n").repeat(320) }],
+                }));
+            }
+            let request = Request::new("sys", &messages, &[]);
+            let build = || match api {
+                Api::Completions => completions::request(&model, &request, None, "ua").0.body,
+                Api::Responses => responses::request(&model, &request, None, "ua").0.body,
+                Api::Anthropic => anthropic::request(&model, &request, None, &mut empty_reply(&model)).0.body,
+            };
+            let wire = build().to_string();
+            let mut hash = DefaultHasher::new();
+            wire.hash(&mut hash);
+            let mut samples = [Duration::ZERO; 11];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..50 {
+                    black_box(build());
+                }
+                *sample = start.elapsed() / 50;
+            }
+            samples.sort_unstable();
+            eprintln!("{api:?}: {} bytes, hash {:016x}, median build {:?}", wire.len(), hash.finish(), samples[5]);
+        }
+    }
 
     #[test]
     fn words_http_errors_like_the_sdks() {
@@ -985,6 +1045,61 @@ mod tests {
     }
 
     #[test]
+    fn replay_borrows_unchanged_history_and_omits_images_only_for_text_models() {
+        let mut model = Model::from_setup(&test_support::setup(Api::Completions, "https://example.org/v1", "test"), 8000);
+        let mut reply = empty_reply(&model);
+        reply.stop_reason = "toolUse".into();
+        reply.content.push(AssistantBlock::ToolCall { id: "call".into(), name: "read".into(), arguments: Map::new(), rest: Map::new() });
+        let image = ResultContent::Image { data: "AA==".into(), mime_type: "image/png".into() };
+        let text = ResultContent::Text { text: "middle".into() };
+        let messages = vec![
+            Message::User { content: UserContent::Parts(vec![Part::Image { data: "AA==".into(), mime_type: "image/png".into() }]), timestamp: 1.0 },
+            Message::Assistant(reply),
+            Message::ToolResult(ToolResult {
+                tool_call_id: "call".into(), tool_name: "read".into(), timestamp: 3.0, is_error: false, details: None,
+                content: vec![image.clone(), image.clone(), text.clone(), image],
+            }),
+            Message::user("next"),
+        ];
+        let normalize = |_: &str, _: &AssistantMessage| "renamed".to_owned();
+        model.images = true;
+        let vision = replay(&messages, &model, &normalize);
+        assert_eq!(vision.len(), messages.len());
+        assert!(vision.iter().all(|m| matches!(m, Cow::Borrowed(_))));
+        model.images = false;
+        model.id = "other".into();
+        let plain = replay(&messages, &model, &normalize);
+        assert_eq!(plain.len(), messages.len());
+        assert!(matches!(plain[0].as_ref(), Message::User { content: UserContent::Parts(parts), .. } if parts == &[Part::Text("(image omitted: model does not support images)".into())]));
+        let Message::ToolResult(output) = plain[2].as_ref() else { panic!() };
+        let omitted = ResultContent::Text { text: "(tool image omitted: model does not support images)".into() };
+        assert_eq!(output.tool_call_id, "renamed");
+        assert_eq!(output.content, [omitted.clone(), text, omitted]);
+        assert!(matches!(plain[3], Cow::Borrowed(_)));
+        let incomplete = replay(&messages[..2], &model, &normalize);
+        assert!(matches!(incomplete[2].as_ref(), Message::ToolResult(t) if t.is_error && t.tool_call_id == "renamed"));
+    }
+
+    #[test]
+    fn replay_keeps_signed_or_redacted_blank_thinking_and_skips_empty_replies() {
+        let model = Model::from_setup(&test_support::setup(Api::Anthropic, "https://example.org/v1", "test"), 8000);
+        let mut reply = empty_reply(&model);
+        reply.stop_reason = "stop".into();
+        let blank = |signed, redacted| AssistantBlock::Thinking {
+            thinking: "  ".into(), thinking_signature: signed, redacted, rest: Map::new(),
+        };
+        reply.content.push(blank(None, None));
+        let empty = Message::Assistant(reply.clone());
+        reply.content.push(blank(Some("sig".into()), None));
+        reply.content.push(blank(None, Some(true)));
+        let messages = [empty, Message::Assistant(reply)];
+        let replayed = replay(&messages, &model, &|_, _| unreachable!());
+        assert_eq!(replayed.len(), 1);
+        let Message::Assistant(filtered) = replayed[0].as_ref() else { panic!() };
+        assert_eq!(filtered.content, [blank(Some("sig".into()), None), blank(None, Some(true))]);
+    }
+
+    #[test]
     fn replay_strips_prior_turn_foreign_thinking_on_model_switch() {
         let old_model = Model::from_setup(&test_support::setup(Api::Completions, "https://old.example/v1", "old-m"), 8000);
         let new_model = Model::from_setup(&test_support::setup(Api::Responses, "https://new.example/v1", "new-m"), 8000);
@@ -1004,10 +1119,10 @@ mod tests {
             make_reply("current foreign thought", "answer 2"),
         ];
         let replayed = replay(&messages, &new_model, &|id, _| id.to_owned());
-        let Message::Assistant(first) = &replayed[1] else { panic!() };
+        let Message::Assistant(first) = replayed[1].as_ref() else { panic!() };
         assert_eq!(first.content.len(), 1);
         assert!(matches!(&first.content[0], AssistantBlock::Text { text, .. } if text == "answer 1"));
-        let Message::Assistant(second) = &replayed[3] else { panic!() };
+        let Message::Assistant(second) = replayed[3].as_ref() else { panic!() };
         assert_eq!(second.content.len(), 2, "current-turn foreign thinking stays when switching mid-turn");
     }
 }
