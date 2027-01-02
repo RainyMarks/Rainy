@@ -453,9 +453,14 @@ impl EditorArea {
                 None => {}
             },
             PaneEvent::Shortcut(shortcut) => {
-                // Keep the caret inside the WebView while resizing the window around it.
+                // WebView2 can own keyboard focus without a corresponding GPUI focus node.
+                // Target the workbench after the editor update, leaving the document caret in place.
                 if viewers::fullscreen_key(*shortcut) {
-                    window.dispatch_action(Box::new(ToggleFullscreenFocus), cx);
+                    window.defer(cx, |window, cx| {
+                        if let Some(focus) = cx.try_global::<crate::ui::workbench::WorkbenchFocus>().map(|global| global.0.clone()) {
+                            focus.dispatch_action(&ToggleFullscreenFocus, window, cx);
+                        }
+                    });
                 }
             }
             PaneEvent::NewWindow(url) => self.open_viewer_link(key, url, window, cx),
