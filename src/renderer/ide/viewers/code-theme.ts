@@ -9,7 +9,7 @@ import { EditorView, keymap } from '@codemirror/view'
 import { classHighlighter } from '@lezer/highlight'
 import type { useViewerT } from './messages.ts'
 
-/** CodeMirror's own find, replace and go-to-line keys open English panels; the rich editor's find bar takes Ctrl+F. */
+/** Keep CodeMirror's bundled search shortcuts from opening a second search UI. */
 const SEARCH_KEYS = ['Mod-f', 'Mod-Alt-f', 'Mod-Alt-g', 'Mod-g', 'Shift-Mod-g', 'F3', 'Shift-F3', 'Mod-Shift-l']
 
 /**
@@ -19,7 +19,6 @@ const SEARCH_KEYS = ['Mod-f', 'Mod-Alt-f', 'Mod-Alt-g', 'Mod-g', 'Shift-Mod-g', 
 export function codeTheme(t: ReturnType<typeof useViewerT>): Extension {
   return [
     syntaxHighlighting(classHighlighter),
-    // Handled, so CodeMirror stops; the key still reaches the editor page, which opens its find bar for Ctrl+F.
     Prec.highest(keymap.of(SEARCH_KEYS.map(key => ({ key, run: () => true })))),
     EditorState.phrases.of({
       'Fold line': t('codeFold'), 'Unfold line': t('codeUnfold'), 'folded code': t('codeFolded'), unfold: t('codeUnfold'),

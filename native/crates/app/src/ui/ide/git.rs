@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex};
@@ -379,16 +379,6 @@ impl GitView {
             return input.clone();
         }
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder(tr(cx, "git.gitMessagePlaceholder")));
-        let root = root_id.to_owned();
-        cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { secondary: true, .. } = event
-                && let Some(repository) =
-                    this.status.as_ref().and_then(|status| status.repositories.iter().find(|repository| repository.root_id == root)).cloned()
-            {
-                this.commit(&repository, window, cx);
-            }
-        })
-        .detach();
         self.messages.insert(root_id.to_owned(), input.clone());
         input
     }

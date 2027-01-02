@@ -243,9 +243,9 @@ impl ChatPane {
         self.publish_drafts(cx);
     }
 
-    /// Send the composer's text; while the chat works it is queued or steered (`busyEnter`, Ctrl+Enter for the other).
+    /// While the chat works, Enter uses the preference and the send menu can override it for one message.
     /// The composer empties at once; a message that does not go out comes back to the draft it was typed in.
-    pub(super) fn send(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send(&mut self, busy_choice: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.composer.read(cx).value().to_string();
         let text = typed.trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
@@ -274,10 +274,9 @@ impl ChatPane {
         let session = key.session.clone();
         let images = std::mem::take(&mut self.attachments);
         self.cancel_suggestions();
-        let mode = self.busy(cx).then(|| {
-            let steer_first = self.store.read(cx).prefs.busy_enter == "steer";
-            if steer_first != alternate { "steer" } else { "queue" }
-        });
+        let mode = self.busy(cx).then(|| busy_choice.unwrap_or_else(|| {
+            if self.store.read(cx).prefs.busy_enter == "steer" { "steer" } else { "queue" }
+        }));
         self.suppress_typing_notify = true;
         self.composer.update(cx, |state, cx| state.set_value("", window, cx));
         self.suppress_typing_notify = false;

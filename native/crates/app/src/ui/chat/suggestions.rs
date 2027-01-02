@@ -1,6 +1,6 @@
 //! Slash commands, `@` file/session completion popup (properly debounced) and keyboard interception.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -281,7 +281,7 @@ impl ChatPane {
                 });
                 if now {
                     self.cancel_suggestions();
-                    self.send(false, window, cx);
+                    self.send(None, window, cx);
                 } else {
                     self.update_trigger(window, cx);
                 }
@@ -359,22 +359,10 @@ impl ChatPane {
                 self.take_suggestion(false, window, cx);
                 cx.stop_propagation();
             }
-            "escape" if open => {
+            "escape" if open && !modifiers.modified() => {
                 self.cancel_suggestions();
                 cx.stop_propagation();
                 cx.notify();
-            }
-            "escape" if self.busy(cx) => {
-                // Esc twice in a row stops the run.
-                let now = Instant::now();
-                if self.last_escape.is_some_and(|last| now.duration_since(last) < Duration::from_millis(800)) {
-                    self.last_escape = None;
-                    if let Some(session) = self.session_id(cx) {
-                        self.call("chat.abort", json!({ "sessionId": session }), window, cx);
-                    }
-                } else {
-                    self.last_escape = Some(now);
-                }
             }
             "v" if modifiers.control && !modifiers.alt => {
                 // A pasted image is attached; text pastes as usual.

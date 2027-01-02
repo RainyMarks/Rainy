@@ -199,7 +199,6 @@ export function HexViewer({ url, size, onChanged, onBack }: {
       return
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') { event.preventDefault(); void copy('hex'); return }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'g') { event.preventDefault(); gotoInput.current?.focus(); gotoInput.current?.select(); return }
     if (event.key === 'Escape') setSelection(undefined)
   }
 
@@ -277,6 +276,8 @@ export function HexViewer({ url, size, onChanged, onBack }: {
         {!narrow && <span className={css.separator} />}
         <input ref={gotoInput} aria-label={t('hexGoto')} placeholder={t('hexGotoPlaceholder')}
           onKeyDown={(event) => { if (event.key === 'Enter' && !isComposingKey(event.nativeEvent)) goto(event.currentTarget.value) }} />
+        <button type="button" className={css.toolButton} title={t('hexGoto')} aria-label={t('hexGoto')}
+          onClick={() => { if (gotoInput.current !== null) goto(gotoInput.current.value) }}>→</button>
         {!narrow && (
           <select aria-label={t('hexCopy')} value="" disabled={selection === undefined}
             onChange={(event) => { if (event.target.value !== '') void copy(event.target.value as CopyFormat) }}>

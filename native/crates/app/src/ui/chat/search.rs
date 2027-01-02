@@ -1,4 +1,4 @@
-//! In-chat search bar (`Ctrl+F`, backed by `sessions.searchEntries` + `sessions.history` `around`)
+//! In-chat search bar (backed by `sessions.searchEntries` + `sessions.history` `around`)
 //! and Turn Timeline / Outline popover for quick navigation across long conversations.
 
 use std::collections::HashSet;
@@ -42,7 +42,7 @@ impl PendingJump {
     }
 }
 
-/// State of the inline in-chat search bar (`Ctrl+F`).
+/// State of the inline in-chat search bar.
 pub(super) struct ChatSearch {
     pub open: bool,
     pub input: Entity<InputState>,
@@ -67,8 +67,8 @@ impl ChatSearch {
                     this.on_search_input_change(window, cx);
                 }
             }
-            InputEvent::PressEnter { shift, .. } => {
-                this.step_search(if *shift { -1 } else { 1 }, window, cx);
+            InputEvent::PressEnter { shift: false, secondary: false } => {
+                this.step_search(1, window, cx);
             }
             _ => {}
         });
@@ -281,7 +281,7 @@ pub(super) fn format_match_counter(active: usize, total: usize, truncated: bool)
 }
 
 impl ChatPane {
-    /// Open (or re-focus) the inline in-chat search bar (`Ctrl+F`).
+    /// Open (or re-focus) the inline in-chat search bar.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chat.is_none() || self.collab_visible {
             return;
@@ -591,7 +591,7 @@ impl ChatPane {
             .unwrap_or(false)
     }
 
-    /// Render the inline in-chat search bar (`Ctrl+F`) at the top of `ChatPane`.
+    /// Render the inline in-chat search bar at the top of `ChatPane`.
     pub(super) fn render_search_bar(&self, locale: Locale, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search.open || self.chat.is_none() || self.collab_visible {
             return None;

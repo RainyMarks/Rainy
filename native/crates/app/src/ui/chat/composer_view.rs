@@ -94,7 +94,7 @@ impl ChatPane {
                         .ghost()
                         .small()
                         .icon(IconName::Search)
-                        .tooltip_with_action(tr(cx, "chat.searchInChat"), &crate::ui::ide::FindInChat, None)
+                        .tooltip(tr(cx, "chat.searchInChat"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
                 )
                 .child(
@@ -287,6 +287,32 @@ impl ChatPane {
             .into_any_element()
     }
 
+    /// A menu opened for a running chat must not send a different draft after navigation.
+    fn busy_send_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pane = cx.weak_entity();
+        let key = self.draft_key.clone();
+        Button::new("busy-send")
+            .small()
+            .ghost()
+            .icon(Icon::new(gpui_kit::assets::IconName::Send))
+            .tooltip(tr(cx, "chat.send"))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, cx| {
+                for (mode, label) in [("queue", "settings.busyEnterQueue"), ("steer", "settings.busyEnterSteer")] {
+                    let (pane, key) = (pane.clone(), key.clone());
+                    menu = menu.item(PopupMenuItem::new(tr(cx, label)).on_click(move |_, window, cx| {
+                        let _ = pane.update(cx, |this, cx| {
+                            if this.draft_key == key && this.busy(cx) && !this.collab_visible {
+                                this.send(Some(mode), window, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     /// Send or Stop action button with smooth 140 ms state transition and 110 ms ready-opacity feedback (0 fps at rest).
     fn render_action_button(&self, busy: bool, creating: bool, session: Option<String>, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let wide = self.wide;
@@ -313,10 +339,10 @@ impl ChatPane {
                 .icon(icon)
                 .loading(creating)
                 .tooltip(i18n::text(locale, if creating { "chat.creating" } else { "chat.send" }))
-                .on_click(cx.listener(|this, _, window, cx| this.send(false, window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.send(None, window, cx)))
                 .into_any_element()
         };
-        let wrap = div().opacity(readiness_opacity).child(button);
+        let wrap = h_flex().gap_1().items_center().opacity(readiness_opacity).when(busy && ready, |this| this.child(self.busy_send_menu(cx))).child(button);
         if cx.reduce_motion() {
             wrap.into_any_element()
         } else {

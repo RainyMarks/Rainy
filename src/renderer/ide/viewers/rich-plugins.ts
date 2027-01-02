@@ -1,19 +1,17 @@
-/** ProseMirror plugins of the rich Markdown editor: Typora's shortcuts, find and replace, focus and typewriter modes,
+/** ProseMirror plugins of the rich Markdown editor: find and replace, focus and typewriter modes,
  *  Ctrl+click on links, and the Markdown dialect (with rich-syntax.ts). Loaded with the editor, outside the viewer chunk. */
-import { commandsCtx, editorViewCtx, remarkCtx, remarkStringifyOptionsCtx, serializerCtx, type CmdKey, type Editor } from '@milkdown/kit/core'
+import { commandsCtx, editorViewCtx, remarkCtx, remarkStringifyOptionsCtx, serializerCtx, type Editor } from '@milkdown/kit/core'
 import type { Ctx, SliceType } from '@milkdown/kit/ctx'
-import { toggleLinkCommand } from '@milkdown/kit/component/link-tooltip'
 import type { Node as ProseNode } from '@milkdown/kit/prose/model'
-import { keymap } from '@milkdown/kit/prose/keymap'
-import { Plugin, PluginKey, TextSelection, type Command, type EditorState, type Transaction } from '@milkdown/kit/prose/state'
+import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from '@milkdown/kit/prose/state'
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/kit/prose/view'
-import { codeBlockSchema, createCodeBlockCommand, remarkInlineLinkPlugin, remarkPreserveEmptyLinePlugin, toggleInlineCodeCommand, wrapInBlockquoteCommand, wrapInBulletListCommand,
-  wrapInHeadingCommand, wrapInOrderedListCommand } from '@milkdown/kit/preset/commonmark'
-import { addRowAfterCommand, createTable, remarkGFMPlugin, toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm'
+import { blockquoteKeymap, bulletListKeymap, codeBlockKeymap, codeBlockSchema, emphasisKeymap, headingKeymap, inlineCodeKeymap, listItemKeymap,
+  orderedListKeymap, paragraphKeymap, remarkInlineLinkPlugin, remarkPreserveEmptyLinePlugin, strongKeymap } from '@milkdown/kit/preset/commonmark'
+import { addRowAfterCommand, remarkGFMPlugin, strikethroughKeymap, tableKeymap } from '@milkdown/kit/preset/gfm'
 import { $prose, $remark, $useKeymap } from '@milkdown/kit/utils'
 import { conventionalTables, type MarkdownReader } from './markdown-merge.ts'
 import { remarkDollarAmounts } from './markdown-math.ts'
-import { definitionSchema, dollarEscapesPlugin, highlightInputRule, highlightKeymap, highlights, highlightSchema, joinDefinitions, markHandler,
+import { definitionSchema, dollarEscapesPlugin, highlightInputRule, highlights, highlightSchema, joinDefinitions, markHandler,
   readMarkdown, referenceImages, referenceKeeper, referenceLinks, references, tocKeymap, tocParagraphs, tocSchema, toggleHighlightCommand } from './rich-syntax.ts'
 
 type StringifyOptions = typeof remarkStringifyOptionsCtx extends SliceType<infer T, string> ? T : never
@@ -178,8 +176,7 @@ function insertBlock(state: EditorState, dispatch: ((transaction: Transaction) =
 export const IMAGE_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h14q.825 0 1.413.588T21 5v14q0 .825-.587 1.413T19 21zm0-2h14V5H5zm1-2h12l-3.75-5-3 4L9 13zm-1 2V5z"/></svg>'
 
 /**
- * Insert an inline image without a target at the cursor; the editor then asks for a link or a file, as Typora's
- * Ctrl+Shift+I does. Crepe's image block stays off (see RichMarkdown.tsx).
+ * Insert an inline image and ask for a link or a file.
  * @param ctx Editor context.
  * @returns Whether it was inserted.
  */
@@ -204,35 +201,16 @@ export function insertToc(ctx: Ctx): boolean {
   return insertBlock(view.state, view.dispatch, tocSchema.type(ctx).create())
 }
 
-/** Typora's paragraph and format shortcuts, on top of Milkdown's own (Ctrl+B, Ctrl+I, Tab in lists…). */
-export const typoraKeymap = $prose((ctx) => {
-  const call = <T,>(key: CmdKey<T>, payload?: T): Command => () => ctx.get(commandsCtx).call(key, payload)
-  const heading = (level: number): Command => () => ctx.get(commandsCtx).call(wrapInHeadingCommand.key, level)
-  /** Ctrl+= makes a heading one level larger (a paragraph becomes a level 6 heading); Ctrl+- one level smaller. */
-  const shift = (delta: number): Command => (state) => {
-    const parent = state.selection.$from.parent
-    const level = parent.type.name === 'heading' ? Number(parent.attrs.level) : parent.type.name === 'paragraph' ? 7 : undefined
-    if (level === undefined) return false
-    const next = Math.min(7, Math.max(1, level + delta))
-    return next === level ? true : ctx.get(commandsCtx).call(wrapInHeadingCommand.key, next === 7 ? 0 : next)
+// Crepe derives both bindings and toolbar hints from these slices. Keep structural editing keys
+// (Enter, Tab, Shift-Tab, Delete, Backspace) without exposing formatting commands on modified keys.
+function editingKeys<T extends Record<string, { shortcuts: string | string[] }>>(bindings: T): T {
+  const result = { ...bindings }
+  for (const id of Object.keys(bindings) as (keyof T)[]) {
+    const binding = bindings[id]!
+    result[id] = { ...binding, shortcuts: [binding.shortcuts].flat().filter(key => !/(?:^|-)(?:Mod|Alt|Ctrl|Meta)-/u.test(key)) }
   }
-  const block = (make: () => ProseNode): Command => (state, dispatch) => insertBlock(state, dispatch, make())
-  return keymap({
-    'Mod-1': heading(1), 'Mod-2': heading(2), 'Mod-3': heading(3), 'Mod-4': heading(4), 'Mod-5': heading(5), 'Mod-6': heading(6),
-    'Mod-0': heading(0),
-    'Mod-=': shift(-1), 'Mod--': shift(1),
-    'Mod-Shift-k': call(createCodeBlockCommand.key),
-    'Mod-Shift-m': block(() => codeBlockSchema.type(ctx).create({ language: 'LaTeX' })),
-    'Mod-t': block(() => createTable(ctx, 3, 3)),
-    'Mod-Shift-q': call(wrapInBlockquoteCommand.key),
-    'Mod-Shift-[': call(wrapInOrderedListCommand.key),
-    'Mod-Shift-]': call(wrapInBulletListCommand.key),
-    'Alt-Shift-5': call(toggleStrikethroughCommand.key),
-    'Mod-Shift-`': call(toggleInlineCodeCommand.key),
-    'Mod-k': call(toggleLinkCommand.key),
-    'Mod-Shift-i': () => insertImage(ctx),
-  })
-})
+  return result
+}
 
 /**
  * The cell holding the cursor: its table's position and its row and column.
@@ -261,10 +239,7 @@ function enterCell(state: EditorState, table: number, row: number, column: numbe
   return state.tr.setSelection(TextSelection.near(state.doc.resolve(end), -1)).scrollIntoView()
 }
 
-/**
- * Typora's Enter in tables: Enter goes to the cell below (a new row after the last), Ctrl+Enter adds a row below and
- * goes there. Milkdown's own Enter leaves the table.
- */
+/** Enter moves to the next cell below, creating a row at the end of the table. */
 export const tableKeys = $useKeymap('rainyTable', {
   NextRow: {
     shortcuts: 'Enter',
@@ -274,20 +249,6 @@ export const tableKeys = $useKeymap('rainyTable', {
       if (cell === undefined) return false
       if (dispatch === undefined) return true
       if (cell.row + 1 >= cell.node.childCount && !ctx.get(commandsCtx).call(addRowAfterCommand.key)) return false
-      const view = ctx.get(editorViewCtx)
-      const moved = enterCell(view.state, cell.table, cell.row + 1, cell.column)
-      if (moved !== undefined) view.dispatch(moved)
-      return true
-    },
-  },
-  AddRow: {
-    shortcuts: 'Mod-Enter',
-    priority: 200,
-    command: ctx => (state, dispatch) => {
-      const cell = tableCell(state)
-      if (cell === undefined) return false
-      if (dispatch === undefined) return true
-      if (!ctx.get(commandsCtx).call(addRowAfterCommand.key)) return false
       const view = ctx.get(editorViewCtx)
       const moved = enterCell(view.state, cell.table, cell.row + 1, cell.column)
       if (moved !== undefined) view.dispatch(moved)
@@ -349,7 +310,7 @@ export function linkClickPlugin(open: (href: string) => void): ReturnType<typeof
 }
 
 // The highlight button and the table of contents' node view, for RichMarkdown.tsx.
-export { HIGHLIGHT_ICON, highlightKeymap, highlightSchema, tocPlugin, toggleHighlightCommand } from './rich-syntax.ts'
+export { HIGHLIGHT_ICON, highlightSchema, tocPlugin, toggleHighlightCommand } from './rich-syntax.ts'
 
 /** How Markdown is written back: the common GitHub style, so an edit does not rewrite the rest of the file. */
 export const STRINGIFY = { bullet: '-', bulletOther: '*', bulletOrdered: '.', emphasis: '*', strong: '*', fence: '`', fences: true, rule: '-',
@@ -456,6 +417,18 @@ export async function markdownSyntax(editor: Editor, markdown: string): Promise<
   // Reference links keep their form and definitions (rich-syntax.ts) instead of becoming inline links.
   await editor.remove(remarkInlineLinkPlugin)
   return editor.config((ctx) => {
+    ctx.update(strongKeymap.key, editingKeys)
+    ctx.update(emphasisKeymap.key, editingKeys)
+    ctx.update(inlineCodeKeymap.key, editingKeys)
+    ctx.update(strikethroughKeymap.key, editingKeys)
+    ctx.update(headingKeymap.key, editingKeys)
+    ctx.update(paragraphKeymap.key, editingKeys)
+    ctx.update(listItemKeymap.key, editingKeys)
+    ctx.update(orderedListKeymap.key, editingKeys)
+    ctx.update(bulletListKeymap.key, editingKeys)
+    ctx.update(blockquoteKeymap.key, editingKeys)
+    ctx.update(codeBlockKeymap.key, editingKeys)
+    ctx.update(tableKeymap.key, editingKeys)
     ctx.update(remarkStringifyOptionsCtx, previous => ({ ...previous, ...STRINGIFY, ...documentStyle(markdown),
       join: [...previous.join ?? [], joinDefinitions],
       handlers: { ...previous.handlers, text: textHandler(previous.handlers?.text), mark: markHandler as unknown as Handle,
@@ -465,7 +438,7 @@ export async function markdownSyntax(editor: Editor, markdown: string): Promise<
     ctx.set(remarkGFMPlugin.options.key, { tablePipeAlign: false, singleTilde: false })
   }).use(latexFences).use(codeBlockWriter).use(dollarAmounts).use(highlights).use(tocParagraphs).use(references).use(referenceLinks)
     .use(referenceImages).use(definitionSchema).use(referenceKeeper).use(tocSchema).use(tocKeymap).use(highlightSchema).use(highlightInputRule)
-    .use(toggleHighlightCommand).use(highlightKeymap).use(dollarEscapesPlugin)
+    .use(toggleHighlightCommand).use(dollarEscapesPlugin)
 }
 
 /**

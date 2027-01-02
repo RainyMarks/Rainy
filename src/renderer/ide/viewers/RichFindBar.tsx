@@ -1,4 +1,4 @@
-/** Find and replace inside the rich Markdown editor (Ctrl+F, Ctrl+H), drawn over the top right of the document. */
+/** Find and replace inside the rich Markdown editor, drawn over the top right of the document. */
 import { useEffect, useRef, useState } from 'react'
 import type { EditorView } from '@milkdown/kit/prose/view'
 import { IconAction, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular,
@@ -6,7 +6,7 @@ import { IconAction, IconChevronDownOutlineRegular, IconChevronRightOutlineRegul
 import type * as RichPlugins from './rich-plugins.ts'
 import { useViewerT } from './messages.ts'
 
-/** Why the find bar opened: Ctrl+F, or Ctrl+H with the replace row; `seed` is the selected text, `at` tells repeated presses apart. */
+/** A find or replace request; `seed` is the selected text, `at` tells repeated presses apart. */
 export interface FindRequest { readonly replace: boolean; readonly seed: string; readonly at: number }
 
 /**
@@ -30,7 +30,7 @@ export function revealMatch(view: EditorView, stage: HTMLElement | null, plugins
  * @param props.view The editor, once created.
  * @param props.stage The document's scrolling container.
  * @param props.plugins The editor's plugin module.
- * @param props.request The latest Ctrl+F or Ctrl+H.
+ * @param props.request The latest find or replace request.
  * @param props.revision Changes when the document changed, so the counts are read again.
  * @param props.onClose Closed with Esc or the close button; the editor takes the focus back.
  * @returns The find bar.
@@ -66,7 +66,7 @@ export function RichFindBar({ view, stage, plugins, request, revision, onClose }
     search(request.seed !== '' ? request.seed : query, caseSensitive)
     input.current?.focus()
     input.current?.select()
-  // A new Ctrl+F or Ctrl+H restarts from its own selection.
+  // A new request restarts from its own selection.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request.at])
   useEffect(() => { refresh() }, [revision])
@@ -112,14 +112,7 @@ export function RichFindBar({ view, stage, plugins, request, revision, onClose }
   }
 
   return <div className="rainy-find" role="search" data-rich-find onKeyDown={(event) => {
-    const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey ? event.key.toLowerCase() : ''
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() }
-    else if (command === 'f') { event.preventDefault(); input.current?.focus(); input.current?.select() }
-    else if (command === 'h') {
-      event.preventDefault()
-      setReplacing(true)
-      requestAnimationFrame(() => { replaceInput.current?.focus(); replaceInput.current?.select() })
-    }
+    if (event.key === 'Escape' && !isComposingKey(event.nativeEvent)) { event.preventDefault(); event.stopPropagation(); close() }
   }}>
     <IconAction label={t('findToggleReplace')} pressed={replacing} onClick={() => { setReplacing(value => !value) }}>
       {replacing ? <IconChevronDownOutlineRegular size={14} /> : <IconChevronRightOutlineRegular size={14} />}
@@ -129,7 +122,7 @@ export function RichFindBar({ view, stage, plugins, request, revision, onClose }
         <input ref={input} className="rainy-find-input" value={query} placeholder={t('findPlaceholder')} aria-label={t('findPlaceholder')} spellCheck={false}
           onChange={(event) => { setQuery(event.target.value); search(event.target.value, caseSensitive) }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !isComposingKey(event.nativeEvent)) { event.preventDefault(); step(event.shiftKey ? -1 : 1) }
+            if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !isComposingKey(event.nativeEvent)) { event.preventDefault(); step(1) }
           }} />
         <span className="rainy-find-count" aria-live="polite">
           {query === '' ? '' : total === 0 ? t('findNone') : t('findCount', { current: (state?.current ?? 0) + 1, total })}
@@ -144,9 +137,9 @@ export function RichFindBar({ view, stage, plugins, request, revision, onClose }
         <input ref={replaceInput} className="rainy-find-input" value={replacement} placeholder={t('replacePlaceholder')} aria-label={t('replacePlaceholder')} spellCheck={false}
           onChange={(event) => { setReplacement(event.target.value) }}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter' || isComposingKey(event.nativeEvent)) return
+            if (event.key !== 'Enter' || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isComposingKey(event.nativeEvent)) return
             event.preventDefault()
-            if (event.ctrlKey && event.altKey) replaceEvery(); else replaceOne()
+            replaceOne()
           }} />
         <button type="button" className="rainy-find-button" disabled={total === 0} onClick={replaceOne}>{t('replaceOne')}</button>
         <button type="button" className="rainy-find-button" disabled={total === 0} onClick={replaceEvery}>{t('replaceAll')}</button>

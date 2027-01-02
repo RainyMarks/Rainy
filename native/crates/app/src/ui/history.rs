@@ -141,7 +141,7 @@ pub struct HistoryPanel {
     side: SideList,
     groups: SidebarCache,
     side_scroll: UniformListScrollHandle,
-    /// Takes the keys (Esc, Delete, Ctrl+A) while chats are chosen.
+    /// Escape cancels a selection only while the list itself has focus.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -329,23 +329,11 @@ impl HistoryPanel {
         self.store.read(cx).history().iter().filter(|summary| !summary.archived).map(|summary| summary.id.clone()).collect()
     }
 
-    /// Esc forgets the chosen chats, Delete deletes them, Ctrl+A chooses every chat listed.
     fn choice_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.choosing() || !self.focus.is_focused(window) {
-            return;
+        if self.choosing() && self.focus.is_focused(window) && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.clear_choice(cx);
+            cx.stop_propagation();
         }
-        let keystroke = &event.keystroke;
-        match keystroke.key.as_str() {
-            "escape" => self.clear_choice(cx),
-            "delete" | "backspace" => self.act_on_chosen("delete", window, cx),
-            "a" if keystroke.modifiers.control || keystroke.modifiers.platform => {
-                let searching = !self.search.read(cx).value().trim().is_empty();
-                let all = self.all_listed(searching, cx);
-                self.choose(all, window, cx);
-            }
-            _ => return,
-        }
-        cx.stop_propagation();
     }
 
     /// In place of the list's top while chats are chosen: how many, forget them, choose all, and pin, archive or
@@ -464,7 +452,7 @@ impl HistoryPanel {
         }
     }
 
-    /// Put the keyboard in the search field (Ctrl+Alt+K).
+    /// Put the keyboard in the search field.
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = true;
         self.search.update(cx, |state, cx| state.focus(window, cx));
@@ -705,8 +693,7 @@ impl HistoryPanel {
             .into_any_element()
     }
 
-    /// An entry at the top of the sidebar: an icon, its name and its key.
-    fn nav_row(&self, id: &'static str, icon: impl Into<Icon>, label: SharedString, keys: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn nav_row(&self, id: &'static str, icon: impl Into<Icon>, label: SharedString, cx: &mut Context<Self>) -> Stateful<Div> {
         let (radius, list_hover, muted_foreground) = {
             let theme = cx.theme();
             (theme.radius, theme.list_hover, theme.muted_foreground)
@@ -725,20 +712,19 @@ impl HistoryPanel {
             .hover(move |style| style.bg(list_hover))
             .child(icon.into().small().text_color(muted_foreground))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
-            .child(div().flex_shrink_0().text_xs().text_color(muted_foreground).child(keys))
     }
 
     /// The Agent sidebar above the list.
     fn render_sidebar_top(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted_foreground = cx.theme().muted_foreground;
-        let new_chat = self.nav_row("sidebar-new", Icon::new(gpui_kit::assets::IconName::SquarePen), tr(cx, "agent.newChat"), "Ctrl+N", cx)
+        let new_chat = self.nav_row("sidebar-new", Icon::new(gpui_kit::assets::IconName::SquarePen), tr(cx, "agent.newChat"), cx)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(NewChat), cx));
-        let open = self.nav_row("sidebar-open", Icon::new(IconName::FolderOpen), tr(cx, "agent.openPicker"), "Ctrl+O", cx)
+        let open = self.nav_row("sidebar-open", Icon::new(IconName::FolderOpen), tr(cx, "agent.openPicker"), cx)
             .on_click(|_, window, cx| navigation::open_picker(window, cx));
         let draft_count = navigation::draft_count(cx);
         let drafts = (draft_count > 0).then(|| {
             let label = trf(cx, "agent.draftsCount", &[("count", &draft_count)]);
-            self.nav_row("sidebar-drafts", Icon::new(gpui_kit::assets::IconName::FilePen), label, "", cx)
+            self.nav_row("sidebar-drafts", Icon::new(gpui_kit::assets::IconName::FilePen), label, cx)
                 .on_click(|_, window, cx| navigation::show_drafts(window, cx))
         });
         let search: AnyElement = if self.searching {
@@ -748,7 +734,7 @@ impl HistoryPanel {
                 .child(Input::new(&self.search).small().cleanable(true).prefix(Icon::new(IconName::Search).small().text_color(muted_foreground)))
                 .into_any_element()
         } else {
-            self.nav_row("sidebar-search", Icon::new(IconName::Search), tr(cx, "agent.search"), "Ctrl+Alt+K", cx)
+            self.nav_row("sidebar-search", Icon::new(IconName::Search), tr(cx, "agent.search"), cx)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchHistory), cx))
                 .into_any_element()
         };

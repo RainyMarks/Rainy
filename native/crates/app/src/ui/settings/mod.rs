@@ -11,7 +11,7 @@ mod models_extra;
 mod prompts;
 mod runtime;
 mod security;
-mod shortcuts;
+mod navigation;
 mod tools;
 mod widgets;
 
@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::base::{GlobalState, TextSelection, box_shadow};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -30,7 +31,7 @@ use crate::store::update::UpdatePhase;
 use crate::store::{Store, StoreEvent};
 use crate::ui::actions::run;
 use crate::ui::motion::OnBounds as _;
-use crate::ui::{tr, trf};
+use crate::ui::tr;
 use widgets::{SlidingBounds, enter_progress, spring_slide};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,20 +45,15 @@ pub enum Section {
     Runtime,
     Memory,
     Security,
-    Shortcuts,
+    Markdown,
+    External,
+    EditorAi,
+    Proxy,
+    Skills,
+    Ssh,
+    Integration,
+    About,
 }
-
-const SECTIONS: [(Section, &str); 9] = [
-    (Section::General, "settings.navGeneral"),
-    (Section::Appearance, "settings.navAppearance"),
-    (Section::Models, "settings.navModels"),
-    (Section::Prompts, "settings.navPrompts"),
-    (Section::Tools, "settings.navTools"),
-    (Section::Extensions, "settings.navExtensions"),
-    (Section::Runtime, "settings.navRuntime"),
-    (Section::Memory, "settings.navMemory"),
-    (Section::Security, "settings.navSecurity"),
-];
 
 static NEXT_OPEN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -100,7 +96,9 @@ pub struct SettingsView {
     open_generation: u64,
     section_generation: u64,
     general_fingerprint: GeneralFingerprint,
-    models: Entity<models::ModelsPage>,
+    navigation: navigation::Navigation,
+    search: Entity<InputState>,
+    models: Option<Entity<models::ModelsPage>>,
     prompts: Option<Entity<prompts::PromptsPage>>,
     extensions: Option<Entity<extensions::ExtensionsPage>>,
     tools: Option<Entity<tools::ToolsPage>>,
@@ -119,12 +117,16 @@ impl SettingsView {
         // Clear any selection in the underlying chat before opening the modal settings layer.
         TextSelection::clear(window, cx);
         TextSelection::end(window, cx);
-        let models = cx.new(|cx| models::ModelsPage::new(store.clone(), window, cx));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, "settings.searchPages")));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let general_fingerprint = GeneralFingerprint::of(store.read(cx));
         let subscriptions = vec![
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                if matches!(event, StoreEvent::PrefsChanged) {
+                    let hint = tr(cx, "settings.searchPages");
+                    this.search.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+                }
                 if matches!(event, StoreEvent::PrefsChanged | StoreEvent::HostReconnected(_) | StoreEvent::Update(_)) {
                     cx.notify();
                 }
@@ -133,13 +135,15 @@ impl SettingsView {
                 let next = GeneralFingerprint::of(store.read(cx));
                 if next != this.general_fingerprint {
                     this.general_fingerprint = next;
-                    if matches!(this.section, Section::General | Section::Appearance) {
+                    if matches!(this.section, Section::General | Section::Appearance | Section::Integration | Section::About) {
                         cx.notify();
                     }
                 }
             }),
-            cx.subscribe(&models, |this, _, ShowSection(section), cx| {
-                this.switch_section(*section, cx);
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.select_search_result(window, cx),
+                _ => {}
             }),
             cx.on_release_in(window, |_, window, cx| {
                 TextSelection::clear(window, cx);
@@ -152,7 +156,9 @@ impl SettingsView {
             open_generation,
             section_generation: 0,
             general_fingerprint,
-            models,
+            navigation: navigation::Navigation::new(section),
+            search,
+            models: None,
             prompts: None,
             tools: None,
             extensions: None,
@@ -166,15 +172,36 @@ impl SettingsView {
 
     fn switch_section(&mut self, next: Section, cx: &mut Context<Self>) {
         if self.section != next {
+            self.navigation.visit(next);
             self.section = next;
+            match next {
+                Section::Models | Section::External | Section::EditorAi | Section::Proxy => {
+                    if let Some(page) = &self.models {
+                        page.update(cx, |page, cx| page.select_tab(next, cx));
+                    }
+                }
+                Section::Extensions | Section::Skills => {
+                    if let Some(page) = &self.extensions {
+                        page.update(cx, |page, cx| { page.skills_only = next == Section::Skills; cx.notify(); });
+                    }
+                }
+                Section::Runtime | Section::Ssh => {
+                    if let Some(page) = &self.runtime {
+                        page.update(cx, |page, cx| { page.ssh_only = next == Section::Ssh; cx.notify(); });
+                    }
+                }
+                _ => {}
+            }
             self.section_generation = self.section_generation.wrapping_add(1);
             cx.notify();
         }
     }
 
     /// Switch the active settings section while preserving already-open page state and drafts.
-    #[allow(dead_code)]
     pub fn set_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search.read(cx).value().is_empty() {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.switch_section(section, cx);
         self.focus.focus(window, cx);
     }
@@ -185,145 +212,6 @@ impl SettingsView {
         cx.emit(CloseSettings);
     }
 
-    fn render_nav(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let version = env!("CARGO_PKG_VERSION");
-        let shortcuts_active = self.section == Section::Shortcuts;
-        let active_index = SECTIONS.iter().position(|(section, _)| *section == self.section);
-        let theme = cx.theme().clone();
-        let bounds = SlidingBounds::shared(("settings-nav-bounds", self.open_generation), window, cx);
-        let target = active_index.and_then(|index| bounds.borrow().vertical_target(index));
-        let slide = spring_slide(SharedString::from(format!("settings-nav-bar-{}", self.open_generation)), target, window, cx);
-        let has_slide = slide.is_some();
-        let container_bounds = bounds.clone();
-        let list = v_flex()
-            .relative()
-            .gap_1()
-            .on_bounds(move |rect, window, _| {
-                if container_bounds.borrow_mut().record_container(rect) {
-                    window.request_animation_frame();
-                }
-            })
-            .when_some(slide, |this, (top, height)| {
-                let inset = px(6.);
-                let bar_h = (height - inset * 2.).max(px(12.));
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(top + inset)
-                        .w(px(2.5))
-                        .h(bar_h)
-                        .rounded_full()
-                        .bg(theme.primary),
-                )
-            })
-            .children(SECTIONS.iter().enumerate().map(|(index, (section, key))| {
-                let section = *section;
-                let active = self.section == section;
-                let item_bounds = bounds.clone();
-                div()
-                    .id(ElementId::Name(format!("settings-nav-{key}").into()))
-                    .relative()
-                    .pl_3()
-                    .pr_2()
-                    .py_1p5()
-                    .rounded(theme.radius)
-                    .text_sm()
-                    .cursor_pointer()
-                    .on_bounds(move |rect, window, _| {
-                        if item_bounds.borrow_mut().record_item(index, rect) {
-                            window.request_animation_frame();
-                        }
-                    })
-                    .when(active, |this| {
-                        this.bg(theme.list_active)
-                            .font_semibold()
-                            .when(!has_slide, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(0.))
-                                        .top(px(6.))
-                                        .bottom(px(6.))
-                                        .w(px(2.5))
-                                        .rounded_full()
-                                        .bg(theme.primary),
-                                )
-                            })
-                    })
-                    .when(!active, |this| this.hover(|style| style.bg(theme.list_hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_section(section, cx);
-                    }))
-                    .child(tr(cx, key))
-            }));
-        v_flex()
-            .w(px(220.))
-            .h_full()
-            .flex_shrink_0()
-            .p_3()
-            .gap_2()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.border)
-            .child(div().flex_none().px_2().py_1p5().text_lg().font_semibold().child(tr(cx, "settings.title")))
-            .child(
-                div()
-                    .id("settings-nav-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .id("settings-nav-shortcuts")
-                            .relative()
-                            .pl_3()
-                            .pr_2()
-                            .py_1p5()
-                            .rounded(theme.radius)
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(shortcuts_active, |this| {
-                                this.bg(theme.list_active).font_semibold().child(
-                                    div()
-                                        .absolute()
-                                        .left(px(0.))
-                                        .top(px(6.))
-                                        .bottom(px(6.))
-                                        .w(px(2.5))
-                                        .rounded_full()
-                                        .bg(theme.primary),
-                                )
-                            })
-                            .when(!shortcuts_active, |this| this.hover(|style| style.bg(theme.list_hover)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.switch_section(Section::Shortcuts, cx);
-                            }))
-                            .child(tr(cx, "settings.shortcutsTitle")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .px_2()
-                            .items_center()
-                            .child(img("brand/rainy-mark.svg").size(px(28.)))
-                            .child(
-                                v_flex()
-                                    .child(div().text_sm().font_semibold().child("Rainy"))
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child(trf(cx, "settings.appVersion", &[("version", &version)]))),
-                            ),
-                    ),
-            )
-    }
 }
 
 impl Render for SettingsView {
@@ -335,11 +223,25 @@ impl Render for SettingsView {
             window,
             cx,
         );
-        let nav = self.render_nav(window, cx);
+        let compact = window.viewport_size().width < px(900.);
+        let nav = self.render_nav(compact, cx);
+        let tabs = self.render_tabs(cx);
         let page = match self.section {
             Section::General => general::render(&self.store, window, cx).into_any_element(),
             Section::Appearance => appearance::render(&self.store, window, cx).into_any_element(),
-            Section::Models => self.models.clone().into_any_element(),
+            Section::Markdown => general::markdown(&self.store.read(cx).prefs, cx),
+            Section::Integration => general::system_integration(&self.store, cx),
+            Section::About => general::about(&self.store, cx),
+            Section::Models | Section::External | Section::EditorAi | Section::Proxy => {
+                if self.models.is_none() {
+                    let store = self.store.clone();
+                    let tab = self.section;
+                    let page = cx.new(|cx| models::ModelsPage::new(store, tab, window, cx));
+                    self._subscriptions.push(cx.subscribe_in(&page, window, |this, _, ShowSection(section), window, cx| this.set_section(*section, window, cx)));
+                    self.models = Some(page);
+                }
+                self.models.as_ref().expect("initialized model page").clone().into_any_element()
+            }
             Section::Prompts => {
                 let page = match &self.prompts {
                     Some(page) => page.clone(),
@@ -359,13 +261,13 @@ impl Render for SettingsView {
                 let store = self.store.clone();
                 self.tools.get_or_insert_with(|| cx.new(|cx| tools::ToolsPage::new(store, cx))).clone().into_any_element()
             }
-            Section::Extensions => {
+            Section::Extensions | Section::Skills => {
                 let store = self.store.clone();
-                self.extensions.get_or_insert_with(|| cx.new(|cx| extensions::ExtensionsPage::new(store, window, cx))).clone().into_any_element()
+                self.extensions.get_or_insert_with(|| cx.new(|cx| extensions::ExtensionsPage::new(store, self.section == Section::Skills, window, cx))).clone().into_any_element()
             }
-            Section::Runtime => {
+            Section::Runtime | Section::Ssh => {
                 let store = self.store.clone();
-                self.runtime.get_or_insert_with(|| cx.new(|cx| runtime::RuntimePage::new(store, window, cx))).clone().into_any_element()
+                self.runtime.get_or_insert_with(|| cx.new(|cx| runtime::RuntimePage::new(store, self.section == Section::Ssh, window, cx))).clone().into_any_element()
             }
             Section::Memory => {
                 let store = self.store.clone();
@@ -375,7 +277,6 @@ impl Render for SettingsView {
                 let store = self.store.clone();
                 self.security.get_or_insert_with(|| cx.new(|cx| security::SecurityPage::new(store, window, cx))).clone().into_any_element()
             }
-            Section::Shortcuts => shortcuts::render(cx).into_any_element(),
         };
         let theme = cx.theme();
         let overlay = Hsla { a: theme.overlay.a * open_delta, ..theme.overlay };
@@ -394,8 +295,12 @@ impl Render for SettingsView {
             .justify_center()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Escape dismisses transient controls and search only. Closing is always explicit.
                 if event.keystroke.key == "escape" {
-                    this.close(window, cx);
+                    if !this.search.read(cx).value().is_empty() {
+                        this.search.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -405,14 +310,10 @@ impl Render for SettingsView {
                     .absolute()
                     .inset_0()
                     .bg(overlay)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            GlobalState::suppress_text_selection(cx);
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    ),
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    }),
             )
             .child(
                 h_flex()
@@ -422,7 +323,7 @@ impl Render for SettingsView {
                     .mt(px(8.0 * (1.0 - open_delta)))
                     .w(px(1040.))
                     .max_w(relative(0.94))
-                    .h(relative(0.88))
+                    .h(relative(0.90))
                     .max_h(px(820.))
                     .rounded(theme.radius_lg)
                     .border_1()
@@ -446,10 +347,12 @@ impl Render for SettingsView {
                                 h_flex()
                                     .flex_none()
                                     .w_full()
-                                    .justify_end()
+                                    .gap_2()
                                     .px_3()
-                                    .pt_2p5()
-                                    .pb_0()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .child(tabs)
                                     .child(
                                         div().id("settings-close-wrap").occlude().child(
                                             Button::new("settings-close")
@@ -472,11 +375,11 @@ impl Render for SettingsView {
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .px_8()
-                                            .pt_1()
+                                            .px(px(if compact { 12. } else { 24. }))
+                                            .pt_4()
                                             .pb_6()
                                             .gap_4()
-                                            .max_w(px(760.))
+                                            .max_w(px(860.))
                                             .opacity(0.65 + 0.35 * page_delta)
                                             .mt(px(4.0 * (1.0 - page_delta)))
                                             .child(page),
@@ -517,13 +420,15 @@ pub(super) fn group(cx: &App, title: Option<&str>, rows: Vec<AnyElement>) -> imp
 pub(super) fn row(cx: &App, title: SharedString, description: Option<SharedString>, control: impl IntoElement) -> AnyElement {
     let theme = cx.theme();
     h_flex()
-        .px_4()
-        .py_3()
-        .gap_4()
+        .px_3()
+        .py_2p5()
+        .gap_3()
+        .flex_wrap()
         .items_center()
         .child(
             v_flex()
-                .flex_1()
+                .flex_grow(1.)
+                .flex_basis(px(185.))
                 .min_w_0()
                 .gap_0p5()
                 .child(div().text_sm().child(title))

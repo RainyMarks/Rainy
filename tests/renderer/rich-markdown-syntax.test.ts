@@ -10,8 +10,7 @@ import { updateLinkCommand } from '@milkdown/kit/preset/commonmark'
 import type { Node as ProseNode } from '@milkdown/kit/prose/model'
 import { NodeSelection, TextSelection } from '@milkdown/kit/prose/state'
 import { conventionalTables, mergeEdit } from '../../src/renderer/ide/viewers/markdown-merge.ts'
-import { keymapRef } from '@milkdown/crepe/feature/toolbar'
-import { HIGHLIGHT_ICON, highlightKeymap, insertToc, markdownReader, markdownSyntax, tocPlugin, toggleHighlightCommand } from '../../src/renderer/ide/viewers/rich-plugins.ts'
+import { HIGHLIGHT_ICON, insertToc, markdownReader, markdownSyntax, tocPlugin, toggleHighlightCommand } from '../../src/renderer/ide/viewers/rich-plugins.ts'
 
 const reveal = vi.fn<(index: number) => void>()
 
@@ -225,22 +224,23 @@ describe('==highlight==', () => {
     await crepe.destroy()
   })
 
-  it('is toggled with Ctrl+Shift+H', async () => {
+  it('does not bind highlighting or bold on the keyboard', async () => {
     const { saved } = await save('一个 重点 词\n', (crepe) => {
       const at = find(crepe, '重点')
       view(crepe).dispatch(view(crepe).state.tr.setSelection(TextSelection.create(view(crepe).state.doc, at, at + 2)))
       press(view(crepe).dom, 'H', { ctrlKey: true, shiftKey: true, keyCode: 72 })
+      press(view(crepe).dom, 'b', { ctrlKey: true, keyCode: 66 })
     })
-    expect(saved).toBe('一个 ==重点== 词\n')
+    expect(saved).toBe('一个 重点 词\n')
   })
 
-  it('has a toolbar button named 高亮 with its shortcut', async () => {
+  it('keeps toolbar commands and omits inactive shortcut hints', async () => {
     document.body.replaceChildren()
     const root = document.createElement('div')
     document.body.appendChild(root)
     const crepe = new Crepe({ root, defaultValue: '一个 重点 词\n', features: { [Crepe.Feature.ImageBlock]: false }, featureConfigs: {
       [Crepe.Feature.Toolbar]: { buildToolbar: (builder) => {
-        builder.getGroup('formatting').addItem('highlight', { icon: HIGHLIGHT_ICON, label: '高亮', keymap: keymapRef(highlightKeymap.key, 'ToggleHighlight'),
+        builder.getGroup('formatting').addItem('highlight', { icon: HIGHLIGHT_ICON, label: '高亮',
           active: () => false, onRun: (ctx) => { ctx.get(commandsCtx).call(toggleHighlightCommand.key) } })
       } },
     } })
@@ -250,7 +250,8 @@ describe('==highlight==', () => {
     view(crepe).dispatch(view(crepe).state.tr.setSelection(TextSelection.create(view(crepe).state.doc, at, at + 2)))
     await new Promise(resolve => setTimeout(resolve, 60))
     const button = document.querySelector<HTMLElement>('[data-toolbar-item="highlight"]')!
-    expect(button.getAttribute('title')).toMatch(/^高亮 \(.*Shift.*H\)$/u)
+    expect(button.getAttribute('title')).toBe('高亮')
+    expect(document.querySelector('[data-toolbar-item][aria-keyshortcuts]')).toBeNull()
     button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }))
     expect(crepe.getMarkdown()).toBe('一个 ==重点== 词\n')
     await crepe.destroy()
@@ -283,7 +284,7 @@ describe('==highlight==', () => {
     const { saved: marked, written, reread } = await save('一个 **重点** 词\n', (crepe) => {
       const at = find(crepe, '重点')
       view(crepe).dispatch(view(crepe).state.tr.setSelection(TextSelection.create(view(crepe).state.doc, at, at + 2)))
-      press(view(crepe).dom, 'H', { ctrlKey: true, shiftKey: true, keyCode: 72 })
+      crepe.editor.ctx.get(commandsCtx).call(toggleHighlightCommand.key)
     })
     expect(marked).toMatch(/^一个 (?:==\*\*重点\*\*==|\*\*==重点==\*\*) 词\n$/u)
     expect(reread).toBe(written)

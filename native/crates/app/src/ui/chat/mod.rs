@@ -16,7 +16,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "perf")]
+use std::time::Instant;
 
 use gpui_kit::base::GlobalState;
 use gpui_kit::base::motion::{Presence, Transition};
@@ -281,8 +283,6 @@ pub struct ChatPane {
     completion_task: Option<Task<()>>,
     /// Tab or Enter came while the list showed an older query's files: the first of the new ones goes in.
     accept_shown: bool,
-    /// When Esc was pressed last while the chat ran; a second Esc soon after stops it.
-    last_escape: Option<Instant>,
     /// Redraws live thinking, waiting and retry countdown timers once per second without rebuilding rows.
     ticker: Option<Task<()>>,
     /// The chat and external agent whose usage limits were last asked for, so showing the chat asks once.
@@ -309,8 +309,6 @@ pub struct ChatPane {
     scrolled_up: bool,
     composer: Entity<TextareaState>,
     expanded: Expanded,
-    /// The approval bar takes Enter (allow) and Esc (deny) while it has the focus; Allow itself never takes it.
-    approval_focus: FocusHandle,
     /// The approval the bar shows, and the `tool_call_id` whose answer RPC is currently in flight.
     approval_shown: Option<String>,
     answering_for: Option<String>,
@@ -342,7 +340,7 @@ pub struct ChatPane {
     workspace_sig: Option<(String, String, bool)>,
     collaboration: Option<Entity<collaboration::Collaboration>>,
     collab_visible: bool,
-    /// Inline in-chat search (`Ctrl+F`) state.
+    /// Inline in-chat search state.
     search: search::ChatSearch,
     /// Whether the Turn Timeline / Outline popover is currently open.
     outline_open: bool,
@@ -353,6 +351,11 @@ pub struct ChatPane {
     pending_jump: Option<search::PendingJump>,
     _subscriptions: Vec<Subscription>,
     chat_subscription: Option<Subscription>,
+}
+
+/// The text area also reports line breaks and modified Enter as PressEnter.
+fn composer_submit(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::PressEnter { shift: false, secondary: false })
 }
 
 impl ChatPane {
@@ -389,14 +392,12 @@ impl ChatPane {
         let subscriptions = vec![
             search_subscription,
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
-                // Shift+Enter: the text area has put in a line break, and still reports the key; it sends nothing.
-                InputEvent::PressEnter { shift: true, .. } => {}
-                InputEvent::PressEnter { secondary, .. } => {
+                event if composer_submit(event) => {
                     // Enter takes the highlighted suggestion while the list is open.
                     if !this.suggestions.is_empty() && this.trigger.is_some() {
                         this.take_suggestion(true, window, cx);
                     } else {
-                        this.send(*secondary, window, cx);
+                        this.send(None, window, cx);
                     }
                 }
                 InputEvent::Change => {
@@ -489,7 +490,6 @@ impl ChatPane {
             shown_seq: 0,
             completion_task: None,
             accept_shown: false,
-            last_escape: None,
             ticker: None,
             quota_asked: std::cell::RefCell::default(),
             changes,
@@ -509,7 +509,6 @@ impl ChatPane {
             scrolled_up: false,
             composer,
             expanded: Rc::default(),
-            approval_focus: cx.focus_handle(),
             approval_shown: None,
             answering_for: None,
             error_open: false,
@@ -1040,19 +1039,12 @@ impl Render for ChatPane {
                 Some((snapshot.approvals.first().cloned(), snapshot.queue.clone(), snapshot.retry.clone(), run_error, snapshot.background.clone()))
             })
             .unwrap_or_default();
-        // A new approval takes the keys only when the user is not typing anywhere (3.x): nothing has the focus, or only
-        // the workbench itself. Allow is never focused.
+        // A new approval must not steal the current input focus or interpret a pending Enter.
         let shown = approval.as_ref().map(|approval| approval.tool_call_id.clone());
         if shown != self.approval_shown {
             self.approval_shown = shown;
             self.answering_for = None;
-            let idle = window.focused(cx).is_none_or(|focused| cx.try_global::<crate::ui::workbench::WorkbenchFocus>().is_some_and(|workbench| workbench.0 == focused));
-            if self.approval_shown.is_some() && idle {
-                let focus = self.approval_focus.clone();
-                window.defer(cx, move |window, cx| focus.focus(window, cx));
-            }
         }
-        let approval_focused = self.approval_focus.is_focused(window);
         let weak = cx.weak_entity();
         let toggle: Toggle = Rc::new(move |key, row, _, cx| {
             let _ = weak.update(cx, |this, cx| this.toggle(key, row, cx));
@@ -1216,7 +1208,7 @@ impl Render for ChatPane {
                 .flex_shrink_0()
                 .when(wide, |this| this.max_w(px(crate::ui::agent::COLUMN)).px_1())
                 .children(mini_pet)
-                .when_some(approval, |this, approval| this.child(self.render_approval(&approval, approval_focused, locale, cx)))
+                .when_some(approval, |this, approval| this.child(self.render_approval(&approval, locale, cx)))
                 .when(!queue.is_empty(), |this| this.child(self.render_queue(&session, &queue, locale, cx)))
                 .when_some(retry, |this, retry| this.child(self.render_retry(&session, &retry, cx)))
                 // A run that ended in an error can ask the model again.
@@ -1289,6 +1281,14 @@ mod tests {
 
     use super::*;
     use crate::ui::transcript::build_rows;
+
+    #[test]
+    fn only_plain_enter_submits_the_composer() {
+        for (shift, secondary) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(composer_submit(&InputEvent::PressEnter { shift, secondary }), !shift && !secondary);
+        }
+        assert!(!composer_submit(&InputEvent::Change));
+    }
 
     fn make_view(entries: Value, has_earlier: bool) -> ChatView {
         ChatView::new(

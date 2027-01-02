@@ -111,6 +111,13 @@ impl ExtensionsPage {
     pub(super) fn render_servers(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let Some(status) = &self.status else { return card(cx, "settings.mcpTitle", None, vec![]) };
+        // A second edit must not replace a partially entered server or import.
+        if let Some(import) = &self.import {
+            return self.render_import(import, cx);
+        }
+        if let Some(form) = &self.form {
+            return self.render_form(form, cx);
+        }
         let busy = self.guard.busy();
         // Windows-MCP drives this PC's desktop, which a Host on an SSH server cannot reach.
         let target = Store::global(cx).read(cx).target.clone();
@@ -202,12 +209,6 @@ impl ExtensionsPage {
                         ),
                 );
             body.push(v_flex().gap_1().py_2().border_t_1().border_color(theme.border).child(row).children(tools).into_any_element());
-        }
-        if let Some(import) = &self.import {
-            body.push(self.render_import(import, cx));
-        }
-        if let Some(form) = &self.form {
-            body.push(self.render_form(form, cx));
         }
         card(cx, "settings.mcpTitle", None, body)
     }

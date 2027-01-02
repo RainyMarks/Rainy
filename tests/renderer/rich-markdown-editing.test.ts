@@ -9,7 +9,7 @@ import { TextSelection } from '@milkdown/kit/prose/state'
 import { replaceAll } from '@milkdown/kit/utils'
 import { codeTheme } from '../../src/renderer/ide/viewers/code-theme.ts'
 import { viewerMessages } from '../../src/renderer/ide/viewers/messages.ts'
-import { markdownSyntax, tableKeys, typoraKeymap } from '../../src/renderer/ide/viewers/rich-plugins.ts'
+import { insertImage, markdownSyntax, tableKeys } from '../../src/renderer/ide/viewers/rich-plugins.ts'
 
 // Code blocks start CodeMirror once they scroll into view; here every block is in view.
 globalThis.IntersectionObserver = class {
@@ -27,7 +27,7 @@ async function open(markdown: string): Promise<Crepe> {
   const crepe = new Crepe({ root, defaultValue: markdown, features: { [Crepe.Feature.ImageBlock]: false },
     featureConfigs: { [Crepe.Feature.CodeMirror]: { theme: codeTheme(viewerMessages.t) } } })
   const editor = await markdownSyntax(crepe.editor, markdown)
-  editor.use(typoraKeymap).use(tableKeys)
+  editor.use(tableKeys)
   await crepe.create()
   // Code blocks are Vue node views, drawn a tick later.
   await new Promise(resolve => setTimeout(resolve, 20))
@@ -65,13 +65,13 @@ describe('Enter in a table', () => {
     await crepe.destroy()
   })
 
-  it('adds a row below with Ctrl+Enter', async () => {
+  it('does not add a row with Ctrl+Enter', async () => {
     const crepe = await open(table)
     const view = crepe.editor.ctx.get(editorViewCtx)
     cursorAfter(crepe, '1')
+    const before = view.state.doc
     press(view.dom, 'Enter', { ctrlKey: true })
-    view.dispatch(view.state.tr.insertText('N'))
-    expect(crepe.getMarkdown()).toMatch(/\| 1 \| 2 \|\n\| N \| +\|\n\| 3 \| 4 \|/u)
+    expect(view.state.doc.eq(before)).toBe(true)
     await crepe.destroy()
   })
 
@@ -85,12 +85,15 @@ describe('Enter in a table', () => {
   })
 })
 
-it('inserts an image to fill in with Ctrl+Shift+I', async () => {
+it('keeps the image command without binding the former keyboard shortcut', async () => {
   const crepe = await open('Text\n')
   const view = crepe.editor.ctx.get(editorViewCtx)
   cursorAfter(crepe, 'Text')
   press(view.dom, 'I', { ctrlKey: true, shiftKey: true, keyCode: 73 })
   let images = 0
+  view.state.doc.descendants((node) => { if (node.type.name === 'image') images++ })
+  expect(images).toBe(0)
+  expect(insertImage(crepe.editor.ctx)).toBe(true)
   view.state.doc.descendants((node) => { if (node.type.name === 'image') images++ })
   expect(images).toBe(1)
   await crepe.destroy()
@@ -108,7 +111,7 @@ it('cannot undo a change that came from outside', async () => {
 })
 
 describe('code blocks', () => {
-  it('highlight with Rainy token classes and keep Ctrl+F for the find bar', async () => {
+  it('highlight with Rainy token classes without opening a search panel from Ctrl+F', async () => {
     const crepe = await open('```js\nconst x = 1 // note\n```\n')
     const content = document.querySelector('.milkdown-code-block .cm-content')!
     expect(content.querySelector('.tok-keyword')?.textContent).toBe('const')

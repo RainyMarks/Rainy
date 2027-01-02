@@ -111,56 +111,10 @@ pub fn viewer_url(launch: &str, viewer: &str, key: &str, workspace_id: &str, byt
     format!("{launch}&next={}", encode(&page))
 }
 
-/// Combinations the workbench keeps while a page of `kind` has the keyboard, and the action each one runs.
-pub fn shortcut_action(shortcut: Shortcut, kind: &str) -> Option<Box<dyn Action>> {
-    use crate::ui::ide::*;
-    const VK_OEM_COMMA: u32 = 0xBC;
-    const VK_OEM_3: u32 = 0xC0;
-    const VK_OEM_2: u32 = 0xBF;
-    const VK_F1: u32 = 0x70;
-    const VK_F8: u32 = 0x77;
-    const VK_F9: u32 = 0x78;
-    const VK_V: u32 = 0x56;
-    // Typora's keys for the rich editor: F8 focus mode, F9 typewriter mode, Ctrl+/ source.
-    match (shortcut.ctrl, shortcut.shift, shortcut.alt, shortcut.key) {
-        (false, false, false, VK_F1) => return Some(Box::new(CommandPalette)),
-        (false, false, false, VK_F8) => return Some(Box::new(MarkdownFocus)),
-        (false, false, false, VK_F9) => return Some(Box::new(MarkdownTypewriter)),
-        (true, false, false, VK_OEM_2) => return Some(Box::new(MarkdownSource)),
-        // The preview, as in the source editor; other pages keep Ctrl+Shift+V for pasting plain text.
-        (true, true, false, VK_V) if kind.starts_with("markdown") => return Some(Box::new(MarkdownPreview)),
-        _ => {}
-    }
-    if !shortcut.ctrl {
-        return None;
-    }
-    let letter = char::from_u32(shortcut.key).filter(char::is_ascii_uppercase);
-    Some(match (shortcut.shift, shortcut.alt, letter, shortcut.key) {
-        (false, false, Some('W'), _) => Box::new(CloseFile),
-        (false, false, Some('P'), _) | (false, true, Some('P'), _) => Box::new(QuickOpen),
-        (true, false, Some('P'), _) => Box::new(CommandPalette),
-        (true, false, Some('F'), _) => Box::new(FindInFiles),
-        // The rich editor keeps Typora's Ctrl+Shift+H, highlight.
-        (true, false, Some('H'), _) if kind != "markdown-rich" => Box::new(ReplaceInFiles),
-        (true, false, Some('E'), _) => Box::new(ShowExplorer),
-        (true, false, Some('G'), _) => Box::new(ShowSourceControl),
-        (false, false, Some('O'), _) | (false, true, Some('O'), _) => Box::new(OpenFolder),
-        (true, false, Some('O'), _) => Box::new(OpenFile),
-        (false, true, Some('N'), _) => Box::new(NewChat),
-        (true, false, Some('A'), _) => Box::new(crate::ui::agent::ToggleMode),
-        (false, false, None, VK_OEM_3) => Box::new(ToggleTerminal),
-        (false, false, None, VK_OEM_COMMA) => Box::new(OpenSettings),
-        _ => return None,
-    })
-}
-
-/// Key sequences a page reports instead of a single key, because the second key reaches only the page: the preview's
-/// Ctrl+K V (VS Code's preview to the side). The rich editor keeps Ctrl+K for a link, as Typora does.
-pub fn chord_action(keys: &str, kind: &str) -> Option<Box<dyn Action>> {
-    match keys {
-        "ctrl-k v" if kind == "markdown" => Some(Box::new(crate::ui::ide::MarkdownSplit)),
-        _ => None,
-    }
+/// Only the unmodified fullscreen key leaves the embedded document.
+pub(super) fn fullscreen_key(shortcut: Shortcut) -> bool {
+    const VK_F11: u32 = 0x7A;
+    shortcut.key == VK_F11 && !shortcut.ctrl && !shortcut.shift && !shortcut.alt
 }
 
 /// Open a link a page asked for: web links in the browser, `mailto:` in the mail program, and project paths in the
@@ -202,8 +156,6 @@ pub enum PageRequest {
     View(Option<String>),
     /// The file changed on disk while the page read it; read it again.
     Reload,
-    /// A key sequence pressed in the page ([`chord_action`]), such as `ctrl-k v`.
-    Chord(String),
 }
 
 /// Whether the composer accepts an image of this type from a page.
@@ -240,7 +192,6 @@ pub fn parse_message(text: &str) -> Option<PageRequest> {
             _ => return None,
         },
         "reload" => PageRequest::Reload,
-        "chord" => PageRequest::Chord(value["keys"].as_str()?.to_owned()),
         _ => return None,
     })
 }
@@ -286,7 +237,7 @@ pub fn is_allowed_viewer_url(url: &str, host_origin: Option<&str>) -> bool {
 }
 
 /// A pane for one file view.
-pub fn create_pane(url: String, kind: &'static str, window: &mut Window, cx: &mut App) -> Entity<WebPane> {
+pub fn create_pane(url: String, window: &mut Window, cx: &mut App) -> Entity<WebPane> {
     let store = Store::global(cx);
     let folder = store.read(cx).paths.user_data.join("WebView2");
     let host_origin = store.read(cx).launch_url().and_then(|launch| exact_host_origin(&launch)).or_else(|| exact_host_origin(&url));
@@ -305,7 +256,7 @@ pub fn create_pane(url: String, kind: &'static str, window: &mut Window, cx: &mu
             allow: Some(Box::new(move |address| is_allowed_viewer_url(address, allowed_origin.as_deref()))),
             allow_resource: None,
             on_new_window: None,
-            on_shortcut: Some(Box::new(move |shortcut| shortcut_action(shortcut, kind).is_some())),
+            on_shortcut: Some(Box::new(fullscreen_key)),
         };
         WebPane::new(url, options, window, cx)
     })
@@ -318,10 +269,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn viewer_file_and_folder_shortcuts_are_distinct() {
-        let open = Shortcut { key: u32::from('O'), ctrl: true, shift: false, alt: false };
-        assert_eq!(shortcut_action(open, "pdf").map(|a| a.name()), Some("rainy::OpenFolder"));
-        assert_eq!(shortcut_action(Shortcut { shift: true, ..open }, "markdown-rich").map(|a| a.name()), Some("rainy::OpenFile"));
+    fn webview_forwards_only_plain_f11() {
+        for key in 0..=255 {
+            for mask in 0..8 {
+                let shortcut = Shortcut { ctrl: mask & 1 != 0, shift: mask & 2 != 0, alt: mask & 4 != 0, key };
+                assert_eq!(fullscreen_key(shortcut), key == 0x7A && mask == 0);
+            }
+        }
+        assert!(parse_message(r#"{"type":"chord","keys":"ctrl-k v"}"#).is_none());
     }
 
     #[test]
@@ -347,21 +302,6 @@ mod tests {
     }
 
     #[test]
-    fn markdown_pages_keep_the_preview_key() {
-        let paste_plain = Shortcut { key: 0x56, ctrl: true, shift: true, alt: false };
-        let name = |kind: &str| shortcut_action(paste_plain, kind).map(|action| action.name());
-        assert_eq!(name("markdown-rich"), Some("rainy::MarkdownPreview"));
-        assert_eq!(name("markdown"), Some("rainy::MarkdownPreview"));
-        assert_eq!(name("pdf"), None);
-        assert_eq!(name("map"), None);
-        let highlight = Shortcut { key: u32::from(b'H'), ..paste_plain };
-        assert!(shortcut_action(highlight, "markdown-rich").is_none());
-        assert_eq!(shortcut_action(highlight, "pdf").map(|action| action.name()), Some("rainy::ReplaceInFiles"));
-        // Ctrl+V itself stays with every page.
-        assert!(shortcut_action(Shortcut { shift: false, ..paste_plain }, "markdown-rich").is_none());
-    }
-
-    #[test]
     fn views_of_files() {
         assert_eq!(page_view("a.png", Some("media"), None), Some(("image", false)));
         assert_eq!(page_view("a.avif", Some("media"), None), Some(("image", false)));
@@ -374,17 +314,6 @@ mod tests {
         assert_eq!(page_view("a.md", None, Some("rich")), Some(("markdown-rich", false)));
         assert_eq!(page_view("a.md", None, Some("hex")), Some(("hex", false)));
         assert!(shows_text("svg") && shows_text("markdown-rich") && !shows_text("hex"));
-    }
-
-    #[test]
-    fn the_preview_reports_ctrl_k_v() {
-        assert!(matches!(parse_message(r#"{"type":"chord","keys":"ctrl-k v"}"#), Some(PageRequest::Chord(keys)) if keys == "ctrl-k v"));
-        assert!(parse_message(r#"{"type":"chord"}"#).is_none());
-        assert_eq!(chord_action("ctrl-k v", "markdown").map(|action| action.name()), Some("rainy::MarkdownSplit"));
-        // The rich editor keeps Ctrl+K for links; other pages have no such keys.
-        assert!(chord_action("ctrl-k v", "markdown-rich").is_none());
-        assert!(chord_action("ctrl-k v", "pdf").is_none());
-        assert!(chord_action("ctrl-k x", "markdown").is_none());
     }
 
     #[test]

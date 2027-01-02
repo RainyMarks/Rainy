@@ -7,7 +7,7 @@ import { loadFailure, type LoadFailure } from './load-errors.ts'
 import { useViewerT } from './messages.ts'
 import { Encrypted, Failed, OfficePdf, OpenInApp, useFileBytes, useOpenInApp, type DocumentLocation } from './office-shared.tsx'
 import { ToolActions, useNarrow, type ToolAction } from './ToolActions.tsx'
-import { useZoomKeys } from './zoom-keys.ts'
+import { useWheelZoom } from './zoom-keys.ts'
 import css from './Viewers.module.css'
 
 /** The Word preview's zoom steps: tenths from 25% to 400%. */
@@ -137,7 +137,7 @@ function WordPreview({ bytes, onFailed, modes, actions }: {
     }
     setZoom(next)
   }
-  useZoomKeys(stage, { zoomIn: () => { zoomTo(zoomStep(factor, 1)) }, zoomOut: () => { zoomTo(zoomStep(factor, -1)) }, reset: () => { zoomTo('auto') } }, rendered)
+  useWheelZoom(stage, direction => { zoomTo(zoomStep(factor, direction)) }, rendered)
   return <>
     <div className={css.toolbar}>
       {modes}

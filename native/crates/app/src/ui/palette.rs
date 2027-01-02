@@ -1,4 +1,4 @@
-//! The command palette (`palette` in `src/renderer/app/Workbench.tsx`, Ctrl+Shift+P or F1): every command by name.
+//! Commands available from the workbench title bar.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,8 +21,8 @@ use crate::ui::ide::{
 };
 use crate::ui::settings::Section;
 use crate::ui::ide::{
-    AiEditSelection, CloseFile, CommandPalette, DebugFile, FindInFiles, NewChat, OpenFile, OpenFolder, OpenRuntimeSettings, OpenSettings, QuickOpen,
-    ReplaceInFiles, RunFile, RunProfiles, SaveFile, ShowExplorer, ShowSourceControl, StopRun, ToggleBreakpoint, ToggleTerminal,
+    AiEditSelection, CloseFile, DebugFile, FindInFiles, NewChat, OpenFile, OpenFolder, OpenRuntimeSettings, OpenSettings, QuickOpen,
+    ReplaceInFiles, StepOver, StepInto, StepOut, ZoomIn, ZoomOut, ZoomReset, RunFile, RunProfiles, SaveFile, ShowExplorer, ShowSourceControl, StopRun, ToggleBreakpoint, ToggleFullscreenFocus, ToggleTerminal,
 };
 use crate::ui::{tr, trf};
 use rainy_carrier::{ExecutionTarget, ssh, targets};
@@ -158,60 +158,70 @@ fn commands(cx: &App, targets: Option<&TargetSnapshot>) -> Vec<Command> {
         run,
     };
     let mut list = vec![
-        entry("catFile", tr(cx, "agent.openPicker"), "Ctrl+O", true, action(OpenFolder)),
-        entry("catFile", tr(cx, "ide.ideOpenFile"), "Ctrl+Shift+O", true, action(OpenFile)),
+        entry("catFile", tr(cx, "agent.openPicker"), "", true, action(OpenFolder)),
+        entry("catFile", tr(cx, "ide.ideOpenFile"), "", true, action(OpenFile)),
         entry("catFile", tr(cx, "ide.ideAddFolder"), "", workspace, action(AttachFolder)),
-        entry("catFile", tr(cx, "ide.ideQuickOpen"), "Ctrl+P", workspace, action(QuickOpen)),
-        entry("catFile", tr(cx, "ide.ideSave"), "Ctrl+S", editing, action(SaveFile)),
+        entry("catFile", tr(cx, "ide.ideQuickOpen"), "", workspace, action(QuickOpen)),
+        entry("catFile", tr(cx, "ide.ideSave"), "", editing, action(SaveFile)),
         entry("catFile", tr(cx, "ide.ideSaveAll"), "", any_dirty, action(SaveAll)),
-        entry("catFile", tr(cx, "app.cmdCloseEditor"), "Ctrl+W", has_file, action(CloseFile)),
+        entry("catFile", tr(cx, "app.cmdCloseEditor"), "", has_file, action(CloseFile)),
         entry("catFile", tr(cx, "viewers.exportPdf"), "", markdown, action(ExportPdf)),
         entry("catFile", tr(cx, "viewers.exportHtml"), "", markdown, action(ExportHtml)),
         entry("catView", tr(cx, "ide.ideOutline"), "", true, action(ShowOutline)),
-        entry("catView", tr(cx, "viewers.toggleSourceMode"), "Ctrl+/", markdown, action(MarkdownSource)),
-        entry("catView", tr(cx, "viewers.focusMode"), "F8", true, action(MarkdownFocus)),
-        entry("catView", tr(cx, "viewers.typewriterMode"), "F9", true, action(MarkdownTypewriter)),
-        entry("catEdit", tr(cx, "ide.ideFind"), "Ctrl+F", code, action(gpui_kit::component::input::Search)),
-        entry("catEdit", tr(cx, "ide.ideReplace"), "Ctrl+H", code, action(gpui_kit::component::input::Replace)),
-        entry("catEdit", tr(cx, "ide.ideGoLine"), "Ctrl+G", editing, action(GoToLine)),
-        entry("catEdit", tr(cx, "ide.ideFormat"), "Shift+Alt+F", code && !single, action(FormatDocument)),
+        entry("catView", tr(cx, "app.cmdFullscreenFocus"), "F11", true, action(ToggleFullscreenFocus)),
+        entry("catView", tr(cx, "app.zoomIn"), "", true, action(ZoomIn)),
+        entry("catView", tr(cx, "app.zoomOut"), "", true, action(ZoomOut)),
+        entry("catView", tr(cx, "app.zoomReset"), "", true, action(ZoomReset)),
+        entry("catView", tr(cx, "viewers.toggleSourceMode"), "", markdown, action(MarkdownSource)),
+        entry("catView", tr(cx, "viewers.focusMode"), "", markdown, action(MarkdownFocus)),
+        entry("catView", tr(cx, "viewers.typewriterMode"), "", markdown, action(MarkdownTypewriter)),
+        entry("catEdit", tr(cx, "ide.ideFind"), "", code, action(gpui_kit::component::input::Search)),
+        entry("catEdit", tr(cx, "ide.ideReplace"), "", code, action(gpui_kit::component::input::Replace)),
+        entry("catEdit", tr(cx, "ide.ideGoLine"), "", editing, action(GoToLine)),
+        entry("catEdit", tr(cx, "ide.ideFormat"), "", code && !single, action(FormatDocument)),
         entry("catEdit", tr(cx, "ide.ideCompare"), "", editing, action(CompareWithSaved)),
-        entry("catEdit", tr(cx, "ide.ideFindReferences"), "Shift+F12", code && !single, action(FindReferences)),
-        entry("catEdit", tr(cx, "ide.ideRenameSymbol"), "F2", code && !single, action(RenameSymbol)),
-        entry("catEdit", tr(cx, "app.cmdSearch"), "Ctrl+Shift+F", workspace, action(FindInFiles)),
-        entry("catEdit", tr(cx, "app.cmdReplace"), "Ctrl+Shift+H", workspace, action(ReplaceInFiles)),
-        entry("catView", tr(cx, "agent.switchToAgent"), "Ctrl+Shift+A", mode == Some(Mode::Ide), action(AgentMode)),
-        entry("catView", tr(cx, "agent.switchToIde"), "Ctrl+Shift+A", agent, action(IdeMode)),
-        entry("catView", tr(cx, "agent.toggleSidebar"), "Ctrl+B", agent, action(ToggleSidebar)),
-        entry("catView", tr(cx, "app.cmdPalette"), "Ctrl+Shift+P", true, action(CommandPalette)),
-        entry("catView", tr(cx, "app.cmdExplorer"), "Ctrl+Shift+E", true, action(ShowExplorer)),
-        entry("catView", tr(cx, "app.cmdSourceControl"), "Ctrl+Shift+G", workspace, action(ShowSourceControl)),
-        entry("catView", tr(cx, "ide.ideToggleFiles"), if agent { "" } else { "Ctrl+B" }, true, action(ToggleFiles)),
-        entry("catView", tr(cx, "ide.ideToggleBottom"), "Ctrl+`", workspace, action(ToggleTerminal)),
+        entry("catEdit", tr(cx, "ide.ideGotoDefinition"), "", code && !single, action(gpui_kit::component::input::GoToDefinition)),
+        entry("catEdit", tr(cx, "app.showCompletions"), "", code, action(gpui_kit::component::input::ShowCompletions)),
+        entry("catEdit", tr(cx, "ide.ideFindReferences"), "", code && !single, action(FindReferences)),
+        entry("catEdit", tr(cx, "ide.ideRenameSymbol"), "", code && !single, action(RenameSymbol)),
+        entry("catEdit", tr(cx, "app.cmdSearch"), "", workspace, action(FindInFiles)),
+        entry("catEdit", tr(cx, "app.cmdReplace"), "", workspace, action(ReplaceInFiles)),
+        entry("catView", tr(cx, "agent.switchToAgent"), "", mode == Some(Mode::Ide), action(AgentMode)),
+        entry("catView", tr(cx, "agent.switchToIde"), "", agent, action(IdeMode)),
+        entry("catView", tr(cx, "agent.toggleSidebar"), "", agent, action(ToggleSidebar)),
+        entry("catView", tr(cx, "app.cmdExplorer"), "", true, action(ShowExplorer)),
+        entry("catView", tr(cx, "app.cmdSourceControl"), "", workspace, action(ShowSourceControl)),
+        entry("catView", tr(cx, "ide.ideToggleFiles"), "", true, action(ToggleFiles)),
+        entry("catView", tr(cx, "ide.ideToggleBottom"), "", workspace, action(ToggleTerminal)),
         entry("catView", tr(cx, "ide.ideToggleAgent"), "", true, action(ToggleAgent)),
         entry("catView", tr(cx, "ide.ideFocusEditor"), "", editing, action(FocusEditor)),
         entry("catView", tr(cx, "app.cmdProblems"), "", workspace, action(ShowProblems)),
-        entry("catRun", tr(cx, "app.cmdRunFile"), "Ctrl+F5", editing && !single, action(RunFile)),
-        entry("catRun", tr(cx, "app.cmdDebugFile"), "F5", editing && !php && !single, action(DebugFile)),
-        entry("catRun", tr(cx, "ide.ideStop"), "Shift+F5", workspace, action(StopRun)),
-        entry("catRun", tr(cx, "ide.ideToggleBreakpoint"), "F9", editing && !single, action(ToggleBreakpoint)),
+        entry("catRun", tr(cx, "app.cmdRunFile"), "", editing && !single, action(RunFile)),
+        entry("catRun", tr(cx, "app.cmdDebugFile"), "", editing && !php && !single, action(DebugFile)),
+        entry("catRun", tr(cx, "ide.ideStop"), "", workspace, action(StopRun)),
+        entry("catRun", tr(cx, "ide.ideStepOver"), "", workspace, action(StepOver)),
+        entry("catRun", tr(cx, "ide.ideStepInto"), "", workspace, action(StepInto)),
+        entry("catRun", tr(cx, "ide.ideStepOut"), "", workspace, action(StepOut)),
+        entry("catRun", tr(cx, "ide.ideToggleBreakpoint"), "", editing && !single, action(ToggleBreakpoint)),
         entry("catRun", tr(cx, "ide.ideRunProfiles"), "", workspace, action(RunProfiles)),
-        entry("catAi", tr(cx, "app.cmdNewChat"), "Ctrl+N", true, action(NewChat)),
-        entry("catAi", tr(cx, "agent.newChatInProject"), "Ctrl+Shift+N", true, action(crate::ui::ide::NewProjectChat)),
-        entry("catAi", tr(cx, "app.cmdHistory"), "Ctrl+Alt+K", true, action(SearchHistory)),
-        entry("catAi", tr(cx, "app.cmdFindInChat"), "Ctrl+F", has_chat, action(FindInChat)),
+        entry("catAi", tr(cx, "app.cmdNewChat"), "", true, action(NewChat)),
+        entry("catAi", tr(cx, "agent.newChatInProject"), "", true, action(crate::ui::ide::NewProjectChat)),
+        entry("catAi", tr(cx, "app.cmdHistory"), "", true, action(SearchHistory)),
+        entry("catAi", tr(cx, "app.cmdFindInChat"), "", has_chat, action(FindInChat)),
         entry("catAi", tr(cx, "app.cmdChatOutline"), "", has_chat, action(ToggleChatOutline)),
-        entry("catAi", tr(cx, "app.cmdAiEdit"), "Ctrl+K", code && !single, action(AiEditSelection)),
+        entry("catAi", tr(cx, "app.cmdAiEdit"), "", code && !single, action(AiEditSelection)),
         entry("catAi", tr(cx, "ide.ideSendSelection"), "", selection && !single, action(SendSelection)),
         entry("catAi", tr(cx, "app.cmdToggleSuggest"), "", true, prefs(json!({ "inlineCompletion": !prefs_now.inline_completion }))),
         entry("catGit", tr(cx, "app.cmdGitCommit"), "", workspace, action(ShowSourceControl)),
         entry("catGit", tr(cx, "app.cmdGitRefresh"), "", workspace, action(GitRefresh)),
-        entry("catSettings", tr(cx, "app.settings"), "Ctrl+,", true, action(OpenSettings)),
-        entry("catSettings", tr(cx, "app.cmdSsh"), "", true, action(OpenRuntimeSettings)),
+        entry("catSettings", tr(cx, "app.settings"), "", true, action(OpenSettings)),
+        entry("catSettings", tr(cx, "app.cmdSsh"), "", true, settings(Section::Ssh)),
+        entry("catSettings", tr(cx, "settings.navRuntime"), "", true, action(OpenRuntimeSettings)),
+        entry("catSettings", tr(cx, "settings.skillsTitle"), "", true, settings(Section::Skills)),
         entry("catSettings", tr(cx, "settings.navAppearance"), "", true, settings(Section::Appearance)),
         entry("catSettings", tr(cx, "settings.navModels"), "", true, settings(Section::Models)),
         entry("catSettings", tr(cx, "settings.navPrompts"), "", true, settings(Section::Prompts)),
-        entry("catSettings", tr(cx, "settings.navExtensions"), "", true, settings(Section::Extensions)),
+        entry("catSettings", tr(cx, "settings.mcpTitle"), "", true, settings(Section::Extensions)),
         entry("catSettings", tr(cx, "settings.navMemory"), "", true, settings(Section::Memory)),
         entry("catSettings", tr(cx, "settings.navSecurity"), "", true, settings(Section::Security)),
         entry("catSettings", tr(cx, "app.cmdThemeLight"), "", true, prefs(json!({ "theme": "light" }))),
@@ -309,6 +319,9 @@ impl Palette {
             .iter()
             .enumerate()
             .filter(|(_, command)| {
+                if words.is_empty() {
+                    return command.enabled;
+                }
                 let text = format!("{} {}", command.category, command.label).to_lowercase();
                 words.iter().all(|word| text.contains(word))
             })

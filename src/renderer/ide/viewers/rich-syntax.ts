@@ -1,7 +1,7 @@
 /** Markdown the rich editor reads and writes beyond Crepe's own: reference links and images that keep their `[text][ref]`
  *  form and their definitions, Typora's `[TOC]` and `==highlight==`, and dollar signs written without an escape where a
  *  re-read would not take them for a formula. Part of the editor's dialect (rich-plugins.ts `markdownSyntax`). */
-import { commandsCtx, parserCtx } from '@milkdown/kit/core'
+import { parserCtx } from '@milkdown/kit/core'
 import type { Ctx } from '@milkdown/kit/ctx'
 import { imageSchema, linkSchema } from '@milkdown/kit/preset/commonmark'
 import { markRule } from '@milkdown/kit/prose'
@@ -414,17 +414,6 @@ export function markHandler(node: unknown, _parent: unknown, state: { createTrac
 export const highlightInputRule = $inputRule(ctx => markRule(/(?<!=)==(?![\s=])((?:[^=]|=(?!=))*?[^\s=])==$/u, highlightSchema.type(ctx)))
 
 export const toggleHighlightCommand = $command('ToggleHighlight', ctx => () => toggleMark(highlightSchema.type(ctx)))
-
-/** Typora's Ctrl+Shift+H. */
-export const highlightKeymap = $useKeymap('rainyHighlight', {
-  ToggleHighlight: {
-    shortcuts: 'Mod-Shift-h',
-    command: (ctx) => {
-      const commands = ctx.get(commandsCtx)
-      return () => commands.call(toggleHighlightCommand.key)
-    },
-  },
-})
 
 /** The toolbar's highlight icon, in the style of Crepe's others. */
 export const HIGHLIGHT_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M3 20h18v2H3zm11.06-15.94 3.88 3.88-7.07 7.07H7v-3.88zm1.41-1.41 1.42-1.42a1 1 0 0 1 1.41 0l2.47 2.47a1 1 0 0 1 0 1.41l-1.42 1.42z"/></svg>'

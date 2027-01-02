@@ -62,34 +62,17 @@ impl ChatPane {
         .detach();
     }
 
-    /// The approval bar's keys (`ApprovalBar.tsx`): Enter allows, Esc denies.
-    pub(super) fn approval_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tool_call_id) = self.approval_shown.clone() else { return };
-        if event.keystroke.modifiers.modified() {
-            return;
-        }
-        let decision = match event.keystroke.key.as_str() {
-            "enter" => "allow",
-            "escape" => "deny",
-            _ => return,
-        };
-        cx.stop_propagation();
-        self.answer(tool_call_id, decision, window, cx);
-    }
-
-    pub(super) fn render_approval(&self, approval: &PendingApproval, focused: bool, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
-        let (radius_lg, radius, ring, danger, warning, secondary, muted, foreground, muted_foreground, mono_font) = {
+    pub(super) fn render_approval(&self, approval: &PendingApproval, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+        let (radius_lg, radius, danger, warning, secondary, muted, foreground, mono_font) = {
             let theme = cx.theme();
             (
                 theme.radius_lg,
                 theme.radius,
-                theme.ring,
                 theme.danger,
                 theme.warning,
                 theme.secondary,
                 theme.muted,
                 theme.foreground,
-                theme.muted_foreground,
                 theme.mono_font_family.clone(),
             )
         };
@@ -123,15 +106,13 @@ impl ChatPane {
         let panel = v_flex()
             .id("approval")
             .flex_shrink_0()
-            .track_focus(&self.approval_focus)
-            .on_key_down(cx.listener(Self::approval_key))
             .mx_3()
             .mb_2()
             .p_3()
             .gap_2()
             .rounded(radius_lg)
             .border_1()
-            .border_color(if focused { ring } else if outside { danger } else { warning })
+            .border_color(if outside { danger } else { warning })
             .bg(secondary)
             .child(
                 h_flex()
@@ -182,8 +163,7 @@ impl ChatPane {
                         )
                     })
                     .child(Button::new("deny").ghost().small().label(i18n::text(locale, "chat.approvalDeny")).disabled(answering).on_click(decide("deny"))),
-            )
-            .when(focused, |this| this.child(div().text_xs().text_color(muted_foreground).child(i18n::text(locale, "chat.approvalKeys"))));
+            );
         if cx.reduce_motion() {
             panel.into_any_element()
         } else {

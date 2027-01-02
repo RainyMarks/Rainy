@@ -163,7 +163,7 @@ impl RenderOnce for ModeSwitch {
                         .toggled(on)
                         .selected(on)
                         .when(on, |this| this.custom(active_variant))
-                        .tooltip_with_action(tr(cx, label), &ToggleMode, None)
+                        .tooltip(tr(cx, label))
                         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)),
                 )
         };

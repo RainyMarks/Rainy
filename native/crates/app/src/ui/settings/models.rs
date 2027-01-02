@@ -10,11 +10,11 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rainy_protocol::{ModelSetup, ModelsStatus};
+use rainy_protocol::{ModelPreset, ModelSetup, ModelsStatus};
 use serde_json::{Value, json};
 
 use super::widgets::bind_input_change;
-use super::{heading, segmented};
+use super::{Section, segmented};
 use crate::store::{Store, StoreEvent};
 use crate::ui::chat::thinking_label;
 use crate::ui::{tr, trf};
@@ -24,6 +24,10 @@ const API_CONTEXT: u64 = 1_000_000;
 const APIS: [&str; 3] = ["openai-completions", "openai-responses", "anthropic-messages"];
 const THINKING_FORMATS: [&str; 3] = ["openai", "deepseek", "qwen"];
 const OUTPUT_FIELDS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
+/// A preset would replace the saved profile of the same provider, even if its model ID differs.
+fn available_presets(status: &ModelsStatus) -> impl Iterator<Item = &ModelPreset> {
+    status.presets.iter().filter(|preset| status.model(&preset.model.provider).is_none())
+}
 
 fn key_of(provider: &str, model: &str) -> String {
     format!("{provider}/{model}")
@@ -37,6 +41,7 @@ enum Outcome {
 
 pub struct ModelsPage {
     store: Entity<Store>,
+    tab: Section,
     provider: Entity<InputState>,
     model: Entity<InputState>,
     base_url: Entity<InputState>,
@@ -62,16 +67,17 @@ pub struct ModelsPage {
     failure: Option<SharedString>,
     busy: bool,
     loaded: bool,
-    external_agents: Entity<super::external_agents::ExternalAgentsCard>,
-    agent_server: Entity<super::agent_server::AgentServerCard>,
-    proxy: Entity<super::models_extra::ProxyCard>,
+    // Keep drafts and ongoing probes across tabs, but don't start discovery until the tab opens.
+    external_agents: Option<Entity<super::external_agents::ExternalAgentsCard>>,
+    agent_server: Option<Entity<super::agent_server::AgentServerCard>>,
+    proxy: Option<Entity<super::models_extra::ProxyCard>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<super::ShowSection> for ModelsPage {}
 
 impl ModelsPage {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, tab: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = |window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx));
         let provider = input(window, cx);
         let model = input(window, cx);
@@ -104,13 +110,11 @@ impl ModelsPage {
                 }
             }),
         ];
-        let external_agents = cx.new(|cx| super::external_agents::ExternalAgentsCard::new(store.clone(), window, cx));
-        let proxy = cx.new(|cx| super::models_extra::ProxyCard::new(store.clone(), window, cx));
-        let agent_server = cx.new(|cx| super::agent_server::AgentServerCard::new(store.clone(), cx));
         let mut page = Self {
-            external_agents,
-            agent_server,
-            proxy,
+            tab,
+            external_agents: None,
+            agent_server: None,
+            proxy: None,
             provider,
             model,
             base_url,
@@ -422,6 +426,7 @@ impl ModelsPage {
                         .small()
                         .ghost()
                         .label(tr(cx, "settings.modelEdit"))
+                        .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, window, cx| this.load(&edit_model, Some(edit_key.clone()), None, window, cx))),
                 )
                 .child(
@@ -434,17 +439,20 @@ impl ModelsPage {
                 );
             rows.push(self.item(name_of(&key).into(), detail, default, status.credentials.contains(&model.provider), false, self.editing.as_deref() == Some(key.as_str()), actions.into_any_element(), cx));
         }
-        // Presets whose provider is not saved yet: one profile is kept per provider.
-        for preset in status.presets.iter().filter(|preset| !status.models.iter().any(|model| model.provider == preset.model.provider)) {
-            let kind = tr(cx, if preset.model.local { "settings.settingsLocalModel" } else { "settings.settingsApiModel" });
-            let detail = trf(cx, "settings.modelContext", &[("kind", &kind), ("context", &(preset.model.context_window as u64))]);
-            let (model, name) = (preset.model.clone(), preset.name.clone());
-            let action = Button::new(ElementId::Name(format!("preset-{}", preset.name).into()))
-                .small()
-                .outline()
-                .label(tr(cx, "settings.modelLoadPreset"))
-                .on_click(cx.listener(move |this, _, window, cx| this.load(&model, None, Some(name.clone()), window, cx)));
-            rows.push(self.item(preset.name.clone().into(), detail, false, false, true, self.draft_preset.as_deref() == Some(preset.name.as_str()), action.into_any_element(), cx));
+        // On first use, show the presets directly. Once configured, keep them in the Add menu.
+        if status.models.is_empty() {
+            for preset in &status.presets {
+                let kind = tr(cx, if preset.model.local { "settings.settingsLocalModel" } else { "settings.settingsApiModel" });
+                let detail = trf(cx, "settings.modelContext", &[("kind", &kind), ("context", &(preset.model.context_window as u64))]);
+                let (model, name) = (preset.model.clone(), preset.name.clone());
+                let action = Button::new(ElementId::Name(format!("preset-{}", preset.name).into()))
+                    .small()
+                    .outline()
+                    .label(tr(cx, "settings.modelLoadPreset"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, window, cx| this.load(&model, None, Some(name.clone()), window, cx)));
+                rows.push(self.item(preset.name.clone().into(), detail, false, false, true, self.draft_preset.as_deref() == Some(preset.name.as_str()), action.into_any_element(), cx));
+            }
         }
         v_flex()
             .rounded(theme.radius_lg)
@@ -726,55 +734,118 @@ impl ModelsPage {
         }
         form.into_any_element()
     }
+
+    fn presets_menu(&self, status: &ModelsStatus, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if status.models.is_empty() {
+            return None;
+        }
+        let presets: Vec<_> = available_presets(status).cloned().collect();
+        if presets.is_empty() {
+            return None;
+        }
+        let page = cx.weak_entity();
+        Some(
+            Button::new("model-add-preset")
+                .small()
+                .outline()
+                .label(tr(cx, "settings.modelsAddPreset"))
+                .disabled(self.busy)
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for preset in &presets {
+                        let (page, preset) = (page.clone(), preset.clone());
+                        menu = menu.item(PopupMenuItem::new(preset.name.clone()).on_click(move |_, window, cx| {
+                            let _ = page.update(cx, |this, cx| this.load(&preset.model, None, Some(preset.name.clone()), window, cx));
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_profiles(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.status(cx);
+        let presets = status.as_ref().and_then(|status| self.presets_menu(status, cx));
+        let list = status.as_ref().map(|status| self.render_list(status, cx));
+        let form = self.render_form(status.as_ref(), window, cx);
+        let unreadable = status.as_ref().and_then(|status| status.keys_unreadable.clone());
+        let theme = cx.theme();
+        v_flex()
+            .gap_4()
+            .when_some(unreadable, |this, text| this.child(div().p_3().rounded(theme.radius).border_1().border_color(theme.danger).text_sm().child(text)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(div().flex_1().text_sm().font_semibold().child(tr(cx, "settings.settingsDefaultModel")))
+                    .children(presets)
+                    .child(Button::new("model-add").small().outline().label(tr(cx, "settings.settingsAddModel")).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.load_empty(window, cx)))),
+            )
+            .children(list)
+            .child(form)
+            .into_any_element()
+    }
+
+    pub(super) fn select_tab(&mut self, tab: Section, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.removing = None;
+            cx.notify();
+        }
+    }
 }
 
 impl Render for ModelsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_saved(window, cx);
-        let status = self.status(cx);
-        let list = status.as_ref().map(|status| self.render_list(status, cx));
-        let form = self.render_form(status.as_ref(), window, cx);
-        let prefs = self.store.read(cx).prefs.clone();
-        let editor_ai = super::models_extra::editor_ai(&prefs, status.as_ref(), cx);
-        let web_search = super::models_extra::web_search(&prefs, status.as_ref(), cx);
-        let unreadable = status.as_ref().and_then(|status| status.keys_unreadable.clone());
-        let theme = cx.theme();
-        v_flex()
-            .gap_4()
-            .child(heading(cx, "settings.settingsModels", "settings.modelsLead"))
-            .when_some(unreadable, |this, text| this.child(div().p_3().rounded(theme.radius).border_1().border_color(theme.danger).text_sm().child(text)))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_sm().font_semibold().child(tr(cx, "settings.settingsDefaultModel")))
-                    .child(Button::new("model-add").small().outline().label(tr(cx, "settings.settingsAddModel")).on_click(cx.listener(|this, _, window, cx| this.load_empty(window, cx)))),
-            )
-            .children(list)
-            .child(form)
-            .child(self.external_agents.clone())
-            .child(editor_ai)
-            .child(web_search)
-            .child(self.agent_server.clone())
-            .child(
-                h_flex()
-                    .gap_3()
-                    .p_4()
-                    .items_center()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.group_box)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_semibold().child(tr(cx, "settings.settingsGlobalPrompt")))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(cx, "settings.promptsMoved"))),
-                    )
-                    .child(Button::new("model-prompts").outline().small().label(tr(cx, "settings.promptsOpen")).on_click(cx.listener(|_, _, _, cx| cx.emit(super::ShowSection(super::Section::Prompts))))),
-            )
-            .child(self.proxy.clone())
+        let content = v_flex().gap_4();
+        match self.tab {
+            Section::External => {
+                let store = self.store.clone();
+                let agents = self.external_agents.get_or_insert_with(|| cx.new(|cx| super::external_agents::ExternalAgentsCard::new(store.clone(), window, cx))).clone();
+                let server = self.agent_server.get_or_insert_with(|| cx.new(|cx| super::agent_server::AgentServerCard::new(store, cx))).clone();
+                content.child(agents).child(server)
+            }
+            Section::EditorAi => {
+                let store = self.store.read(cx);
+                content
+                    .child(super::models_extra::editor_ai(&store.prefs, store.models.as_ref(), cx))
+                    .child(super::models_extra::web_search(&store.prefs, store.models.as_ref(), cx))
+                    .child(h_flex().child(Button::new("model-prompts").small().ghost().label(tr(cx, "settings.promptsOpen")).on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(super::ShowSection(super::Section::Prompts));
+                    }))))
+            }
+            Section::Proxy => {
+                let store = self.store.clone();
+                let proxy = self.proxy.get_or_insert_with(|| cx.new(|cx| super::models_extra::ProxyCard::new(store, window, cx))).clone();
+                content.child(proxy)
+            }
+            _ => content.child(self.render_profiles(window, cx)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+    use super::*;
+
+    #[test]
+    fn available_presets_exclude_saved_providers_and_keep_their_order() {
+        let setup = |provider: &str, model: &str| json!({ "provider": provider, "model": model, "baseURL": "https://example.org" });
+        let mut status: ModelsStatus = serde_json::from_value(json!({
+            "presets": [
+                { "name": "First", "model": setup("one", "a") },
+                { "name": "Second", "model": setup("two", "b") },
+            ],
+        })).unwrap();
+        let names = |status: &ModelsStatus| available_presets(status).map(|preset| preset.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&status), ["First", "Second"]);
+        status.models.push(serde_json::from_value(setup("one", "custom")).unwrap());
+        assert_eq!(names(&status), ["Second"]);
+        status.models.push(serde_json::from_value(setup("two", "b")).unwrap());
+        assert!(names(&status).is_empty());
     }
 }

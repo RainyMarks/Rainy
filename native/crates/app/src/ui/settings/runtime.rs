@@ -77,6 +77,7 @@ struct ProfileEditor {
 }
 
 pub struct RuntimePage {
+    pub(super) ssh_only: bool,
     store: Entity<Store>,
     target_id: Option<String>,
     workspace: Option<String>,
@@ -99,7 +100,7 @@ pub struct RuntimePage {
 }
 
 impl RuntimePage {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, ssh_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let manual = cx.new(|cx| InputState::new(window, cx));
         let placeholder = tr(cx, "settings.sshHostPlaceholder");
         let ssh_destination = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -142,6 +143,7 @@ impl RuntimePage {
             cx.subscribe_in(&ssh_port, window, submit),
         ];
         let mut page = Self {
+            ssh_only,
             store,
             target_id,
             workspace: None,
@@ -723,9 +725,11 @@ impl RuntimePage {
 
 impl Render for RuntimePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ssh_only {
+            return v_flex().gap_4().child(self.render_ssh(cx));
+        }
         let target = self.render_target(cx);
-        let remote = self.render_ssh(cx);
-        let mut page = v_flex().gap_4().child(heading(cx, "settings.settingsRuntime", "settings.runtimeLead")).child(target).child(remote);
+        let mut page = v_flex().gap_4().child(heading(cx, "settings.settingsRuntime", "settings.runtimeLead")).child(target);
         if let Some(error) = &self.error {
             page = page.child(notice(cx, error.clone(), true));
         }

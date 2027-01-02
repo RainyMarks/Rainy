@@ -18,17 +18,6 @@ use gpui_kit::*;
 
 use crate::store::execution::{Execution, ExecutionScope};
 
-// Shortcuts the window binds that a shell needs as control characters.
-actions!(terminal, [SendCtrlS, SendCtrlW, SendCtrlO]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-s", SendCtrlS, Some("Terminal")),
-        KeyBinding::new("ctrl-w", SendCtrlW, Some("Terminal")),
-        KeyBinding::new("ctrl-o", SendCtrlO, Some("Terminal")),
-    ]);
-}
-
 /// Responses the terminal writes back, such as cursor position reports.
 #[derive(Clone, Default)]
 struct Replies(Arc<Mutex<Vec<String>>>);
@@ -765,9 +754,6 @@ impl Render for TerminalView {
             .line_height(cell.height)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key_down))
-            .on_action(cx.listener(|this, _: &SendCtrlS, _, cx| this.send("\x13", cx)))
-            .on_action(cx.listener(|this, _: &SendCtrlW, _, cx| this.send("\x17", cx)))
-            .on_action(cx.listener(|this, _: &SendCtrlO, _, cx| this.send("\x0f", cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -847,7 +833,14 @@ impl Render for TerminalView {
 mod tests {
     use ::core::prelude::v1::test;
 
-    use super::unicode_wide;
+    use super::{Keystroke, escape, unicode_wide};
+
+    #[test]
+    fn shell_control_keys_reach_the_terminal_without_workbench_bindings() {
+        for (key, expected) in [("ctrl-s", "\x13"), ("ctrl-w", "\x17"), ("ctrl-o", "\x0f"), ("ctrl-c", "\x03")] {
+            assert_eq!(escape(&Keystroke::parse(key).unwrap(), false).as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn classifies_wide_cjk_and_narrow_box_drawing_characters() {

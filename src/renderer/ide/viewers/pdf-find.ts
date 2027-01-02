@@ -1,4 +1,4 @@
-/** Find in a PDF (Ctrl+F): the matches of a query in the pages' text, as copying joins it, mapped back to the items of
+/** Find in a PDF: the matches of a query in the pages' text, as copying joins it, mapped back to the items of
  *  each page's text layer so they can be marked there. */
 import type { LaidOutText } from './pdf-text.ts'
 
@@ -16,7 +16,7 @@ export const PDF_TEXT_CACHE_MAX_PAGES = 120
 export const PDF_TEXT_CACHE_MAX_CHARS = 2_000_000
 
 /**
- * Bounded LRU cache of laid-out PDF page texts for Ctrl+F search.
+ * Bounded LRU cache of laid-out PDF page texts for search.
  * Enforces both a maximum page count and a maximum character budget so full-text search on huge PDFs cannot grow unboundedly.
  */
 export class PdfTextCache {

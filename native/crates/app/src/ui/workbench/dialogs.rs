@@ -90,7 +90,7 @@ pub(super) fn target_menu(mut menu: PopupMenu, store: Entity<Store>, current: Op
     }
     menu.separator().item(PopupMenuItem::new(tr(cx, "ssh.menuManageSsh")).on_click(|_, window, cx| {
         if let Some(workbench) = cx.try_global::<WorkbenchHandle>().and_then(|handle| handle.0.upgrade()) {
-            workbench.update(cx, |workbench, cx| workbench.open_settings(Section::Runtime, window, cx));
+            workbench.update(cx, |workbench, cx| workbench.open_settings(Section::Ssh, window, cx));
         }
     }))
 }

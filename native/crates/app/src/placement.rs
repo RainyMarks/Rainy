@@ -195,7 +195,9 @@ impl Tracker {
             return;
         }
         let (bounds, maximized) = match window.window_bounds() {
-            WindowBounds::Windowed(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, false),
+            // Fullscreen's restore bounds omit the pre-existing maximized flag. Keep the last normal placement.
+            WindowBounds::Fullscreen(_) => return,
+            WindowBounds::Windowed(bounds) => (bounds, false),
             WindowBounds::Maximized(bounds) => (bounds, true),
         };
         self.state = Some(WindowState { bounds: rect_of(bounds), maximized });

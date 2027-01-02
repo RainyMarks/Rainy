@@ -10,7 +10,7 @@ use rainy_carrier::shell::Change;
 use rainy_protocol::UiPreferences;
 use serde_json::json;
 
-use super::{group, heading, row, segmented, set_prefs};
+use super::{group, row, segmented, set_prefs};
 use crate::store::update::UpdatePhase;
 use crate::store::{Store, shell};
 use crate::ui::{tr, trf};
@@ -50,7 +50,6 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
     );
     v_flex()
         .gap_4()
-        .child(heading(cx, "settings.navGeneral", "settings.generalLead"))
         .child(group(cx, None, vec![row(cx, t(cx, "languageTitle"), None, locale_seg)]))
         .child(group(cx, Some("settings.groupChat"), vec![
             row(cx, t(cx, "busyEnterTitle"), Some(t(cx, "busyEnterDescription")), busy_enter_seg),
@@ -81,13 +80,10 @@ pub fn render(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> impl 
                 }),
             ),
         ]))
-        .child(markdown(&prefs, cx))
-        .child(system_integration(store, cx))
-        .child(about(store, cx))
 }
 
 /// The Markdown editor: where pasted images go (read by the editor page), and Typora's focus and typewriter modes.
-fn markdown(prefs: &UiPreferences, cx: &App) -> AnyElement {
+pub(super) fn markdown(prefs: &UiPreferences, cx: &App) -> AnyElement {
     let folders = [("assets", "settings.imageFolderAssets"), ("named", "settings.imageFolderNamed"), ("same", "settings.imageFolderSame")];
     let current = prefs.markdown_images.clone();
     let label = folders.iter().find(|(id, _)| *id == current).map_or("settings.imageFolderAssets", |(_, key)| *key);
@@ -125,7 +121,7 @@ fn markdown(prefs: &UiPreferences, cx: &App) -> AnyElement {
 
 /// Exporting diagnostics; the version, and checking for updates next to it (3.x had it in the Help menu): the
 /// download's progress, and the update waiting to be installed, which the button offers again.
-fn about(store: &Entity<Store>, cx: &App) -> AnyElement {
+pub(super) fn about(store: &Entity<Store>, cx: &App) -> AnyElement {
     let updates = &store.read(cx).updates;
     let status: Option<SharedString> = match &updates.phase {
         UpdatePhase::Downloading { version, percent } => Some(trf(cx, "native.updateDownloading", &[("version", version), ("percent", percent)])),
@@ -194,7 +190,7 @@ const LICENSE_URL: &str = "https://github.com/RainyMarks/Rainy/blob/main/LICENSE
 
 /// Explorer's "Open with Rainy", the file types Rainy is offered for, and the way to Windows' Default apps. Only an
 /// installed Rainy can change them.
-fn system_integration(store: &Entity<Store>, cx: &App) -> AnyElement {
+pub(super) fn system_integration(store: &Entity<Store>, cx: &App) -> AnyElement {
     let state = &store.read(cx).shell;
     let (available, busy, choice) = (state.available, state.busy, state.choice);
     let unavailable = (!available).then(|| tr(cx, "native.shellUnavailable"));

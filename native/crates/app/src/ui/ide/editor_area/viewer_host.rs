@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::store::Store;
 use crate::store::ide::split_key;
 use crate::ui::ide::viewers::{self, PageRequest};
-use crate::ui::ide::{MarkdownPreview, MarkdownSplit, editor_commands};
+use crate::ui::ide::{ToggleFullscreenFocus, editor_commands};
 use crate::ui::tr;
 use crate::web::{PaneEvent, WebPane};
 
@@ -212,7 +212,7 @@ impl EditorArea {
         };
         let url = viewers::viewer_url(&launch, kind, viewer_key, workspace_id, file.document.bytes as u64, &version, host_path.as_deref(), back);
         let editor = file.editor.clone().filter(|_| live);
-        let pane = viewers::create_pane(url, kind, window, cx);
+        let pane = viewers::create_pane(url, window, cx);
         let owner = key.to_owned();
         let subscriptions = vec![cx.subscribe_in(&pane, window, move |this, source, event: &PaneEvent, window, cx| {
             if let Some(viewer) = this.viewers.get(&owner) {
@@ -450,16 +450,12 @@ impl EditorArea {
                         self.ide.update(cx, |ide, cx| ide.reload(&key, window, cx));
                     }
                 }
-                Some(PageRequest::Chord(keys)) => {
-                    if let Some(action) = viewers::chord_action(&keys, self.viewers.get(key).map_or("", |viewer| viewer.kind)) {
-                        self.run_page_action(action, window, cx);
-                    }
-                }
                 None => {}
             },
             PaneEvent::Shortcut(shortcut) => {
-                if let Some(action) = viewers::shortcut_action(*shortcut, self.viewers.get(key).map_or("", |viewer| viewer.kind)) {
-                    self.run_page_action(action, window, cx);
+                // Keep the caret inside the WebView while resizing the window around it.
+                if viewers::fullscreen_key(*shortcut) {
+                    window.dispatch_action(Box::new(ToggleFullscreenFocus), cx);
                 }
             }
             PaneEvent::NewWindow(url) => self.open_viewer_link(key, url, window, cx),
@@ -473,18 +469,6 @@ impl EditorArea {
             return;
         }
         viewers::open_page_link(url, window, cx);
-    }
-
-    /// Run a workbench key pressed in a page.
-    fn run_page_action(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
-        crate::web::reclaim_focus(window);
-        if action.as_any().is::<MarkdownPreview>() {
-            self.toggle_markdown_view("preview", cx);
-        } else if action.as_any().is::<MarkdownSplit>() {
-            self.toggle_markdown_view("split", cx);
-        } else {
-            window.dispatch_action(action, cx);
-        }
     }
 
     /// The picture of an open image file, fetched on first use.

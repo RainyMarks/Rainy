@@ -138,6 +138,7 @@ impl SlidingBounds {
         Some((active.origin.x - container.origin.x, active.size.width))
     }
 
+    #[cfg(test)]
     pub fn vertical_target(&self, active_index: usize) -> Option<(Pixels, Pixels)> {
         let container = self.container?;
         let active = (*self.items.get(active_index)?)?;

@@ -184,7 +184,7 @@ fn picker(carry: bool, window: &mut Window, cx: &mut App) {
             list = list.child(row(0, IconName::Plus, tr(cx, "agent.standalone"), tr(cx, "agent.scratchHint"), cx,
                 move |window, cx| start(None, true, window, cx)));
         } else {
-            list = list.child(row(0, IconName::File, tr(cx, "ide.ideOpenFile"), format!("{target} · Ctrl+Shift+O").into(), cx,
+            list = list.child(row(0, IconName::File, tr(cx, "ide.ideOpenFile"), target.clone(), cx,
                 crate::launch::choose_files));
         }
         let wsl = matches!(store.read(cx).target, Some(rainy_carrier::ExecutionTarget::Wsl { .. }));

@@ -1,6 +1,6 @@
 /** Markdown edited in place on its rendered form, as in Typora, with Milkdown Crepe. The text goes to the same buffer as
  *  the source editor, so saving, unsaved markers, review and the agent see every change. Front matter gets its own box,
- *  pasted and dropped images are saved next to the document, and Typora's shortcuts, find and replace, outline, focus and
+ *  pasted and dropped images are saved next to the document, and find and replace, outline, focus and
  *  typewriter modes, Mermaid diagrams and Ctrl+click on links work as they do there. */
 import { useEffect, useRef, useState } from 'react'
 import type { Ctx } from '@milkdown/kit/ctx'
@@ -9,7 +9,7 @@ import type { Node as ProseNode } from '@milkdown/kit/prose/model'
 import { ideRawUrl } from '../../../shared/ide-preview.ts'
 import { resolveDocumentPath } from '../../chat/Markdown.tsx'
 import { usePrefs } from '../../prefs.ts'
-import { Button, toast } from '../../ui/index.ts'
+import { Button, isComposingKey, toast } from '../../ui/index.ts'
 import { outlinePosition, provideOutline } from '../outline-store.ts'
 import { frontMatterContent, frontMatterIsToml, splitFrontMatter, withFrontMatterContent } from './front-matter.ts'
 import { isDataImage } from './markdown-html.ts'
@@ -188,7 +188,7 @@ export function RichMarkdown({ onSource, ...props }: RichProps & { onSource: () 
  * @param props.base Project, mounted directory and the file's folder, for relative and absolute images.
  * @param props.version The observed file version, so a reloaded image is fetched again.
  * @param props.onChange The user edited the document; receives the new Markdown.
- * @param props.onSave Ctrl+S inside the editor.
+ * @param props.onSave Save the latest edits to the document.
  * @param props.onImage Saves a pasted or dropped image beside the document; returns the path to write in the Markdown.
  * @param props.onOpenLink Ctrl+click on a link that leaves this document.
  * @returns The editor.
@@ -260,9 +260,9 @@ function RichEditor({ path, text, base, version, onChange, onSave, onImage, onOp
     const diagrams = new Map<(value: string | HTMLElement) => void, string>()
     void (async () => {
       const [{ Crepe }, { commandsCtx, editorViewCtx }, { clearTextInCurrentBlockCommand, isMarkSelectedCommand }, { imageInlineComponent, inlineImageConfig }, { uploadConfig },
-        { codeBlockConfig }, { keymapRef }, rich, { codeTheme }] = await Promise.all([
+        { codeBlockConfig }, rich, { codeTheme }] = await Promise.all([
         import('@milkdown/crepe'), import('@milkdown/kit/core'), import('@milkdown/kit/preset/commonmark'), import('@milkdown/kit/component/image-inline'),
-        import('@milkdown/kit/plugin/upload'), import('@milkdown/kit/component/code-block'), import('@milkdown/crepe/feature/toolbar'), import('./rich-plugins.ts'), import('./code-theme.ts'),
+        import('@milkdown/kit/plugin/upload'), import('@milkdown/kit/component/code-block'), import('./rich-plugins.ts'), import('./code-theme.ts'),
       ])
       await Promise.all([
         import('@milkdown/crepe/theme/common/style.css'),
@@ -304,13 +304,10 @@ function RichEditor({ path, text, base, version, onChange, onSave, onImage, onOp
         featureConfigs: {
           [Crepe.Feature.Placeholder]: { text: t('richPlaceholder'), mode: 'block' },
           [Crepe.Feature.LinkTooltip]: { inputPlaceholder: t('richLinkPlaceholder') },
-          // The selection toolbar's tooltips; Crepe adds the shortcut.
           [Crepe.Feature.Toolbar]: { boldLabel: t('richBold'), italicLabel: t('richItalic'), strikethroughLabel: t('richStrike'),
             codeLabel: t('richInlineCode'), latexLabel: t('richInlineMath'), linkLabel: t('richLink'),
-            // Typora's ==highlight==, after strikethrough; its tooltip shows Ctrl+Shift+H from the keymap.
             buildToolbar: (builder) => {
               builder.getGroup('formatting').addItem('highlight', { icon: rich.HIGHLIGHT_ICON, label: t('richHighlight'),
-                keymap: keymapRef(rich.highlightKeymap.key, 'ToggleHighlight'),
                 active: ctx => ctx.get(commandsCtx).call(isMarkSelectedCommand.key, rich.highlightSchema.type(ctx)),
                 onRun: (ctx) => { ctx.get(commandsCtx).call(rich.toggleHighlightCommand.key) } })
             } },
@@ -379,7 +376,7 @@ function RichEditor({ path, text, base, version, onChange, onSave, onImage, onOp
           }
           return nodes
         } }))
-      }).use(imageInlineComponent).use(rich.typoraKeymap).use(rich.tableKeys).use(rich.searchPlugin).use(rich.currentBlockPlugin).use(rich.typewriterPlugin)
+      }).use(imageInlineComponent).use(rich.tableKeys).use(rich.searchPlugin).use(rich.currentBlockPlugin).use(rich.typewriterPlugin)
         // `[TOC]` lists the headings; an entry scrolls to its heading as the outline does.
         .use(rich.tocPlugin({ label: t('toc'), empty: t('tocEmpty'), reveal: (index) => { latestReveal.current(index) } }))
         .use(rich.linkClickPlugin((href) => {
@@ -539,6 +536,16 @@ function RichEditor({ path, text, base, version, onChange, onSave, onImage, onOp
   return <div className={css.viewer} data-viewer="markdown-rich">
     {failure !== '' ? <div className={`${css.message} ${css.error}`}>{t('richFailed', { error: failure })}</div> : <>
       {!ready && <div className={css.message}>{t('loading')}</div>}
+      {ready && <div className={css.toolbar}>
+        <span className={css.grow} />
+        <button type="button" className={css.toolButton} aria-pressed={find !== undefined}
+          onMouseDown={event => { event.preventDefault() }}
+          onClick={() => { setFind({ replace: false, seed: selectedText(), at: Date.now() }) }}>{t('findPlaceholder')}</button>
+        <button type="button" className={css.toolButton} onMouseDown={event => { event.preventDefault() }}
+          onClick={() => { setFind({ replace: true, seed: selectedText(), at: Date.now() }) }}>{t('replaceOne')}</button>
+        <button type="button" className={css.toolButton}
+          onClick={() => { editor.current?.flush(); latest.current.onSave() }}>{t('richSave')}</button>
+      </div>}
       {find !== undefined && ready && plugins.current !== undefined && <RichFindBar view={() => editor.current?.view} stage={() => stage.current}
         plugins={plugins.current} request={find} revision={revision}
         onClose={() => { setFind(undefined); editor.current?.view.focus() }} />}
@@ -552,17 +559,7 @@ function RichEditor({ path, text, base, version, onChange, onSave, onImage, onOp
           if (content !== null && content !== undefined) { event.preventDefault(); content.focus() }
         }}
         onKeyDown={(event) => {
-          const command = (event.ctrlKey || event.metaKey) && !event.altKey ? event.key.toLowerCase() : ''
-          if (command === 's' && !event.shiftKey) {
-            event.preventDefault()
-            editor.current?.flush()
-            latest.current.onSave()
-          } else if ((command === 'f' || command === 'h') && !event.shiftKey) {
-            event.preventDefault()
-            setFind({ replace: command === 'h', seed: selectedText(), at: Date.now() })
-          } else if (event.key === 'Escape' && find !== undefined) {
-            setFind(undefined)
-          }
+          if (event.key === 'Escape' && !isComposingKey(event.nativeEvent) && find !== undefined) setFind(undefined)
         }}>
         <div className="rainy-rich" hidden={!ready}>
           {frontMatter !== '' && <div className="rainy-front-matter" data-front-matter>

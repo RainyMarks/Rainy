@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-/** Component and LRU cache tests for PdfViewer: bounded find text cache eviction and Ctrl+F streaming search. */
+/** Component and LRU cache tests for PdfViewer: bounded find text cache eviction and toolbar search. */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -65,7 +65,7 @@ describe('PdfTextCache bounded LRU', () => {
 })
 
 describe('PdfViewer component', () => {
-  it('opens a mocked PDF document, runs Ctrl+F search across pages, and cleans up off-screen scanned pages', async () => {
+  it('opens a mocked PDF document, searches from the toolbar across pages, and cleans up off-screen scanned pages', async () => {
     const cleanups: number[] = []
     const pageTexts = ['第一章 概论 Rainy', '第二章 架构', '第三章 rainy 性能']
     const fakeDocument = {
@@ -97,8 +97,13 @@ describe('PdfViewer component', () => {
     await flush(40)
     expect(container.querySelectorAll('[data-page]')).toHaveLength(3)
 
-    // Open Ctrl+F find bar and type query.
+    // The former shortcuts must not run viewer actions.
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true })) })
+    expect(container.querySelector('[data-pdf-find]')).toBeNull()
+    const zoomIn = new KeyboardEvent('keydown', { key: '+', ctrlKey: true, cancelable: true })
+    act(() => { window.dispatchEvent(zoomIn) })
+    expect(zoomIn.defaultPrevented).toBe(false)
+    act(() => { container.querySelector<HTMLButtonElement>('[data-pdf-search]')!.click() })
     const input = container.querySelector<HTMLInputElement>('[data-pdf-find] input')
     expect(input).not.toBeNull()
     act(() => {
@@ -107,6 +112,8 @@ describe('PdfViewer component', () => {
       input!.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await flush(220)
+    expect(container.querySelector('.rainy-find-count')?.textContent).toBe('1 / 2')
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3' })) })
     expect(container.querySelector('.rainy-find-count')?.textContent).toBe('1 / 2')
     // Off-screen pages scanned during search should have called cleanup() to release pdf.js resources.
     expect(cleanups.sort()).toEqual([1, 2, 3])

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use self::import_panel::{Import, import_environment};
 use self::server_form::Form;
-use super::heading;
+use crate::ui::tr;
 use super::models_extra::notice;
 use super::widgets::AsyncPageGuard;
 use crate::store::ide::{Ide, IdeEvent};
@@ -119,6 +119,7 @@ fn next_disabled_tools(server: &McpServer, live: &[McpTool], names: &[String], o
 }
 
 pub struct ExtensionsPage {
+    pub(super) skills_only: bool,
     store: Entity<Store>,
     cwd: Option<String>,
     status: Option<Status>,
@@ -136,7 +137,7 @@ pub struct ExtensionsPage {
 }
 
 impl ExtensionsPage {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<Store>, skills_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let import_env = import_environment(cx);
         let subscriptions = vec![
             cx.subscribe_in(&Ide::global(cx), window, |this, _, event: &IdeEvent, window, cx| {
@@ -177,6 +178,7 @@ impl ExtensionsPage {
             }),
         ];
         let mut page = Self {
+            skills_only,
             store,
             cwd: None,
             status: None,
@@ -326,14 +328,12 @@ impl ExtensionsPage {
 
 impl Render for ExtensionsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let skills = self.render_skills(cx);
-        let servers = self.render_servers(cx);
+        let body = if self.skills_only { self.render_skills(cx) } else { self.render_servers(cx) };
         v_flex()
             .gap_4()
-            .child(heading(cx, "settings.extensionsTitle", "settings.extensionsNote"))
+            .child(div().text_sm().child(tr(cx, "settings.extensionsNote")))
             .when_some(self.error.clone(), |this, error| this.child(notice(cx, error, true)))
-            .child(skills)
-            .child(servers)
+            .child(body)
     }
 }
 

@@ -222,36 +222,6 @@ if (window.ipc !== undefined) {
   }
 }
 
-/** How long after Ctrl+K the V of Ctrl+K V may follow, as GPUI waits for the rest of a key sequence. */
-const CHORD_MS = 1500
-
-/**
- * VS Code's Ctrl+K V in the preview: the workbench shows the source beside it, or the preview alone again. The window
- * sees Ctrl+K but never the V, which only this page receives, so the page reports the sequence. The rich view keeps
- * Ctrl+K for links, as Typora does.
- */
-function usePreviewChord(enabled: boolean): void {
-  useEffect(() => {
-    if (!enabled) return
-    let armed = 0
-    const keydown = (event: KeyboardEvent): void => {
-      if (event.isComposing || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
-      const key = event.key.toLowerCase()
-      const plain = !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey
-      if (armed !== 0 && Date.now() - armed < CHORD_MS && plain && key === 'v') {
-        armed = 0
-        event.preventDefault()
-        post({ type: 'chord', keys: 'ctrl-k v' })
-        return
-      }
-      armed = event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && key === 'k' ? Date.now() : 0
-      if (armed !== 0) event.preventDefault()
-    }
-    window.addEventListener('keydown', keydown)
-    return () => { window.removeEventListener('keydown', keydown) }
-  }, [enabled])
-}
-
 /** The Markdown views: the text arrives from the workbench, and rich edits go back to it. */
 function MarkdownView({ rich, workspaceId, rootId, path, hostPath }: {
   rich: boolean
@@ -266,7 +236,6 @@ function MarkdownView({ rich, workspaceId, rootId, path, hostPath }: {
   // The project folder on this computer: the document's own path without its project-relative part.
   const suffix = `\\${path.replaceAll('/', '\\')}`
   const hostRoot = hostPath?.toLowerCase().endsWith(suffix.toLowerCase()) === true ? hostPath.slice(0, -suffix.length) : undefined
-  usePreviewChord(!rich)
   useEffect(() => {
     shownDocument = { workspaceId, rootId, path, hostRoot }
     return () => { shownDocument = undefined }

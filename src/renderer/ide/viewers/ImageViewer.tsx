@@ -1,10 +1,10 @@
 /** Image viewer: fit or zoom, pan, pixel readout and "add to chat". */
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { fileSizeText, toast } from '../../ui/index.ts'
 import { useViewerT } from './messages.ts'
 import { ToolActions } from './ToolActions.tsx'
 import { encodeBase64, errorMessage } from './viewer-utils.ts'
-import { useZoomKeys } from './zoom-keys.ts'
+import { useWheelZoom } from './zoom-keys.ts'
 import css from './Viewers.module.css'
 
 const ZOOM_STEPS = [0.05, 0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32] as const
@@ -118,14 +118,7 @@ export function ImageViewer({ url, name, bytes, onAttach }: { url: string; name:
     if (next !== undefined) zoomTo(next, clientX, clientY)
   }
 
-  useZoomKeys(stageElement, { zoomIn: (x, y) => { step(1, x, y) }, zoomOut: (x, y) => { step(-1, x, y) }, reset: () => { setZoom('fit') } }, !failed)
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (event.ctrlKey || event.metaKey || event.altKey) return
-    const actions: Record<string, () => void> = { '+': () => { step(1) }, '=': () => { step(1) }, '-': () => { step(-1) },
-      '0': () => { setZoom('fit') }, '1': () => { zoomTo(1) } }
-    const action = actions[event.key]
-    if (action !== undefined) { event.preventDefault(); action() }
-  }
+  useWheelZoom(stageElement, step, !failed)
   const pannable = (): boolean => {
     const element = stage.current
     return element !== null && (element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight)
@@ -200,7 +193,7 @@ export function ImageViewer({ url, name, bytes, onAttach }: { url: string; name:
           { id: 'image-attach', label: t('imageAttach'), title: t('imageAttachTitle'), disabled: failed || natural === undefined, onSelect: () => { void attach() } },
         ]} />}
       </div>
-      <div ref={(element) => { stage.current = element; setStageElement(element) }} className={`${css.stage} ${css.checker}`} tabIndex={0} onKeyDown={onKeyDown}
+      <div ref={(element) => { stage.current = element; setStageElement(element) }} className={`${css.stage} ${css.checker}`} tabIndex={0}
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
         onPointerLeave={() => { if (pan.current === undefined) setPixel(undefined) }}>
         {failed ? <div className={css.message}>{t('imageBroken')}</div> : (

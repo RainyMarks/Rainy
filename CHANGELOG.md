@@ -4,6 +4,13 @@ Highlights of each release. Installers, resource pieces and full notes are on [G
 
 English | [中文](CHANGELOG.zh.md)
 
+## 5.3.2 · 2027-01-02
+
+- **Find a setting by task.** Browse five groups in the sidebar, switch tabs or search by name. Open **About & updates** at the bottom for version information, diagnostics and updates.
+- **Keep edits in place.** Clicking outside Settings leaves it open. Drafts stay in the current settings window as you move between pages or prompt groups. Save your changes before closing with ×.
+- **Full-screen focus.** Press F11 in Agent or IDE mode to hide the title bar and sidebar. Press it again to restore the previous window and panels.
+- **Open commands from the menu.** The menu at the top left replaces the old application shortcuts. Standard text editing, input controls and terminal keystrokes remain available.
+
 ## 5.3.1 · 2027-01-02
 
 - **Read large files in pages.** The built-in agent uses the active tool budget for each page and keeps line numbers and the next offset. Explicit line ranges retain the existing line and size limits.

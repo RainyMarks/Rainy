@@ -52,7 +52,7 @@ pub struct EditorArea {
     scrolled_to: Option<String>,
     /// Frames left to bring the active tab into view; the strip has no size until it was laid out once.
     scroll_retries: u8,
-    /// Ctrl+K on a file's editor.
+    /// Pending AI edit on an open file.
     ai_edit: Option<Entity<AiEdit>>,
     /// The heading at the top of each rich editor, by file key.
     outline: HashMap<String, i64>,
@@ -181,15 +181,14 @@ impl EditorArea {
         }
     }
 
-    /// Ctrl+/ as in Typora: switch a Markdown tab between the rich view and its source.
+    /// Switch a Markdown tab between the rich view and its source.
     pub fn toggle_markdown_source(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.markdown_active(cx) else { return };
         let source = self.ide.read(cx).views.get(&key).map(String::as_str) == Some("source");
         self.ide.update(cx, |ide, cx| ide.set_view(&key, if source { None } else { Some("source") }, cx));
     }
 
-    /// Ctrl+Shift+V and Ctrl+K V as in VS Code: show the Markdown tab's preview, or its preview beside the source, and
-    /// its default view again when it already shows that.
+    /// Toggle the Markdown preview or split view, falling back to the default when selected again.
     pub(super) fn toggle_markdown_view(&mut self, view: &'static str, cx: &mut Context<Self>) {
         let Some(key) = self.markdown_active(cx) else { return };
         let shown = self.ide.read(cx).views.get(&key).map(String::as_str) == Some(view);
@@ -341,7 +340,6 @@ impl EditorArea {
             };
             return v_flex()
                 .size_full()
-                .key_context(crate::ui::ide::MARKDOWN_TAB)
                 .child(toolbar)
                 .children(conflict)
                 .child(div().flex_1().min_h_0().child(body))
@@ -512,7 +510,7 @@ impl EditorArea {
             .child(
                 h_flex().flex_wrap().justify_center().gap_2()
                     .child(Button::new("welcome-file").primary().icon(IconName::File).label(tr(cx, "ide.ideOpenFile"))
-                        .tooltip_with_action(tr(cx, "ide.ideOpenFile"), &crate::ui::ide::OpenFile, None)
+                        .tooltip(tr(cx, "ide.ideOpenFile"))
                         .on_click(|_, window, cx| crate::launch::choose_files(window, cx)))
                     .child(Button::new("welcome-open").outline().icon(IconName::FolderOpen).label(tr(cx, "ide.ideOpenFolder"))
                         .on_click(|_, window, cx| choose_folder(window, cx))),
@@ -582,7 +580,7 @@ impl EditorArea {
         }
     }
 
-    /// Open Ctrl+K on the active file's editor.
+    /// Open the AI edit form on the active editor.
     fn open_ai_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ide = self.ide.read(cx);
         let Some(key) = ide.active.clone() else { return };

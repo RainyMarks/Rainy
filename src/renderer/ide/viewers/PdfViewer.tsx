@@ -1,6 +1,6 @@
 /** PDF viewer on the bundled pdf.js 2.16 build (`resources/pdfjs`): pages render on demand with selectable text and links,
  *  a new zoom keeps the reader's place, a password-protected file asks for its password, the text can be extracted, and
- *  Ctrl+F finds text in every page. */
+ *  The search button finds text on every page. */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Button, fileSizeText, IconAction, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular, isComposingKey, toast,
   writeClipboard } from '../../ui/index.ts'
@@ -11,7 +11,7 @@ import { anchoredScroll, canvasPixelRatio, captureAnchor, pageIndexAt, type Anch
 import { endOfContent, linkService, loadPdfJs, PDFJS_ROOT, type PdfContext, type PdfDocument, type PdfJs, type PdfLoadingTask, type PdfTask } from './pdf-runtime.ts'
 import { fixRadicals, joinTextItems, layOutText, selectedText } from './pdf-text.ts'
 import { ToolActions, useNarrow, type ToolAction } from './ToolActions.tsx'
-import { useZoomKeys } from './zoom-keys.ts'
+import { useWheelZoom } from './zoom-keys.ts'
 import css from './Viewers.module.css'
 
 interface Size { readonly width: number; readonly height: number }
@@ -264,7 +264,7 @@ function PdfPassword({ incorrect, onSubmit }: { incorrect: boolean; onSubmit: (p
         <input ref={input} type="password" className={css.pdfPasswordInput} autoFocus autoComplete="off" spellCheck={false}
           aria-label={t('pdfPasswordLabel')} placeholder={t('pdfPasswordLabel')} aria-describedby={hint} aria-invalid={incorrect || undefined}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter' || isComposingKey(event.nativeEvent)) return
+            if (event.key !== 'Enter' || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isComposingKey(event.nativeEvent)) return
             event.preventDefault()
             submit()
           }} />
@@ -278,9 +278,9 @@ function PdfPassword({ incorrect, onSubmit }: { incorrect: boolean; onSubmit: (p
  *  number that changes when it should be scrolled into view. */
 interface Found { readonly matches: readonly PdfMatch[]; readonly current: number; readonly reveal: number; readonly capped: boolean }
 
-/** The find bar (Ctrl+F): the query, how many matches, the previous and next match, and whether case counts. */
+/** The find bar: the query, how many matches, the previous and next match, and whether case counts. */
 function PdfFindBar({ request, query, caseSensitive, found, searching, onQuery, onCase, onStep, onClose }: {
-  /** Changes with every Ctrl+F, which selects the query again. */
+  /** A new search request selects the query again. */
   request: number
   query: string
   caseSensitive: boolean
@@ -298,7 +298,7 @@ function PdfFindBar({ request, query, caseSensitive, found, searching, onQuery, 
   const totalLabel = found?.capped === true ? `${total}+` : total
   const count = query.trim() === '' ? '' : searching ? t('pdfFindSearching') : total === 0 ? t('findNone') : t('findCount', { current: (found?.current ?? 0) + 1, total: totalLabel })
   return <div className="rainy-find" role="search" data-pdf-find onKeyDown={(event) => {
-    if (event.key !== 'Escape') return
+    if (event.key !== 'Escape' || isComposingKey(event.nativeEvent)) return
     event.preventDefault()
     event.stopPropagation()
     onClose()
@@ -307,9 +307,9 @@ function PdfFindBar({ request, query, caseSensitive, found, searching, onQuery, 
       <input ref={input} className="rainy-find-input" value={query} placeholder={t('findPlaceholder')} aria-label={t('findPlaceholder')} spellCheck={false}
         onChange={(event) => { onQuery(event.target.value) }}
         onKeyDown={(event) => {
-          if (event.key !== 'Enter' || isComposingKey(event.nativeEvent)) return
+          if (event.key !== 'Enter' || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || isComposingKey(event.nativeEvent)) return
           event.preventDefault()
-          onStep(event.shiftKey ? -1 : 1)
+          onStep(1)
         }} />
       <span className="rainy-find-count" aria-live="polite">{count}</span>
       <button type="button" className="rainy-find-toggle" aria-pressed={caseSensitive} title={t('findCase')} aria-label={t('findCase')} onClick={onCase}>Aa</button>
@@ -320,11 +320,7 @@ function PdfFindBar({ request, query, caseSensitive, found, searching, onQuery, 
   </div>
 }
 
-/**
- * Ctrl+wheel zooms around the pointer; Ctrl+= and Ctrl+- step the zoom like the buttons, and Ctrl+0 goes back to
- * automatic zoom, the zoom a PDF opens at. Ctrl+F finds text: Enter and F3 go to the next match, Shift with them to the
- * previous one, Esc closes the bar.
- */
+/** Zoom and search controls are available on the PDF toolbar. */
 export function PdfViewer({ url, data, bytes, modes, actions, tools, note }: {
   url?: string | undefined
   data?: Uint8Array | undefined
@@ -475,11 +471,7 @@ export function PdfViewer({ url, data, bytes, modes, actions, tools, note }: {
       : { x: 0.5, y: 0.5 }
     zoomTo(next, anchor)
   }
-  useZoomKeys(stage.current, {
-    zoomIn: (x, y) => { if (x === undefined || y === undefined) step(1); else wheel(1, x, y) },
-    zoomOut: (x, y) => { if (x === undefined || y === undefined) step(-1); else wheel(-1, x, y) },
-    reset: () => { zoomTo('auto') },
-  }, opened !== undefined)
+  useWheelZoom(stage.current, wheel, opened !== undefined)
 
   /** Scrolls to page `index`, to a point of it in PDF user space when `top` is given. */
   const goTo = useRef<(index: number, left?: number, top?: number) => void>(() => undefined)
@@ -569,25 +561,11 @@ export function PdfViewer({ url, data, bytes, modes, actions, tools, note }: {
     setFound(previous => previous === undefined || previous.matches.length === 0 ? previous
       : { ...previous, current: (previous.current + delta + previous.matches.length) % previous.matches.length, reveal: previous.reveal + 1 })
   }
-  const latestFind = useRef({ finding, stepFind })
-  latestFind.current = { finding, stepFind }
-  useEffect(() => {
-    if (opened === undefined) return
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || isComposingKey(event)) return
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
-        event.preventDefault()
-        const selected = window.getSelection()?.toString().trim() ?? ''
-        if (selected !== '' && !selected.includes('\n') && selected.length <= 200) setQuery(selected)
-        setFindRequest(previous => (previous ?? 0) + 1)
-      } else if (event.key === 'F3' && !event.ctrlKey && !event.altKey && latestFind.current.finding) {
-        event.preventDefault()
-        latestFind.current.stepFind(event.shiftKey ? -1 : 1)
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => { window.removeEventListener('keydown', onKey) }
-  }, [opened])
+  const openFind = (): void => {
+    const selected = window.getSelection()?.toString().trim() ?? ''
+    if (selected !== '' && !selected.includes('\n') && selected.length <= 200) setQuery(selected)
+    setFindRequest(previous => (previous ?? 0) + 1)
+  }
   // A match on a page that has no text layer yet: showing the page renders it, and the page scrolls to the match.
   useEffect(() => {
     const match = found?.matches[found.current]
@@ -652,6 +630,8 @@ export function PdfViewer({ url, data, bytes, modes, actions, tools, note }: {
           <span title={pageText}>{narrow ? t('pdfPageShort', { page, pages: count }) : pageText}</span>
         </>}
         <span className={css.grow} />
+        <button type="button" className={css.toolButton} data-pdf-search aria-pressed={finding}
+          disabled={opened === undefined} onMouseDown={event => { event.preventDefault() }} onClick={openFind}>{t('findPlaceholder')}</button>
         <ToolActions actions={[
           narrow && { id: 'pdf-zoom-auto', label: t('zoomAuto'), disabled: zoom === 'auto', onSelect: () => { zoomTo('auto') } },
           { id: 'pdf-text', label: t('pdfText'), title: t('pdfTextTitle'), disabled: opened === undefined || extracting || count === 0, onSelect: () => { void extract() } },

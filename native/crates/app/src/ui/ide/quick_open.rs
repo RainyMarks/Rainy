@@ -1,4 +1,4 @@
-//! Open a project file by name (`QuickOpenDialog.tsx`, Ctrl+P).
+//! Open a project file by name (`QuickOpenDialog.tsx`).
 
 use std::time::Duration;
 

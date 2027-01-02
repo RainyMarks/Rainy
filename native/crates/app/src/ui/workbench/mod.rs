@@ -42,7 +42,7 @@ use crate::ui::ide::{
     AttachFolder, CheckUpdates, CloseFile, CommandPalette, CompareWithSaved, DebugFile, ExportHtml, ExportPdf, FindInChat, FindInFiles, FindReferences, FocusEditor,
     FormatDocument, GitRefresh, GoToLine, MarkdownFocus, MarkdownSource, MarkdownTypewriter, NewChat, OpenFolder, OpenRuntimeSettings, OpenSettings,
     QuickOpen, RenameSymbol, ReplaceInFiles, RunFile, RunProfiles, SaveAll, SaveFile, SearchHistory, SendSelection, ShowChat, ShowExplorer, ZoomIn, ZoomOut, ZoomReset,
-    ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleChatOutline, ToggleFiles, ToggleTerminal,
+    ShowOutline, ShowProblems, ShowSourceControl, StepInto, StepOut, StepOver, StopRun, ToggleAgent, ToggleBreakpoint, ToggleChatOutline, ToggleFiles, ToggleFullscreenFocus, ToggleTerminal,
     editor_commands, quick_open, run_dialog,
 };
 use crate::ui::metrics::MetricsView;
@@ -151,6 +151,23 @@ impl IdeFingerprint {
     }
 }
 
+/// Only the presentation changes during F11. Widths, pinned sidebar preferences and the current
+/// project stay untouched. A pane holding the keyboard must remain available to its user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FocusPanels {
+    left: bool,
+    chat: bool,
+    bottom: bool,
+    peek: bool,
+}
+
+impl FocusPanels {
+    fn focused(self, contexts: &[KeyContext]) -> Self {
+        let active = |name: &str| contexts.iter().any(|context| context.contains(name));
+        Self { left: false, chat: self.chat && active("ChatPane"), bottom: self.bottom && active("Terminal"), peek: false }
+    }
+}
+
 pub struct Workbench {
     store: Entity<Store>,
     ide: Entity<Ide>,
@@ -172,10 +189,10 @@ pub struct Workbench {
     _marks: Entity<DebugMarks>,
     bottom_visible: bool,
     settings: Option<Entity<SettingsView>>,
-    settings_section: Option<Section>,
     side: Side,
     left_visible: bool,
     agent_visible: bool,
+    before_fullscreen: Option<FocusPanels>,
     sizes: Sizes,
     panes: Option<PaneGroup>,
     bottom_panes: Option<PaneGroup>,
@@ -233,6 +250,13 @@ impl Workbench {
         let last_debug_running = Execution::global(cx).read(cx).debug().is_some_and(|d| d.running());
 
         let subscriptions = vec![
+            // If F11 hides e.g. a focused sidebar search, keep shortcuts routed through the workbench.
+            // A surviving input (settings, editor, terminal or composer) keeps its own focus.
+            cx.on_focus_lost(window, |_, window, cx| {
+                if let Some(target) = window.focus_lost_restore_target(cx) {
+                    target.focus(window, cx);
+                }
+            }),
             cx.observe(&Execution::global(cx), |this, exec, cx| {
                 let debug_running = exec.read(cx).debug().is_some_and(|d| d.running());
                 if debug_running != this.last_debug_running {
@@ -460,10 +484,10 @@ impl Workbench {
             _marks: marks,
             bottom_visible: false,
             settings: None,
-            settings_section: None,
             side: Side::Files,
             left_visible: true,
             agent_visible: true,
+            before_fullscreen: None,
             sizes: DEFAULT_SIZES,
             panes: None,
             bottom_panes: None,
@@ -526,7 +550,7 @@ impl Workbench {
             let git_shown = ide_mode && self.left_visible && self.side == Side::Git;
             self.git.update(cx, |git, cx| {
                 git.set_visible(git_shown, window, cx);
-                git.set_polling(ide_mode, window, cx);
+                git.set_polling(ide_mode && (self.before_fullscreen.is_none() || git_shown), window, cx);
             });
         }
         let outline_shown = ide_mode && self.left_visible && self.side == Side::Outline;
@@ -537,7 +561,25 @@ impl Workbench {
         self.terminals.update(cx, |terminals, cx| terminals.set_panel_visible(terminals_shown, cx));
 
         // Metrics live in IDE mode's status bar; pause 5s polling when Agent mode hides the status bar.
-        self.metrics.update(cx, |metrics, cx| metrics.set_visible(ide_mode, cx));
+        self.metrics.update(cx, |metrics, cx| metrics.set_visible(ide_mode && self.before_fullscreen.is_none(), cx));
+    }
+
+    fn toggle_fullscreen_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panels = match self.before_fullscreen.take() {
+            Some(previous) => previous,
+            None => {
+                let panels = FocusPanels { left: self.left_visible, chat: self.agent_visible, bottom: self.bottom_visible, peek: self.sidebar_peek };
+                self.before_fullscreen = Some(panels);
+                panels.focused(&window.context_stack())
+            }
+        };
+        self.left_visible = panels.left;
+        self.agent_visible = panels.chat;
+        self.bottom_visible = panels.bottom;
+        self.sidebar_peek = panels.peek;
+        self.sync_panel_visibility(Some(window), cx);
+        window.toggle_fullscreen();
+        cx.notify();
     }
 
     /// Reveal the chat pane and inject a quoted snippet into the composer so the user can add context and send.
@@ -698,10 +740,11 @@ impl Workbench {
                 (width * 0.60).min(960.)
             } else { self.layout.panel_width }
         });
-        agent::fit(width, self.layout.sidebar.then_some(self.layout.sidebar_width), preferred)
+        let sidebar = self.layout.sidebar && self.before_fullscreen.is_none();
+        agent::fit(width, sidebar.then_some(self.layout.sidebar_width), preferred)
     }
 
-    /// Show or hide the sidebar of Agent mode, or the file pane of IDE mode (Ctrl+B).
+    /// Show or hide the sidebar of Agent mode, or the file pane of IDE mode.
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.agent() {
             self.left_visible = !self.left_visible;
@@ -709,7 +752,10 @@ impl Workbench {
             cx.notify();
             return;
         }
-        if self.sidebar_peek {
+        if self.before_fullscreen.is_some() {
+            // Temporarily reveal the sidebar without changing the saved preference.
+            self.sidebar_peek = !self.sidebar_peek;
+        } else if self.sidebar_peek {
             self.sidebar_peek = false;
         } else if self.agent_fit(window, cx).sidebar.is_some() {
             self.layout.sidebar = false;
@@ -724,7 +770,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Bring up the chat sidebar with the cursor in its search field (Ctrl+Alt+K).
+    /// Bring up the chat sidebar with the cursor in its search field.
     fn search_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent() {
             if self.agent_fit(window, cx).sidebar.is_none() {
@@ -778,24 +824,21 @@ impl Workbench {
     }
 
     /// Open the settings overlay at `section`.
-    /// Clears window text selection on both open and close, and reuses an already-open settings view for the same
-    /// section so repeated `Ctrl+,` / gear clicks never discard unsaved form edits.
+    /// Page entities and in-progress edits belong to this overlay until it is explicitly closed.
     pub fn open_settings(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         TextSelection::clear(window, cx);
-        if self.settings.is_some() && self.settings_section == Some(section) {
-            cx.notify();
+        if let Some(view) = &self.settings {
+            view.update(cx, |settings, cx| settings.set_section(section, window, cx));
             return;
         }
         let view = cx.new(|cx| SettingsView::new(self.store.clone(), section, window, cx));
         cx.subscribe_in(&view, window, |this, _, _: &CloseSettings, window, cx| {
             TextSelection::clear(window, cx);
             this.settings = None;
-            this.settings_section = None;
             cx.notify();
         })
         .detach();
         self.settings = Some(view);
-        self.settings_section = Some(section);
         cx.notify();
     }
 }
@@ -806,15 +849,16 @@ impl Render for Workbench {
         let _ = self.ide.read(cx);
         let agent_mode = self.agent();
         let phase = self.render_phase(cx);
+        let chrome = self.before_fullscreen.is_none();
         let (body, title_bar, status_bar, toast_width) = if agent_mode {
             let fit = self.agent_fit(window, cx);
             let body = phase.unwrap_or_else(|| self.render_agent_body(fit, window, cx));
-            (body, self.render_agent_title_bar(fit, cx).into_any_element(), None, 382.)
+            (body, chrome.then(|| self.render_agent_title_bar(fit, cx).into_any_element()), None, 382.)
         } else {
             let sizes = self.pane_sizes(window, cx);
             let toast_width = if phase.is_none() && self.agent_visible { (sizes.agent - 32.).clamp(260., 382.) } else { 382. };
             let body = phase.unwrap_or_else(|| self.render_body(sizes, window, cx));
-            (body, self.render_title_bar(window, cx).into_any_element(), Some(self.render_status_bar(window, cx)), toast_width)
+            (body, chrome.then(|| self.render_title_bar(window, cx).into_any_element()), chrome.then(|| self.render_status_bar(window, cx)), toast_width)
         };
         if cx.theme().notification.width != px(toast_width) {
             cx.defer(move |cx| {
@@ -840,6 +884,7 @@ impl Render for Workbench {
             .size_full()
             .key_context("Workbench")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ToggleFullscreenFocus, window, cx| this.toggle_fullscreen_focus(window, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(this.layout.zoom + 10, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(this.layout.zoom - 10, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(100, window, cx)))
@@ -1011,11 +1056,30 @@ impl Render for Workbench {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(theme.font_size)
-            .child(title_bar)
+            .children(title_bar)
             .children(ssh_banner)
             .child(div().flex_1().min_h_0().flex().overflow_hidden().child(body))
             .children(status_bar)
             .children(settings.clone())
             .child(canvas(|_, _, _| {}, move |_, _, window, cx| crate::web::end_frame(settings.is_some(), window, cx)).absolute().size_0())
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use ::core::prelude::v1::test;
+    use super::*;
+
+    #[test]
+    fn focus_preserves_keyboard_panes_without_opening_hidden_panels() {
+        let all = FocusPanels { left: true, chat: true, bottom: true, peek: true };
+        let none = FocusPanels { left: false, chat: false, bottom: false, peek: false };
+        let chat = [KeyContext::parse("ChatPane").unwrap(), KeyContext::parse("Input mode=textarea").unwrap()];
+        let terminal = [KeyContext::parse("Terminal").unwrap()];
+        assert_eq!(all.focused(&[]), none);
+        assert_eq!(all.focused(&chat), FocusPanels { chat: true, ..none });
+        assert_eq!(all.focused(&terminal), FocusPanels { bottom: true, ..none });
+        assert_eq!(none.focused(&chat), none);
+        assert_eq!(none.focused(&terminal), none);
     }
 }

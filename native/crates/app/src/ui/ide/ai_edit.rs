@@ -1,4 +1,4 @@
-//! Ctrl+K in the editor (`src/editor/ai.ts`): rewrite the selection, or insert at the cursor, for an instruction. The new
+//! AI edits in the editor (`src/editor/ai.ts`): rewrite the selection, or insert at the cursor, for an instruction. The new
 //! text goes into the editor at once, tinted, until the user accepts it or puts the original back.
 
 use std::ops::Range;
@@ -68,12 +68,8 @@ impl AiEdit {
         let range = editor.read(cx).selected_range();
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, .. } = event {
-                    if *secondary {
-                        this.accept(window, cx);
-                    } else {
-                        this.generate(window, cx);
-                    }
+                if let InputEvent::PressEnter { secondary: false, .. } = event {
+                    this.generate(window, cx);
                 }
             }),
             cx.subscribe(&editor, |this, _, event: &InputEvent, _| {

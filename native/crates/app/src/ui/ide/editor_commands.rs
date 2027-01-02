@@ -38,7 +38,7 @@ fn still_open(key: &str, editor: EntityId, cx: &App) -> bool {
     Ide::global(cx).read(cx).files.get(key).and_then(|file| file.editor.as_ref()).is_some_and(|e| e.entity_id() == editor)
 }
 
-/// Ask for a line (and optionally `line:column`) and put the cursor there (3.x Ctrl+G).
+/// Ask for a line (and optionally `line:column`) and put the cursor there.
 pub fn go_to_line(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
     let line = editor.read(cx).cursor_position().line + 1;
@@ -60,7 +60,7 @@ pub fn go_to_line(window: &mut Window, cx: &mut App) {
     );
 }
 
-/// Format the document with its language server (Shift+Alt+F).
+/// Format the document with its language server.
 pub fn format_document(window: &mut Window, cx: &mut App) {
     let Some((key, editor)) = active_editor(cx) else { return };
     if Ide::global(cx).read(cx).single_file(&key).is_some() { return; }

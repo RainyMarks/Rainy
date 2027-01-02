@@ -8,9 +8,9 @@ use gpui_kit::*;
 use rainy_carrier::{ConnectionState, ExecutionTarget};
 
 use crate::store::{Phase, SshAutoReconnect};
-use crate::ui::agent::{self, Fit, IdeMode, Mode, ToggleSidebar, Tool};
+use crate::ui::agent::{self, Fit, IdeMode, Mode, Tool};
 use crate::ui::history::ChatActions;
-use crate::ui::ide::{FindInChat, NavigateBack, NavigateForward, NewChat, OpenSettings, quick_open};
+use crate::ui::ide::{NewChat, OpenSettings, quick_open};
 use crate::ui::settings::Section;
 use crate::ui::{motion, tr, trf};
 
@@ -24,6 +24,17 @@ const TITLE_BAR_INSET: f32 = 12.;
 /// control blocks that below it, and keeps its mouse-down from the bar's own drag, so a click is not taken as a move.
 pub(super) fn title_control(control: impl IntoElement) -> Div {
     div().occlude().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(control)
+}
+
+fn command_menu(cx: &App) -> Div {
+    title_control(
+        Button::new("title-commands")
+            .ghost()
+            .small()
+            .icon(Icon::new(gpui_kit::assets::IconName::Menu))
+            .tooltip(tr(cx, "app.cmdPalette"))
+            .on_click(|_, window, cx| crate::ui::palette::open(window, cx)),
+    )
 }
 
 impl Workbench {
@@ -63,7 +74,7 @@ impl Workbench {
                 .ghost()
                 .small()
                 .icon(IconName::PanelLeft)
-                .tooltip_with_action(tr(cx, "ide.ideToggleFiles"), &ToggleSidebar, None)
+                .tooltip(tr(cx, "ide.ideToggleFiles"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.left_visible = !this.left_visible;
                     this.sync_panel_visibility(Some(window), cx);
@@ -108,6 +119,7 @@ impl Workbench {
                 .gap_2()
                 .items_center()
                 .child(img("brand/rainy-mark.svg").size(px(18.)).flex_shrink_0())
+                .child(command_menu(cx))
                 .child(div().flex_shrink_0().text_sm().font_semibold().child("Rainy"))
                 .child(title_control(agent::mode_switch(Mode::Ide, cx)))
                 .child(div().flex_1())
@@ -148,17 +160,17 @@ impl Workbench {
                 .ghost()
                 .small()
                 .icon(IconName::PanelLeft)
-                .tooltip_with_action(tr(cx, "agent.toggleSidebar"), &ToggleSidebar, None)
+                .tooltip(tr(cx, "agent.toggleSidebar"))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
         );
         let has_selected_chat = summary.as_ref().is_some_and(|s| rainy_protocol::team_key(&s.id).is_none());
         let navigation = h_flex().flex_none().items_center()
             .child(title_control(Button::new("nav-back").ghost().small().icon(IconName::ChevronLeft)
-                .tooltip_with_action(tr(cx, "agent.navigateBack"), &NavigateBack, None)
+                .tooltip(tr(cx, "agent.navigateBack"))
                 .disabled(!crate::ui::navigation::can_travel(false, cx))
                 .on_click(|_, window, cx| crate::ui::navigation::travel(false, window, cx))))
             .child(title_control(Button::new("nav-forward").ghost().small().icon(IconName::ChevronRight)
-                .tooltip_with_action(tr(cx, "agent.navigateForward"), &NavigateForward, None)
+                .tooltip(tr(cx, "agent.navigateForward"))
                 .disabled(!crate::ui::navigation::can_travel(true, cx))
                 .on_click(|_, window, cx| crate::ui::navigation::travel(true, window, cx))));
         let chat_search = has_selected_chat.then(|| {
@@ -166,7 +178,7 @@ impl Workbench {
                 .ghost()
                 .small()
                 .icon(IconName::Search)
-                .tooltip_with_action(tr(cx, "chat.searchInChat"), &FindInChat, None)
+                .tooltip(tr(cx, "chat.searchInChat"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.chat.update(cx, |chat, cx| chat.open_search(window, cx));
                 }))
@@ -244,6 +256,7 @@ impl Workbench {
                         .items_center()
                         .when_some(fit.sidebar, |this, width| this.w(px(width - TITLE_BAR_INSET - 8.)))
                         .child(img("brand/rainy-mark.svg").size(px(18.)).flex_shrink_0().mr_1())
+                        .child(command_menu(cx))
                         .child(title_control(sidebar))
                         .child(div().flex_1())
                         .child(title_control(agent::mode_switch(Mode::Agent, cx))),

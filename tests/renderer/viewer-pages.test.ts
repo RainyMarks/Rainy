@@ -1,10 +1,9 @@
-/** Viewer page helpers: the document of an Office lock file, load failures in the reader's words and the zoom keys. */
+/** Viewer page helpers: the document of an Office lock file, load failures in the reader's words and button labels. */
 import { describe, expect, it } from 'vitest'
 import { FileChangedError, HttpStatusError } from '../../src/renderer/ide/viewers/byte-source.ts'
 import { lockedDocumentName } from '../../src/renderer/ide/viewers/file-facts.ts'
 import { loadFailure } from '../../src/renderer/ide/viewers/load-errors.ts'
 import { viewerMessages } from '../../src/renderer/ide/viewers/messages.ts'
-import { zoomKey } from '../../src/renderer/ide/viewers/zoom-keys.ts'
 
 const file = (name: string): { name: string; kind: string } => ({ name, kind: 'file' })
 
@@ -35,10 +34,7 @@ describe('loadFailure', () => {
   })
 })
 
-describe('zoomKey', () => {
-  const key = (value: string, ctrlKey = true, altKey = false): ReturnType<typeof zoomKey> => zoomKey({ key: value, ctrlKey, metaKey: false, altKey })
-  it('takes Ctrl with = + - 0 and nothing else', () => {
-    expect([key('='), key('+'), key('-'), key('0')]).toEqual(['in', 'in', 'out', 'reset'])
-    expect([key('=', false), key('0', true, true), key('c'), key('9')]).toEqual([undefined, undefined, undefined, undefined])
-  })
+it('keeps find actions free of obsolete keyboard hints', () => {
+  const t = viewerMessages.t
+  for (const key of ['findPrevious', 'findNext', 'findClose'] as const) expect(t(key)).not.toMatch(/(?:Shift|Enter|Esc)/iu)
 })
